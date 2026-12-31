@@ -1,0 +1,31 @@
+{
+  "board_seq": 4,
+  "edges": [],
+  "nodes": [
+    {
+      "depth": 0,
+      "entity_id": "ent_qkdw4mai4u3bfiqejuvlxfwzde",
+      "file": "specs/AXIOM-001.md",
+      "key": "AXIOM-001",
+      "rev_id": "rev_7pjji7uyeoxtrdprxsr44ewkw4",
+      "rev_no": 1,
+      "state": "accepted",
+      "support_state": "supported",
+      "title": "AXIOM-001: TraceLoom Foundational Architecture & Security Invariants",
+      "type": "axiom"
+    }
+  ],
+  "project_name": "TraceLoom",
+  "project_slug": "traceloom",
+  "schema": "spec-graph/v2",
+  "stats": {
+    "by_state": {
+      "accepted": 1
+    },
+    "by_type": {
+      "axiom": 1
+    },
+    "support_edges": 0,
+    "total_nodes": 1
+  }
+}
