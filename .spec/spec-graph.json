@@ -1,5 +1,5 @@
 {
-  "board_seq": 8,
+  "board_seq": 12,
   "edges": [
     {
       "kind": "supports",
@@ -10,6 +10,11 @@
       "kind": "supports",
       "source": "AXIOM-001",
       "target": "SPEC-002"
+    },
+    {
+      "kind": "supports",
+      "source": "AXIOM-001",
+      "target": "SPEC-003"
     }
   ],
   "nodes": [
@@ -48,6 +53,18 @@
       "support_state": "supported",
       "title": "SPEC-002: Fingerprinting, Transactional Event/Span Deduplication, Issue FSM & Versioned Resolution",
       "type": "spec"
+    },
+    {
+      "depth": 1,
+      "entity_id": "ent_p5kc7v2ok22tqyq7ookyieghye",
+      "file": "specs/SPEC-003.md",
+      "key": "SPEC-003",
+      "rev_id": "rev_p2nveww5axl7grpiifvgks53ye",
+      "rev_no": 2,
+      "state": "accepted",
+      "support_state": "supported",
+      "title": "SPEC-003: Dual Auth Perimeter, Federated Product-Scoped RBAC, Storage Isolation & Write-Only Key Custody",
+      "type": "spec"
     }
   ],
   "project_name": "TraceLoom",
@@ -55,13 +72,13 @@
   "schema": "spec-graph/v2",
   "stats": {
     "by_state": {
-      "accepted": 3
+      "accepted": 4
     },
     "by_type": {
       "axiom": 1,
-      "spec": 2
+      "spec": 3
     },
-    "support_edges": 2,
-    "total_nodes": 3
+    "support_edges": 3,
+    "total_nodes": 4
   }
 }
