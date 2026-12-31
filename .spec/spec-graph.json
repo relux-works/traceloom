@@ -1,10 +1,15 @@
 {
-  "board_seq": 6,
+  "board_seq": 8,
   "edges": [
     {
       "kind": "supports",
       "source": "AXIOM-001",
       "target": "SPEC-001"
+    },
+    {
+      "kind": "supports",
+      "source": "AXIOM-001",
+      "target": "SPEC-002"
     }
   ],
   "nodes": [
@@ -31,6 +36,18 @@
       "support_state": "supported",
       "title": "SPEC-001: Native JSON Ingest Protocols & Mandatory Server-Side Sanitized DTO Boundary",
       "type": "spec"
+    },
+    {
+      "depth": 1,
+      "entity_id": "ent_kra7b3zc2nyyzn5m2kbq4g7gj4",
+      "file": "specs/SPEC-002.md",
+      "key": "SPEC-002",
+      "rev_id": "rev_rmjhwchleq22yrnfcjanqhzove",
+      "rev_no": 1,
+      "state": "accepted",
+      "support_state": "supported",
+      "title": "SPEC-002: Fingerprinting, Transactional Event/Span Deduplication, Issue FSM & Versioned Resolution",
+      "type": "spec"
     }
   ],
   "project_name": "TraceLoom",
@@ -38,13 +55,13 @@
   "schema": "spec-graph/v2",
   "stats": {
     "by_state": {
-      "accepted": 2
+      "accepted": 3
     },
     "by_type": {
       "axiom": 1,
-      "spec": 1
+      "spec": 2
     },
-    "support_edges": 1,
-    "total_nodes": 2
+    "support_edges": 2,
+    "total_nodes": 3
   }
 }
