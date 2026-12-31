@@ -2,6 +2,7 @@
 
 > **Key:** `SPEC-004` · **Type:** `spec` · **State:** `accepted` · **Support:** `supported` · **Revision:** `r1` (`rev_ayvl2m6wwxgd73mall44pz6ol4`)
 > **Grounded On:** [AXIOM-001](./AXIOM-001.md)
+> **Supports:** [CONF-004](./CONF-004.md)
 
 # SPEC-004: Single-Writer Microbatched SQLite Storage, Admission Control, Scoped SQL & Literal-Only FTS5
 

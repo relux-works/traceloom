@@ -1,7 +1,7 @@
 # TraceLoom — Unified Compiled Specification
 
-- **Board Sequence (`board_seq`):** `22`
-- **Published Nodes:** `9` (`8` support edges)
+- **Board Sequence (`board_seq`):** `24`
+- **Published Nodes:** `10` (`9` support edges)
 
 ## Table of Contents
 
@@ -17,6 +17,7 @@
   - [`CONF-001` — CONF-001: Native JSON Ingest & Server-Side Sanitized DTO Conformance Suite](./specs/CONF-001.md) (`accepted`)
   - [`CONF-002` — CONF-002: Fingerprinting, Transactional Dedup & Issue FSM Conformance Suite](./specs/CONF-002.md) (`accepted`)
   - [`CONF-003` — CONF-003: Dual Auth Perimeter, Product RBAC & Key Custody Conformance Suite](./specs/CONF-003.md) (`accepted`)
+  - [`CONF-004` — CONF-004: Scoped SQL Translation, Literal-Only FTS5 & Quota Admission Conformance Suite](./specs/CONF-004.md) (`accepted`)
 
 ---
 
@@ -274,6 +275,7 @@ Key FSM: `active --(rotate)--> draining --(now >= drain_until)--> expired (401)`
 
 - **Key:** `SPEC-004` · **Type:** `spec` · **State:** `accepted` · **Support:** `supported` · **Depth:** `1` · **Revision:** `r1` (`rev_ayvl2m6wwxgd73mall44pz6ol4`)
 - **Grounded On:** `AXIOM-001`
+- **Supports:** `CONF-004`
 
 # SPEC-004: Single-Writer Microbatched SQLite Storage, Admission Control, Scoped SQL & Literal-Only FTS5
 
@@ -413,6 +415,17 @@ Shared language-neutral JSON conformance vectors (`vectors/conf-002-fingerprint-
 # CONF-003: Dual Auth Perimeter, Product RBAC & Key Custody Conformance Suite
 
 Shared language-neutral JSON conformance vectors (`vectors/conf-003-auth-rbac-keys.json`) verifying `SPEC-003`: canonical `tlk_<16hex>.<43b64url>` parsing & refusal matrix, role/capability authorization matrix (`viewer`/`triager`/`product_admin`/`superadmin`/`guest`), indistinguishable `404` vs `403`, atomic `rotate` + `drain_until`, duplicate-rotate `409`, and commit-time `revoke`.
+
+---
+
+### CONF-004: Scoped SQL Translation, Literal-Only FTS5 & Quota Admission Conformance Suite
+
+- **Key:** `CONF-004` · **Type:** `conformance` · **State:** `accepted` · **Support:** `supported` · **Depth:** `2` · **Revision:** `r1` (`rev_eh7qa5hk524n5akiuvqnwb3t3a`)
+- **Grounded On:** `SPEC-004`
+
+# CONF-004: Scoped SQL Translation, Literal-Only FTS5 & Quota Admission Conformance Suite
+
+Shared language-neutral JSON conformance vectors (`vectors/conf-004-query-fts-storage.json`) verifying `SPEC-004`: bounded query-DSL read vs mutation registry separation, literal-only FTS5 phrase quoting & raw-operator rejection, `server_seq DESC` ordering without BM25 exposure, and admission/quota refusal codes (`429`/`503`/`507`).
 
 ---
 

@@ -1,5 +1,5 @@
 {
-  "board_seq": 22,
+  "board_seq": 24,
   "edges": [
     {
       "kind": "supports",
@@ -40,6 +40,11 @@
       "kind": "supports",
       "source": "SPEC-003",
       "target": "CONF-003"
+    },
+    {
+      "kind": "supports",
+      "source": "SPEC-004",
+      "target": "CONF-004"
     }
   ],
   "nodes": [
@@ -150,6 +155,18 @@
       "support_state": "supported",
       "title": "CONF-003: Dual Auth Perimeter, Product RBAC & Key Custody Conformance Suite",
       "type": "conformance"
+    },
+    {
+      "depth": 2,
+      "entity_id": "ent_hberif3lrd3tbjeqb45tgjhs4q",
+      "file": "specs/CONF-004.md",
+      "key": "CONF-004",
+      "rev_id": "rev_eh7qa5hk524n5akiuvqnwb3t3a",
+      "rev_no": 1,
+      "state": "accepted",
+      "support_state": "supported",
+      "title": "CONF-004: Scoped SQL Translation, Literal-Only FTS5 & Quota Admission Conformance Suite",
+      "type": "conformance"
     }
   ],
   "project_name": "TraceLoom",
@@ -157,14 +174,14 @@
   "schema": "spec-graph/v2",
   "stats": {
     "by_state": {
-      "accepted": 9
+      "accepted": 10
     },
     "by_type": {
       "axiom": 1,
-      "conformance": 3,
+      "conformance": 4,
       "spec": 5
     },
-    "support_edges": 8,
-    "total_nodes": 9
+    "support_edges": 9,
+    "total_nodes": 10
   }
 }
