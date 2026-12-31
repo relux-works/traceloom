@@ -1,0 +1,11 @@
+/target/
+/clients/ts/node_modules/
+/clients/ts/dist/
+/webui/node_modules/
+/.DS_Store
+*.db
+*.db-wal
+*.db-shm
+*.sqlite
+*.sqlite-wal
+*.sqlite-shm
