@@ -1,5 +1,5 @@
 {
-  "board_seq": 16,
+  "board_seq": 18,
   "edges": [
     {
       "kind": "supports",
@@ -25,6 +25,11 @@
       "kind": "supports",
       "source": "AXIOM-001",
       "target": "SPEC-005"
+    },
+    {
+      "kind": "supports",
+      "source": "SPEC-001",
+      "target": "CONF-001"
     }
   ],
   "nodes": [
@@ -99,6 +104,18 @@
       "support_state": "supported",
       "title": "SPEC-005: Thin Non-Blocking Platform Client Contract & traceloom-rs Reference Adapter",
       "type": "spec"
+    },
+    {
+      "depth": 2,
+      "entity_id": "ent_fx4xjox2apl7bf2thjmc2nnn2m",
+      "file": "specs/CONF-001.md",
+      "key": "CONF-001",
+      "rev_id": "rev_tiup4wycaytixdn4jl7macn7va",
+      "rev_no": 1,
+      "state": "accepted",
+      "support_state": "supported",
+      "title": "CONF-001: Native JSON Ingest & Server-Side Sanitized DTO Conformance Suite",
+      "type": "conformance"
     }
   ],
   "project_name": "TraceLoom",
@@ -106,13 +123,14 @@
   "schema": "spec-graph/v2",
   "stats": {
     "by_state": {
-      "accepted": 6
+      "accepted": 7
     },
     "by_type": {
       "axiom": 1,
+      "conformance": 1,
       "spec": 5
     },
-    "support_edges": 5,
-    "total_nodes": 6
+    "support_edges": 6,
+    "total_nodes": 7
   }
 }

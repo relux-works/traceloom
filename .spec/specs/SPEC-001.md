@@ -2,6 +2,7 @@
 
 > **Key:** `SPEC-001` · **Type:** `spec` · **State:** `accepted` · **Support:** `supported` · **Revision:** `r1` (`rev_lqzghy25ccgmsr5ncrwzngoxrm`)
 > **Grounded On:** [AXIOM-001](./AXIOM-001.md)
+> **Supports:** [CONF-001](./CONF-001.md)
 
 # SPEC-001: Native JSON Ingest Protocols & Mandatory Server-Side Sanitized DTO Boundary
 

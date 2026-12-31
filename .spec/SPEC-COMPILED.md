@@ -1,7 +1,7 @@
 # TraceLoom — Unified Compiled Specification
 
-- **Board Sequence (`board_seq`):** `16`
-- **Published Nodes:** `6` (`5` support edges)
+- **Board Sequence (`board_seq`):** `18`
+- **Published Nodes:** `7` (`6` support edges)
 
 ## Table of Contents
 
@@ -13,6 +13,8 @@
   - [`SPEC-003` — SPEC-003: Dual Auth Perimeter, Federated Product-Scoped RBAC, Storage Isolation & Write-Only Key Custody](./specs/SPEC-003.md) (`accepted`)
   - [`SPEC-004` — SPEC-004: Single-Writer Microbatched SQLite Storage, Admission Control, Scoped SQL & Literal-Only FTS5](./specs/SPEC-004.md) (`accepted`)
   - [`SPEC-005` — SPEC-005: Thin Non-Blocking Platform Client Contract & traceloom-rs Reference Adapter](./specs/SPEC-005.md) (`accepted`)
+- **9. Executable Conformance Suites**
+  - [`CONF-001` — CONF-001: Native JSON Ingest & Server-Side Sanitized DTO Conformance Suite](./specs/CONF-001.md) (`accepted`)
 
 ---
 
@@ -72,6 +74,7 @@ Violations of foundational invariants MUST fail closed using closed RFC 9457 `Pr
 
 - **Key:** `SPEC-001` · **Type:** `spec` · **State:** `accepted` · **Support:** `supported` · **Depth:** `1` · **Revision:** `r1` (`rev_lqzghy25ccgmsr5ncrwzngoxrm`)
 - **Grounded On:** `AXIOM-001`
+- **Supports:** `CONF-001`
 
 # SPEC-001: Native JSON Ingest Protocols & Mandatory Server-Side Sanitized DTO Boundary
 
@@ -371,6 +374,19 @@ Client APIs expose `ClientStats { enqueued, sent, deduplicated, dropped_queue_fu
 | `retry_classify_*` | `TL-CLI-002` | Exact retry vs permanent-drop classification + `Retry-After` clamping + backoff bounds |
 | `ring_drop_*` | `TL-CLI-001` | Overflow drops newest, increments `dropped_queue_full`, never blocks caller |
 | `panic_and_layer_*` | `TL-CLI-003,005,006` | Re-entrant panic skipped, previous hook chained, `on_record` fields captured, zero export recursion |
+
+---
+
+## 9. Executable Conformance Suites
+
+### CONF-001: Native JSON Ingest & Server-Side Sanitized DTO Conformance Suite
+
+- **Key:** `CONF-001` · **Type:** `conformance` · **State:** `accepted` · **Support:** `supported` · **Depth:** `2` · **Revision:** `r1` (`rev_tiup4wycaytixdn4jl7macn7va`)
+- **Grounded On:** `SPEC-001`
+
+# CONF-001: Native JSON Ingest & Server-Side Sanitized DTO Conformance Suite
+
+Shared language-neutral JSON conformance vectors (`vectors/conf-001-envelope-sanitization.json`) verifying `SPEC-001`: valid envelopes & span batches, `tlk_` scrubbing, home-path reduction, BiDi/ANSI stripping, `single_line`, embedded closed RFC 9457 `ProblemDetails` 5xx masking, payload trace-ID independence, unsupported `Content-Encoding`/`Content-Type` 415, oversized 413, unknown-field 400, and schema refusal 422 without untrusted echo.
 
 ---
 
