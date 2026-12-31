@@ -1,0 +1,168 @@
+{
+  "schema_version": 1,
+  "suite_id": "CONF-003",
+  "spec_ref": "SPEC-003",
+  "key_format_cases": [
+    {
+      "id": "kf001-valid-canonical-key",
+      "raw": "tlk_0123456789abcdef.AQIDBAUGBwgJCgsMDQ4PEBESExQVFhcYGRobHB0eHyA",
+      "expect_ok": true,
+      "expected_key_id": "0123456789abcdef",
+      "expected_sha256_hex": "ae216c2ef5247a3782c135efa279a3e4cdc61094270f5d2be58c6204b7a612c9"
+    },
+    {
+      "id": "kf002-invalid-missing-prefix",
+      "raw": "0123456789abcdef.AQIDBAUGBwgJCgsMDQ4PEBESExQVFhcYGRobHB0eHyA",
+      "expect_ok": false
+    },
+    {
+      "id": "kf003-invalid-uppercase-key-id",
+      "raw": "tlk_0123456789ABCDEF.AQIDBAUGBwgJCgsMDQ4PEBESExQVFhcYGRobHB0eHyA",
+      "expect_ok": false
+    },
+    {
+      "id": "kf004-invalid-short-key-id",
+      "raw": "tlk_0123456789abcde.AQIDBAUGBwgJCgsMDQ4PEBESExQVFhcYGRobHB0eHyA",
+      "expect_ok": false
+    },
+    {
+      "id": "kf005-invalid-padded-secret",
+      "raw": "tlk_0123456789abcdef.AQIDBAUGBwgJCgsMDQ4PEBESExQVFhcYGRobHB0eHyA=",
+      "expect_ok": false
+    },
+    {
+      "id": "kf006-invalid-non-canonical-trailing-bits",
+      "raw": "tlk_0123456789abcdef.AQIDBAUGBwgJCgsMDQ4PEBESExQVFhcYGRobHB0eHyB",
+      "expect_ok": false
+    },
+    {
+      "id": "kf007-invalid-standard-b64-plus",
+      "raw": "tlk_0123456789abcdef.AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA+",
+      "expect_ok": false
+    },
+    {
+      "id": "kf008-invalid-short-secret",
+      "raw": "tlk_0123456789abcdef.AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
+      "expect_ok": false
+    }
+  ],
+  "rbac_cases": [
+    {
+      "id": "rb001-viewer-prod-a-reads-prod-a",
+      "role": "viewer",
+      "grant_product": "prod_a",
+      "target_product": "prod_a",
+      "capability": "issues.read",
+      "expected_status": 200
+    },
+    {
+      "id": "rb002-viewer-prod-a-triage-prod-a-403",
+      "role": "viewer",
+      "grant_product": "prod_a",
+      "target_product": "prod_a",
+      "capability": "issues.triage",
+      "expected_status": 403,
+      "expected_code": "FORBIDDEN"
+    },
+    {
+      "id": "rb003-viewer-prod-a-reads-prod-b-404",
+      "role": "viewer",
+      "grant_product": "prod_a",
+      "target_product": "prod_b",
+      "capability": "issues.read",
+      "expected_status": 404,
+      "expected_code": "NOT_FOUND"
+    },
+    {
+      "id": "rb004-triager-prod-a-triage-prod-a-200",
+      "role": "triager",
+      "grant_product": "prod_a",
+      "target_product": "prod_a",
+      "capability": "issues.triage",
+      "expected_status": 200
+    },
+    {
+      "id": "rb005-triager-prod-a-keys-manage-403",
+      "role": "triager",
+      "grant_product": "prod_a",
+      "target_product": "prod_a",
+      "capability": "keys.manage",
+      "expected_status": 403,
+      "expected_code": "FORBIDDEN"
+    },
+    {
+      "id": "rb006-triager-prod-a-reads-nonexistent-404",
+      "role": "triager",
+      "grant_product": "prod_a",
+      "target_product": "prod_ghost",
+      "capability": "issues.read",
+      "expected_status": 404,
+      "expected_code": "NOT_FOUND"
+    },
+    {
+      "id": "rb007-product-admin-manages-keys-prod-a",
+      "role": "product_admin",
+      "grant_product": "prod_a",
+      "target_product": "prod_a",
+      "capability": "keys.manage",
+      "expected_status": 200
+    },
+    {
+      "id": "rb008-product-admin-cannot-manage-superadmin",
+      "role": "product_admin",
+      "grant_product": "prod_a",
+      "target_product": "prod_a",
+      "capability": "superadmin.manage",
+      "expected_status": 403,
+      "expected_code": "FORBIDDEN"
+    },
+    {
+      "id": "rb009-superadmin-global-wildcard-all-products",
+      "role": "superadmin",
+      "grant_product": null,
+      "target_product": "prod_b",
+      "capability": "superadmin.manage",
+      "expected_status": 200
+    },
+    {
+      "id": "rb010-guest-zero-permissions-404",
+      "role": "guest",
+      "grant_product": null,
+      "target_product": "prod_a",
+      "capability": "issues.read",
+      "expected_status": 404,
+      "expected_code": "NOT_FOUND"
+    }
+  ],
+  "lifecycle_cases": [
+    {
+      "id": "kl001-rotate-active-to-draining",
+      "op": "rotate",
+      "drain_secs": 300,
+      "expect_ok": true,
+      "old_state": "draining",
+      "new_state": "active"
+    },
+    {
+      "id": "kl002-duplicate-rotate-on-draining-409",
+      "op": "rotate_draining",
+      "expect_ok": false,
+      "expected_status": 409,
+      "expected_code": "KEY_STATE_CONFLICT"
+    },
+    {
+      "id": "kl003-expired-drain-returns-401",
+      "op": "ingest_after_drain_expiry",
+      "expect_ok": false,
+      "expected_status": 401,
+      "expected_code": "INGEST_UNAUTHORIZED"
+    },
+    {
+      "id": "kl004-revoke-stops-queued-and-new-writes",
+      "op": "revoke_commit_time",
+      "expect_ok": false,
+      "expected_status": 401,
+      "expected_code": "INGEST_UNAUTHORIZED"
+    }
+  ]
+}

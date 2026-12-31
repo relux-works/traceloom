@@ -1,0 +1,240 @@
+{
+  "schema_version": 1,
+  "suite_id": "CONF-002",
+  "spec_ref": "SPEC-002",
+  "fingerprint_cases": [
+    {
+      "id": "fp001-top3-in-app-frames-canonical-sha256",
+      "product_id": "prod_a",
+      "env": "prod",
+      "service": "orders-api",
+      "error_type": "Panic",
+      "message": "index out of bounds: len 5",
+      "frames": [
+        {
+          "module": "std::panicking",
+          "function": "begin_panic",
+          "path": "/rustc/abc/library/std/src/panicking.rs",
+          "line": 10,
+          "in_app": false
+        },
+        {
+          "module": "orders::repo",
+          "function": "orders::repo::load::h0123456789abcdef",
+          "path": "/Users/alice/src/orders/src/repo.rs:142:9",
+          "line": 142,
+          "in_app": true
+        },
+        {
+          "module": "orders::svc",
+          "function": "orders::svc::create::{{closure}}#3",
+          "path": "/home/deploy/orders/src/svc.rs:55",
+          "line": 55,
+          "in_app": true
+        },
+        {
+          "module": "orders::http",
+          "function": "handle_post 0x7ffee1234",
+          "path": "crates/orders/src/http.rs",
+          "line": 19,
+          "in_app": true
+        },
+        {
+          "module": "orders::main",
+          "function": "main",
+          "path": "crates/orders/src/main.rs",
+          "line": 5,
+          "in_app": true
+        }
+      ],
+      "fingerprint_hint": [],
+      "expected_fingerprint": "518a5337c6b3b2a327c729cddc22ef6fb7fd91e3445be05fc181897fceb2a76e"
+    },
+    {
+      "id": "fp002-fallback-non-in-app-frames",
+      "product_id": "prod_a",
+      "env": "prod",
+      "service": "orders-api",
+      "error_type": "RuntimeError",
+      "message": "boom",
+      "frames": [
+        {
+          "module": "tokio::rt",
+          "function": "poll",
+          "path": "/cargo/tokio/src/rt.rs",
+          "line": 1,
+          "in_app": false
+        }
+      ],
+      "fingerprint_hint": [],
+      "expected_fingerprint": "318eebf510557fea24cacafdbf7954eb1b3d319c092d3f9f8eb8f6876954bafe"
+    },
+    {
+      "id": "fp003-message-normalization-no-frames",
+      "product_id": "prod_a",
+      "env": "prod",
+      "service": "orders-api",
+      "error_type": "DbTimeout",
+      "message": "failed at 2027-01-01T12:34:56Z ptr 0xdeadbeef req 550e8400-e29b-41d4-a716-446655440000 host 10.0.4.12 row 987654",
+      "frames": [],
+      "fingerprint_hint": [],
+      "expected_fingerprint": "dcb642b6b8a112715bfa3fd7166a0ab5295a2c8ae9103ce8bf5c7f662bdfa78c"
+    },
+    {
+      "id": "fp004-env-isolation-changes-fingerprint",
+      "product_id": "prod_a",
+      "env": "dev",
+      "service": "orders-api",
+      "error_type": "DbTimeout",
+      "message": "pool exhausted",
+      "frames": [],
+      "fingerprint_hint": [],
+      "expected_fingerprint": "1cb0c988005438e9fc11b27b8f80cde9b7b916c514c6b604baf04ca417e39c00"
+    },
+    {
+      "id": "fp005-product-isolation-changes-fingerprint",
+      "product_id": "prod_b",
+      "env": "prod",
+      "service": "orders-api",
+      "error_type": "DbTimeout",
+      "message": "pool exhausted",
+      "frames": [],
+      "fingerprint_hint": [],
+      "expected_fingerprint": "7acb39cf4ed17919ee4b36b3bbdad9d6d3420e4662f7dc03a31ae4521127e4f7"
+    },
+    {
+      "id": "fp006-client-hint-scoped-inside-tuple",
+      "product_id": "prod_a",
+      "env": "prod",
+      "service": "orders-api",
+      "error_type": "DbTimeout",
+      "message": "pool exhausted",
+      "frames": [],
+      "fingerprint_hint": [
+        "shard",
+        "eu-west"
+      ],
+      "expected_fingerprint": "6ffa33b224c6b665b0f28a79f315b4165d9b8f09a7def63ddc73276d98801e9e"
+    },
+    {
+      "id": "fp007-length-prefix-prevents-concat-collision-a",
+      "product_id": "ab",
+      "env": "c",
+      "service": "s",
+      "error_type": "E",
+      "message": "m",
+      "frames": [],
+      "fingerprint_hint": [],
+      "expected_fingerprint": "d593c95c76257c045763a5bab9781f533a54b4d3842c4d687f8f32f57ebfa9a0"
+    },
+    {
+      "id": "fp008-length-prefix-prevents-concat-collision-b",
+      "product_id": "a",
+      "env": "bc",
+      "service": "s",
+      "error_type": "E",
+      "message": "m",
+      "frames": [],
+      "fingerprint_hint": [],
+      "expected_fingerprint": "0c2cf7e42fcc255480e01fe6b18134478c46c667d5b94dc70e7fc68d872cb988"
+    }
+  ],
+  "fsm_cases": [
+    {
+      "id": "fsm001-new-event-opens-issue",
+      "op": "ingest_new",
+      "expected_state": "open",
+      "expected_version": 1,
+      "expected_transition_gen": 1,
+      "expected_count": 1
+    },
+    {
+      "id": "fsm002-duplicate-event-id-no-side-effects",
+      "op": "ingest_dup",
+      "expected_deduplicated": true,
+      "expected_state": "open",
+      "expected_version": 1,
+      "expected_count": 1
+    },
+    {
+      "id": "fsm003-triage-valid-cas",
+      "op": "triage",
+      "from_state": "open",
+      "expected_version": 1,
+      "expect_ok": true,
+      "next_state": "triaged",
+      "next_version": 2
+    },
+    {
+      "id": "fsm004-triage-stale-cas-409",
+      "op": "triage",
+      "from_state": "triaged",
+      "expected_version": 1,
+      "expect_ok": false,
+      "expected_status": 409,
+      "expected_code": "VERSION_CONFLICT"
+    },
+    {
+      "id": "fsm005-mute-valid-cas",
+      "op": "mute",
+      "from_state": "triaged",
+      "expected_version": 2,
+      "expect_ok": true,
+      "next_state": "muted",
+      "next_version": 3
+    },
+    {
+      "id": "fsm006-resolve-sets-watermark",
+      "op": "resolve",
+      "from_state": "muted",
+      "expected_version": 3,
+      "expect_ok": true,
+      "next_state": "resolved",
+      "next_version": 4,
+      "sets_watermark": true
+    },
+    {
+      "id": "fsm007-post-watermark-event-regresses-once",
+      "op": "ingest_after_resolve",
+      "from_state": "resolved",
+      "expect_ok": true,
+      "next_state": "regressed",
+      "increments_transition_gen": true
+    },
+    {
+      "id": "fsm008-second-event-on-regressed-keeps-regressed",
+      "op": "ingest_on_regressed",
+      "from_state": "regressed",
+      "expect_ok": true,
+      "next_state": "regressed",
+      "increments_transition_gen": false
+    },
+    {
+      "id": "fsm009-stale-resolve-after-concurrent-event-409",
+      "op": "resolve_stale",
+      "expect_ok": false,
+      "expected_status": 409,
+      "expected_code": "VERSION_CONFLICT"
+    },
+    {
+      "id": "fsm010-link-ref-preserves-state-increments-version",
+      "op": "link_ref",
+      "ref_value": "STORY-042",
+      "expect_ok": true,
+      "preserves_state": true
+    },
+    {
+      "id": "fsm011-dedup-survives-ring-payload-eviction",
+      "op": "evict_payload_then_retry_dup",
+      "expect_ok": true,
+      "expected_deduplicated": true
+    },
+    {
+      "id": "fsm012-span-dedup-idempotent",
+      "op": "span_dup",
+      "expect_ok": true,
+      "expected_accepted": 1,
+      "expected_deduplicated": 1
+    }
+  ]
+}

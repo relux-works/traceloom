@@ -1,0 +1,26 @@
+[package]
+name = "traceloom-rs"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "Thin non-blocking Rust client adapter for TraceLoom with bounded ring, panic hook, and composable tracing layer."
+
+[dependencies]
+getrandom.workspace = true
+obs-kit-rs.workspace = true
+reqwest = { version = "0.12", default-features = false, features = ["rustls-tls-webpki-roots"] }
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+tokio = { version = "1", features = ["rt", "sync", "time"] }
+tracing.workspace = true
+tracing-subscriber = { version = "0.3", default-features = false, features = ["registry", "std"] }
+url.workspace = true
+zeroize.workspace = true
+
+[dev-dependencies]
+tokio = { version = "1", features = ["macros", "net", "rt-multi-thread", "sync", "time", "io-util"] }
+
+[lints]
+workspace = true

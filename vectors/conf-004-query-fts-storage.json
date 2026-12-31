@@ -1,0 +1,141 @@
+{
+  "schema_version": 1,
+  "suite_id": "CONF-004",
+  "spec_ref": "SPEC-004",
+  "dsl_cases": [
+    {
+      "id": "q001-valid-issues-list",
+      "registry": "read",
+      "dsl": "issues(state=\"open\", env=\"prod\") take 20",
+      "expect_ok": true,
+      "expected_op": "issues"
+    },
+    {
+      "id": "q002-valid-detail",
+      "registry": "read",
+      "dsl": "detail(issue_id=\"iss_001\")",
+      "expect_ok": true,
+      "expected_op": "detail"
+    },
+    {
+      "id": "q003-valid-events",
+      "registry": "read",
+      "dsl": "events(issue_id=\"iss_001\") take 10",
+      "expect_ok": true,
+      "expected_op": "events"
+    },
+    {
+      "id": "q004-valid-trace",
+      "registry": "read",
+      "dsl": "trace(trace_id=\"4bf92f3577b34da6a3ce929d0e0e4736\")",
+      "expect_ok": true,
+      "expected_op": "trace"
+    },
+    {
+      "id": "q005-valid-regressions",
+      "registry": "read",
+      "dsl": "regressions(env=\"prod\") take 15",
+      "expect_ok": true,
+      "expected_op": "regressions"
+    },
+    {
+      "id": "q006-valid-stats",
+      "registry": "read",
+      "dsl": "stats(env=\"prod\")",
+      "expect_ok": true,
+      "expected_op": "stats"
+    },
+    {
+      "id": "q007-reject-mutation-in-read-registry",
+      "registry": "read",
+      "dsl": "resolve(issue_id=\"iss_001\", expected_version=1)",
+      "expect_ok": false,
+      "expected_code": "INVALID_QUERY"
+    },
+    {
+      "id": "q008-reject-unknown-read-op",
+      "registry": "read",
+      "dsl": "drop_table(name=\"events\")",
+      "expect_ok": false,
+      "expected_code": "INVALID_QUERY"
+    },
+    {
+      "id": "m001-valid-resolve-with-cas",
+      "registry": "mutation",
+      "dsl": "resolve(issue_id=\"iss_001\", expected_version=2)",
+      "expect_ok": true,
+      "expected_op": "resolve"
+    },
+    {
+      "id": "m002-valid-triage",
+      "registry": "mutation",
+      "dsl": "triage(issue_id=\"iss_001\", expected_version=1, assignee=\"lead\")",
+      "expect_ok": true,
+      "expected_op": "triage"
+    },
+    {
+      "id": "m003-reject-read-in-mutation-registry",
+      "registry": "mutation",
+      "dsl": "issues() take 10",
+      "expect_ok": false,
+      "expected_code": "INVALID_QUERY"
+    },
+    {
+      "id": "m004-reject-resolve-missing-expected-version",
+      "registry": "mutation",
+      "dsl": "resolve(issue_id=\"iss_001\")",
+      "expect_ok": false,
+      "expected_code": "INVALID_QUERY"
+    }
+  ],
+  "fts_cases": [
+    {
+      "id": "fts001-single-literal-term",
+      "raw_query": "timeout",
+      "expect_ok": true,
+      "expected_match_expr": "\"timeout\""
+    },
+    {
+      "id": "fts002-multi-literal-terms",
+      "raw_query": "connection pool exhausted",
+      "expect_ok": true,
+      "expected_match_expr": "\"connection\" \"pool\" \"exhausted\""
+    },
+    {
+      "id": "fts003-reject-boolean-or-operator",
+      "raw_query": "timeout OR panic",
+      "expect_ok": false,
+      "expected_code": "INVALID_QUERY"
+    },
+    {
+      "id": "fts004-reject-near-operator",
+      "raw_query": "NEAR(pool timeout)",
+      "expect_ok": false,
+      "expected_code": "INVALID_QUERY"
+    },
+    {
+      "id": "fts005-reject-column-prefix",
+      "raw_query": "message:secret",
+      "expect_ok": false,
+      "expected_code": "INVALID_QUERY"
+    },
+    {
+      "id": "fts006-reject-wildcard-star",
+      "raw_query": "time*",
+      "expect_ok": false,
+      "expected_code": "INVALID_QUERY"
+    },
+    {
+      "id": "fts007-reject-empty-query",
+      "raw_query": "   ",
+      "expect_ok": false,
+      "expected_code": "INVALID_QUERY"
+    },
+    {
+      "id": "fts008-reject-too-many-terms",
+      "raw_query": "a b c d e f g h i",
+      "expect_ok": false,
+      "expected_code": "INVALID_QUERY"
+    }
+  ]
+}

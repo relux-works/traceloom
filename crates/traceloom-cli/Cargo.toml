@@ -1,0 +1,30 @@
+[package]
+name = "traceloom-cli"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "Agents-first TraceLoom CLI (q, m, grep, auth, admin) with federated SSO authentication."
+
+[[bin]]
+name = "traceloom"
+path = "src/main.rs"
+
+[dependencies]
+agentic-query.workspace = true
+clap.workspace = true
+obs-kit-rs.workspace = true
+reqwest.workspace = true
+seallink-sdk.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+tokio = { version = "1", features = ["macros", "rt-multi-thread", "time"] }
+traceloom-core = { path = "../traceloom-core" }
+url.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true
+
+[lints]
+workspace = true

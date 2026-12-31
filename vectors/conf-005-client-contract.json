@@ -1,0 +1,117 @@
+{
+  "schema_version": 1,
+  "suite_id": "CONF-005",
+  "spec_ref": "SPEC-005",
+  "retry_cases": [
+    {
+      "id": "rc001-202-accepted-success",
+      "status": 202,
+      "expected_action": "success"
+    },
+    {
+      "id": "rc002-200-ok-success",
+      "status": 200,
+      "expected_action": "success"
+    },
+    {
+      "id": "rc003-429-retryable",
+      "status": 429,
+      "retry_after": "3",
+      "max_backoff_ms": 10000,
+      "expected_action": "retry",
+      "expected_min_delay_ms": 3000,
+      "expected_max_delay_ms": 3000
+    },
+    {
+      "id": "rc004-429-retry-after-clamped",
+      "status": 429,
+      "retry_after": "120",
+      "max_backoff_ms": 10000,
+      "expected_action": "retry",
+      "expected_min_delay_ms": 10000,
+      "expected_max_delay_ms": 10000
+    },
+    {
+      "id": "rc005-503-retryable",
+      "status": 503,
+      "retry_after": null,
+      "max_backoff_ms": 10000,
+      "expected_action": "retry"
+    },
+    {
+      "id": "rc006-500-retryable",
+      "status": 500,
+      "retry_after": null,
+      "max_backoff_ms": 10000,
+      "expected_action": "retry"
+    },
+    {
+      "id": "rc007-502-retryable",
+      "status": 502,
+      "retry_after": null,
+      "max_backoff_ms": 10000,
+      "expected_action": "retry"
+    },
+    {
+      "id": "rc008-504-retryable",
+      "status": 504,
+      "retry_after": null,
+      "max_backoff_ms": 10000,
+      "expected_action": "retry"
+    },
+    {
+      "id": "rc009-400-permanent-drop",
+      "status": 400,
+      "expected_action": "permanent_drop"
+    },
+    {
+      "id": "rc010-401-permanent-drop",
+      "status": 401,
+      "expected_action": "permanent_drop"
+    },
+    {
+      "id": "rc011-403-permanent-drop",
+      "status": 403,
+      "expected_action": "permanent_drop"
+    },
+    {
+      "id": "rc012-404-permanent-drop",
+      "status": 404,
+      "expected_action": "permanent_drop"
+    },
+    {
+      "id": "rc013-413-permanent-drop",
+      "status": 413,
+      "expected_action": "permanent_drop"
+    },
+    {
+      "id": "rc014-415-permanent-drop",
+      "status": 415,
+      "expected_action": "permanent_drop"
+    },
+    {
+      "id": "rc015-422-permanent-drop",
+      "status": 422,
+      "expected_action": "permanent_drop"
+    }
+  ],
+  "ring_cases": [
+    {
+      "id": "rg001-bounded-ring-drops-newest-on-overflow",
+      "capacity": 16,
+      "enqueue_count": 25,
+      "expected_queued": 16,
+      "expected_dropped_queue_full": 9
+    },
+    {
+      "id": "rg002-stable-event-id-across-retries",
+      "attempts": 3,
+      "expect_identical_event_id": true
+    },
+    {
+      "id": "rg003-reentrant-panic-guard-skips-nested-capture",
+      "reentrant": true,
+      "expected_dropped_reentrant": 1
+    }
+  ]
+}

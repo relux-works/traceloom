@@ -1,0 +1,5 @@
+98a88c19e756fe5881141ce9c86e03574ec6849944b13e51a9f9cfbb47cdddaa  conf-001-envelope-sanitization.json
+a3bb6a85861856282d4a2f90f6ef2dcae3f3f1fef1c310951ce96d353ce4e10f  conf-002-fingerprint-fsm.json
+83e8ea641322586c19c0532c92b6a67998565aeccffbad2a09f2a4b815c52efd  conf-003-auth-rbac-keys.json
+f9390d9319bec1a1f22b88875406d188a23882df32aa1387ce93fa541e1be77b  conf-004-query-fts-storage.json
+9e6179f1dd0153408a62c3feb1071660eb54d32a39baf4c07f2ca200ea42a764  conf-005-client-contract.json
