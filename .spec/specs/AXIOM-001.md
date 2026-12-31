@@ -1,7 +1,7 @@
 <!-- spec-sync: key=AXIOM-001 type=axiom state=accepted rev_no=1 rev_id=rev_7pjji7uyeoxtrdprxsr44ewkw4 -->
 
 > **Key:** `AXIOM-001` · **Type:** `axiom` · **State:** `accepted` · **Support:** `supported` · **Revision:** `r1` (`rev_7pjji7uyeoxtrdprxsr44ewkw4`)
-> **Supports:** [SPEC-001](./SPEC-001.md), [SPEC-002](./SPEC-002.md), [SPEC-003](./SPEC-003.md), [SPEC-004](./SPEC-004.md)
+> **Supports:** [SPEC-001](./SPEC-001.md), [SPEC-002](./SPEC-002.md), [SPEC-003](./SPEC-003.md), [SPEC-004](./SPEC-004.md), [SPEC-005](./SPEC-005.md)
 
 # AXIOM-001: TraceLoom Foundational Architecture & Security Invariants
 

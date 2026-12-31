@@ -1,5 +1,5 @@
 {
-  "board_seq": 14,
+  "board_seq": 16,
   "edges": [
     {
       "kind": "supports",
@@ -20,6 +20,11 @@
       "kind": "supports",
       "source": "AXIOM-001",
       "target": "SPEC-004"
+    },
+    {
+      "kind": "supports",
+      "source": "AXIOM-001",
+      "target": "SPEC-005"
     }
   ],
   "nodes": [
@@ -82,6 +87,18 @@
       "support_state": "supported",
       "title": "SPEC-004: Single-Writer Microbatched SQLite Storage, Admission Control, Scoped SQL & Literal-Only FTS5",
       "type": "spec"
+    },
+    {
+      "depth": 1,
+      "entity_id": "ent_aguhv3spbzuog2w7rssmtlhxua",
+      "file": "specs/SPEC-005.md",
+      "key": "SPEC-005",
+      "rev_id": "rev_unvpkptcw6tuyb5td22hldlwui",
+      "rev_no": 1,
+      "state": "accepted",
+      "support_state": "supported",
+      "title": "SPEC-005: Thin Non-Blocking Platform Client Contract & traceloom-rs Reference Adapter",
+      "type": "spec"
     }
   ],
   "project_name": "TraceLoom",
@@ -89,13 +106,13 @@
   "schema": "spec-graph/v2",
   "stats": {
     "by_state": {
-      "accepted": 5
+      "accepted": 6
     },
     "by_type": {
       "axiom": 1,
-      "spec": 4
+      "spec": 5
     },
-    "support_edges": 4,
-    "total_nodes": 5
+    "support_edges": 5,
+    "total_nodes": 6
   }
 }
