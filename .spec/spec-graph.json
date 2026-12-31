@@ -1,6 +1,12 @@
 {
-  "board_seq": 4,
-  "edges": [],
+  "board_seq": 6,
+  "edges": [
+    {
+      "kind": "supports",
+      "source": "AXIOM-001",
+      "target": "SPEC-001"
+    }
+  ],
   "nodes": [
     {
       "depth": 0,
@@ -13,6 +19,18 @@
       "support_state": "supported",
       "title": "AXIOM-001: TraceLoom Foundational Architecture & Security Invariants",
       "type": "axiom"
+    },
+    {
+      "depth": 1,
+      "entity_id": "ent_j4tlpgrtd7pu5mhbtflnle5fa4",
+      "file": "specs/SPEC-001.md",
+      "key": "SPEC-001",
+      "rev_id": "rev_lqzghy25ccgmsr5ncrwzngoxrm",
+      "rev_no": 1,
+      "state": "accepted",
+      "support_state": "supported",
+      "title": "SPEC-001: Native JSON Ingest Protocols & Mandatory Server-Side Sanitized DTO Boundary",
+      "type": "spec"
     }
   ],
   "project_name": "TraceLoom",
@@ -20,12 +38,13 @@
   "schema": "spec-graph/v2",
   "stats": {
     "by_state": {
-      "accepted": 1
+      "accepted": 2
     },
     "by_type": {
-      "axiom": 1
+      "axiom": 1,
+      "spec": 1
     },
-    "support_edges": 0,
-    "total_nodes": 1
+    "support_edges": 1,
+    "total_nodes": 2
   }
 }
