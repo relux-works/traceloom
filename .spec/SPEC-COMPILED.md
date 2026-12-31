@@ -1,7 +1,7 @@
 # TraceLoom — Unified Compiled Specification
 
-- **Board Sequence (`board_seq`):** `20`
-- **Published Nodes:** `8` (`7` support edges)
+- **Board Sequence (`board_seq`):** `22`
+- **Published Nodes:** `9` (`8` support edges)
 
 ## Table of Contents
 
@@ -16,6 +16,7 @@
 - **9. Executable Conformance Suites**
   - [`CONF-001` — CONF-001: Native JSON Ingest & Server-Side Sanitized DTO Conformance Suite](./specs/CONF-001.md) (`accepted`)
   - [`CONF-002` — CONF-002: Fingerprinting, Transactional Dedup & Issue FSM Conformance Suite](./specs/CONF-002.md) (`accepted`)
+  - [`CONF-003` — CONF-003: Dual Auth Perimeter, Product RBAC & Key Custody Conformance Suite](./specs/CONF-003.md) (`accepted`)
 
 ---
 
@@ -203,6 +204,7 @@ The key words "MUST", "MUST NOT", "REQUIRED", "SHALL", "SHALL NOT", "SHOULD", "S
 
 - **Key:** `SPEC-003` · **Type:** `spec` · **State:** `accepted` · **Support:** `supported` · **Depth:** `1` · **Revision:** `r2` (`rev_p2nveww5axl7grpiifvgks53ye`)
 - **Grounded On:** `AXIOM-001`
+- **Supports:** `CONF-003`
 
 # SPEC-003: Dual Auth Perimeter, Federated Product-Scoped RBAC, Storage Isolation & Write-Only Key Custody
 
@@ -400,6 +402,17 @@ Shared language-neutral JSON conformance vectors (`vectors/conf-001-envelope-san
 # CONF-002: Fingerprinting, Transactional Dedup & Issue FSM Conformance Suite
 
 Shared language-neutral JSON conformance vectors (`vectors/conf-002-fingerprint-fsm.json`) verifying `SPEC-002`: canonical `u32` big-endian length-prefixed v1 SHA-256 fingerprints (top-3 `in_app` frames, path/closure normalization, message normalization, bounded client hints, env/product isolation), transactional `event_dedup`/`span_dedup` across ring eviction, Issue FSM transitions, `resolved -> regressed` watermark logic, and `409` CAS conflicts.
+
+---
+
+### CONF-003: Dual Auth Perimeter, Product RBAC & Key Custody Conformance Suite
+
+- **Key:** `CONF-003` · **Type:** `conformance` · **State:** `accepted` · **Support:** `supported` · **Depth:** `2` · **Revision:** `r1` (`rev_j2rsf5waet3r4qihfjmevtscxi`)
+- **Grounded On:** `SPEC-003`
+
+# CONF-003: Dual Auth Perimeter, Product RBAC & Key Custody Conformance Suite
+
+Shared language-neutral JSON conformance vectors (`vectors/conf-003-auth-rbac-keys.json`) verifying `SPEC-003`: canonical `tlk_<16hex>.<43b64url>` parsing & refusal matrix, role/capability authorization matrix (`viewer`/`triager`/`product_admin`/`superadmin`/`guest`), indistinguishable `404` vs `403`, atomic `rotate` + `drain_until`, duplicate-rotate `409`, and commit-time `revoke`.
 
 ---
 

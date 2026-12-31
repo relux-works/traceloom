@@ -1,5 +1,5 @@
 {
-  "board_seq": 20,
+  "board_seq": 22,
   "edges": [
     {
       "kind": "supports",
@@ -35,6 +35,11 @@
       "kind": "supports",
       "source": "SPEC-002",
       "target": "CONF-002"
+    },
+    {
+      "kind": "supports",
+      "source": "SPEC-003",
+      "target": "CONF-003"
     }
   ],
   "nodes": [
@@ -133,6 +138,18 @@
       "support_state": "supported",
       "title": "CONF-002: Fingerprinting, Transactional Dedup & Issue FSM Conformance Suite",
       "type": "conformance"
+    },
+    {
+      "depth": 2,
+      "entity_id": "ent_q4t3ysantzn5jftogecqdebosq",
+      "file": "specs/CONF-003.md",
+      "key": "CONF-003",
+      "rev_id": "rev_j2rsf5waet3r4qihfjmevtscxi",
+      "rev_no": 1,
+      "state": "accepted",
+      "support_state": "supported",
+      "title": "CONF-003: Dual Auth Perimeter, Product RBAC & Key Custody Conformance Suite",
+      "type": "conformance"
     }
   ],
   "project_name": "TraceLoom",
@@ -140,14 +157,14 @@
   "schema": "spec-graph/v2",
   "stats": {
     "by_state": {
-      "accepted": 8
+      "accepted": 9
     },
     "by_type": {
       "axiom": 1,
-      "conformance": 2,
+      "conformance": 3,
       "spec": 5
     },
-    "support_edges": 7,
-    "total_nodes": 8
+    "support_edges": 8,
+    "total_nodes": 9
   }
 }
