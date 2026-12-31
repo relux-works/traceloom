@@ -3,8 +3,8 @@
 > Generated specification snapshot from published knowledge nodes (accepted, superseded, deprecated, retired). Do not hand-edit; regenerate from the source knowledge board.
 
 - **Project:** `TraceLoom`
-- **Board Sequence (`board_seq`):** `12`
-- **Published Nodes:** `4` (`3` epistemic edges)
+- **Board Sequence (`board_seq`):** `14`
+- **Published Nodes:** `5` (`4` epistemic edges)
 - **Artifacts:** [SPEC-COMPILED.md](./SPEC-COMPILED.md) · [spec-graph.json](./spec-graph.json) · `./specs/<KEY>.md`
 
 ## Table of Contents & Status
@@ -15,3 +15,4 @@
 | [SPEC-001](./specs/SPEC-001.md) | `spec` | `accepted` | `supported` | r1 (`rev_lqzghy25ccgmsr5ncrwzngoxrm`) | SPEC-001: Native JSON Ingest Protocols & Mandatory Server-Side Sanitized DTO Boundary |
 | [SPEC-002](./specs/SPEC-002.md) | `spec` | `accepted` | `supported` | r1 (`rev_rmjhwchleq22yrnfcjanqhzove`) | SPEC-002: Fingerprinting, Transactional Event/Span Deduplication, Issue FSM & Versioned Resolution |
 | [SPEC-003](./specs/SPEC-003.md) | `spec` | `accepted` | `supported` | r2 (`rev_p2nveww5axl7grpiifvgks53ye`) | SPEC-003: Dual Auth Perimeter, Federated Product-Scoped RBAC, Storage Isolation & Write-Only Key Custody |
+| [SPEC-004](./specs/SPEC-004.md) | `spec` | `accepted` | `supported` | r1 (`rev_ayvl2m6wwxgd73mall44pz6ol4`) | SPEC-004: Single-Writer Microbatched SQLite Storage, Admission Control, Scoped SQL & Literal-Only FTS5 |
