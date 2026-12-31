@@ -2,6 +2,7 @@
 
 > **Key:** `SPEC-005` · **Type:** `spec` · **State:** `accepted` · **Support:** `supported` · **Revision:** `r1` (`rev_unvpkptcw6tuyb5td22hldlwui`)
 > **Grounded On:** [AXIOM-001](./AXIOM-001.md)
+> **Supports:** [CONF-005](./CONF-005.md)
 
 # SPEC-005: Thin Non-Blocking Platform Client Contract & `traceloom-rs` Reference Adapter
 

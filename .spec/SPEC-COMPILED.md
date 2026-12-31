@@ -1,7 +1,7 @@
 # TraceLoom — Unified Compiled Specification
 
-- **Board Sequence (`board_seq`):** `24`
-- **Published Nodes:** `10` (`9` support edges)
+- **Board Sequence (`board_seq`):** `26`
+- **Published Nodes:** `11` (`10` support edges)
 
 ## Table of Contents
 
@@ -18,6 +18,7 @@
   - [`CONF-002` — CONF-002: Fingerprinting, Transactional Dedup & Issue FSM Conformance Suite](./specs/CONF-002.md) (`accepted`)
   - [`CONF-003` — CONF-003: Dual Auth Perimeter, Product RBAC & Key Custody Conformance Suite](./specs/CONF-003.md) (`accepted`)
   - [`CONF-004` — CONF-004: Scoped SQL Translation, Literal-Only FTS5 & Quota Admission Conformance Suite](./specs/CONF-004.md) (`accepted`)
+  - [`CONF-005` — CONF-005: Thin Client Retry Classification, Backoff & Ring Drop Conformance Suite](./specs/CONF-005.md) (`accepted`)
 
 ---
 
@@ -339,6 +340,7 @@ Admission pipeline: `Auth (tlk_) -> Content-Encoding/Type -> Body Semaphore (<=4
 
 - **Key:** `SPEC-005` · **Type:** `spec` · **State:** `accepted` · **Support:** `supported` · **Depth:** `1` · **Revision:** `r1` (`rev_unvpkptcw6tuyb5td22hldlwui`)
 - **Grounded On:** `AXIOM-001`
+- **Supports:** `CONF-005`
 
 # SPEC-005: Thin Non-Blocking Platform Client Contract & `traceloom-rs` Reference Adapter
 
@@ -426,6 +428,17 @@ Shared language-neutral JSON conformance vectors (`vectors/conf-003-auth-rbac-ke
 # CONF-004: Scoped SQL Translation, Literal-Only FTS5 & Quota Admission Conformance Suite
 
 Shared language-neutral JSON conformance vectors (`vectors/conf-004-query-fts-storage.json`) verifying `SPEC-004`: bounded query-DSL read vs mutation registry separation, literal-only FTS5 phrase quoting & raw-operator rejection, `server_seq DESC` ordering without BM25 exposure, and admission/quota refusal codes (`429`/`503`/`507`).
+
+---
+
+### CONF-005: Thin Client Retry Classification, Backoff & Ring Drop Conformance Suite
+
+- **Key:** `CONF-005` · **Type:** `conformance` · **State:** `accepted` · **Support:** `supported` · **Depth:** `2` · **Revision:** `r1` (`rev_6dh4e4xcbtrzctzmjpyxghwsau`)
+- **Grounded On:** `SPEC-005`
+
+# CONF-005: Thin Client Retry Classification, Backoff & Ring Drop Conformance Suite
+
+Shared language-neutral JSON conformance vectors (`vectors/conf-005-client-contract.json`) verifying `SPEC-005`: HTTP status retry vs permanent-4xx drop classification, `Retry-After` parsing/clamping, bounded exponential backoff, stable `event_id` across retries, bounded ring overflow accounting, panic re-entrancy guard, and `tracing` `on_record` capture.
 
 ---
 
