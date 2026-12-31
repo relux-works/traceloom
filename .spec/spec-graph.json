@@ -1,5 +1,5 @@
 {
-  "board_seq": 18,
+  "board_seq": 20,
   "edges": [
     {
       "kind": "supports",
@@ -30,6 +30,11 @@
       "kind": "supports",
       "source": "SPEC-001",
       "target": "CONF-001"
+    },
+    {
+      "kind": "supports",
+      "source": "SPEC-002",
+      "target": "CONF-002"
     }
   ],
   "nodes": [
@@ -116,6 +121,18 @@
       "support_state": "supported",
       "title": "CONF-001: Native JSON Ingest & Server-Side Sanitized DTO Conformance Suite",
       "type": "conformance"
+    },
+    {
+      "depth": 2,
+      "entity_id": "ent_c73l4aduaf3sby426wrmnsizpu",
+      "file": "specs/CONF-002.md",
+      "key": "CONF-002",
+      "rev_id": "rev_z3a5by35hipf43mifyxnyidiwi",
+      "rev_no": 1,
+      "state": "accepted",
+      "support_state": "supported",
+      "title": "CONF-002: Fingerprinting, Transactional Dedup & Issue FSM Conformance Suite",
+      "type": "conformance"
     }
   ],
   "project_name": "TraceLoom",
@@ -123,14 +140,14 @@
   "schema": "spec-graph/v2",
   "stats": {
     "by_state": {
-      "accepted": 7
+      "accepted": 8
     },
     "by_type": {
       "axiom": 1,
-      "conformance": 1,
+      "conformance": 2,
       "spec": 5
     },
-    "support_edges": 6,
-    "total_nodes": 7
+    "support_edges": 7,
+    "total_nodes": 8
   }
 }

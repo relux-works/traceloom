@@ -3,8 +3,8 @@
 > Generated specification snapshot from published knowledge nodes (accepted, superseded, deprecated, retired). Do not hand-edit; regenerate from the source knowledge board.
 
 - **Project:** `TraceLoom`
-- **Board Sequence (`board_seq`):** `18`
-- **Published Nodes:** `7` (`6` epistemic edges)
+- **Board Sequence (`board_seq`):** `20`
+- **Published Nodes:** `8` (`7` epistemic edges)
 - **Artifacts:** [SPEC-COMPILED.md](./SPEC-COMPILED.md) · [spec-graph.json](./spec-graph.json) · `./specs/<KEY>.md`
 
 ## Table of Contents & Status
@@ -18,3 +18,4 @@
 | [SPEC-004](./specs/SPEC-004.md) | `spec` | `accepted` | `supported` | r1 (`rev_ayvl2m6wwxgd73mall44pz6ol4`) | SPEC-004: Single-Writer Microbatched SQLite Storage, Admission Control, Scoped SQL & Literal-Only FTS5 |
 | [SPEC-005](./specs/SPEC-005.md) | `spec` | `accepted` | `supported` | r1 (`rev_unvpkptcw6tuyb5td22hldlwui`) | SPEC-005: Thin Non-Blocking Platform Client Contract & traceloom-rs Reference Adapter |
 | [CONF-001](./specs/CONF-001.md) | `conformance` | `accepted` | `supported` | r1 (`rev_tiup4wycaytixdn4jl7macn7va`) | CONF-001: Native JSON Ingest & Server-Side Sanitized DTO Conformance Suite |
+| [CONF-002](./specs/CONF-002.md) | `conformance` | `accepted` | `supported` | r1 (`rev_z3a5by35hipf43mifyxnyidiwi`) | CONF-002: Fingerprinting, Transactional Dedup & Issue FSM Conformance Suite |

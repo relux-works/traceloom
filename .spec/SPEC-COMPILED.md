@@ -1,7 +1,7 @@
 # TraceLoom — Unified Compiled Specification
 
-- **Board Sequence (`board_seq`):** `18`
-- **Published Nodes:** `7` (`6` support edges)
+- **Board Sequence (`board_seq`):** `20`
+- **Published Nodes:** `8` (`7` support edges)
 
 ## Table of Contents
 
@@ -15,6 +15,7 @@
   - [`SPEC-005` — SPEC-005: Thin Non-Blocking Platform Client Contract & traceloom-rs Reference Adapter](./specs/SPEC-005.md) (`accepted`)
 - **9. Executable Conformance Suites**
   - [`CONF-001` — CONF-001: Native JSON Ingest & Server-Side Sanitized DTO Conformance Suite](./specs/CONF-001.md) (`accepted`)
+  - [`CONF-002` — CONF-002: Fingerprinting, Transactional Dedup & Issue FSM Conformance Suite](./specs/CONF-002.md) (`accepted`)
 
 ---
 
@@ -131,6 +132,7 @@ Optional schema seam: `debug_meta` (bounded optional map/list) and `release_sha`
 
 - **Key:** `SPEC-002` · **Type:** `spec` · **State:** `accepted` · **Support:** `supported` · **Depth:** `1` · **Revision:** `r1` (`rev_rmjhwchleq22yrnfcjanqhzove`)
 - **Grounded On:** `AXIOM-001`
+- **Supports:** `CONF-002`
 
 # SPEC-002: Fingerprinting, Transactional Event/Span Deduplication, Issue FSM & Versioned Resolution
 
@@ -387,6 +389,17 @@ Client APIs expose `ClientStats { enqueued, sent, deduplicated, dropped_queue_fu
 # CONF-001: Native JSON Ingest & Server-Side Sanitized DTO Conformance Suite
 
 Shared language-neutral JSON conformance vectors (`vectors/conf-001-envelope-sanitization.json`) verifying `SPEC-001`: valid envelopes & span batches, `tlk_` scrubbing, home-path reduction, BiDi/ANSI stripping, `single_line`, embedded closed RFC 9457 `ProblemDetails` 5xx masking, payload trace-ID independence, unsupported `Content-Encoding`/`Content-Type` 415, oversized 413, unknown-field 400, and schema refusal 422 without untrusted echo.
+
+---
+
+### CONF-002: Fingerprinting, Transactional Dedup & Issue FSM Conformance Suite
+
+- **Key:** `CONF-002` · **Type:** `conformance` · **State:** `accepted` · **Support:** `supported` · **Depth:** `2` · **Revision:** `r1` (`rev_z3a5by35hipf43mifyxnyidiwi`)
+- **Grounded On:** `SPEC-002`
+
+# CONF-002: Fingerprinting, Transactional Dedup & Issue FSM Conformance Suite
+
+Shared language-neutral JSON conformance vectors (`vectors/conf-002-fingerprint-fsm.json`) verifying `SPEC-002`: canonical `u32` big-endian length-prefixed v1 SHA-256 fingerprints (top-3 `in_app` frames, path/closure normalization, message normalization, bounded client hints, env/product isolation), transactional `event_dedup`/`span_dedup` across ring eviction, Issue FSM transitions, `resolved -> regressed` watermark logic, and `409` CAS conflicts.
 
 ---
 
