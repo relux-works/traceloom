@@ -6,8 +6,7 @@ use std::{
     process::ExitCode,
 };
 
-#[tokio::main]
-async fn main() -> ExitCode {
+fn main() -> ExitCode {
     let args = std::env::args_os()
         .map(|arg| arg.into_string())
         .collect::<Result<Vec<_>, _>>();
@@ -18,7 +17,21 @@ async fn main() -> ExitCode {
         );
         return ExitCode::from(2);
     };
-    match traceloom_cli::run_with_args(args).await {
+    let Ok(runtime) = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+    else {
+        let _ = writeln!(
+            io::stderr().lock(),
+            "{{\"code\":\"RUNTIME_ERROR\",\"message\":\"Could not start the CLI.\"}}"
+        );
+        return ExitCode::FAILURE;
+    };
+    let result = runtime.block_on(traceloom_cli::run_with_args(args));
+    // A timed-out HTTPS lookup can still be in the blocking DNS resolver.
+    // Do not extend the provider deadline waiting for it at process shutdown.
+    runtime.shutdown_background();
+    match result {
         Ok(output) => {
             let text = output.as_str();
             let mut stdout = io::stdout().lock();

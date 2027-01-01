@@ -15,7 +15,9 @@
     "env_read": [
       "TRACELOOM_URL",
       "TRACELOOM_PRODUCT",
-      "TRACELOOM_TOKEN"
+      "TRACELOOM_TOKEN",
+      "TRACELOOM_SESSION_DIR",
+      "SEALLINK_SSO_HOME"
     ]
   }
 }

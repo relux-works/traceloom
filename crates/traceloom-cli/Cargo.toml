@@ -15,14 +15,17 @@ path = "src/main.rs"
 agentic-query.workspace = true
 clap.workspace = true
 hex = "0.4"
-hyper-util = { version = "0.1.21", features = ["client-proxy"] }
+http-body-util.workspace = true
+hyper = { version = "1", features = ["client", "http1"] }
+hyper-util = { version = "0.1.21", features = ["client-proxy", "tokio"] }
 obs-kit-rs.workspace = true
 reqwest.workspace = true
+rustix = { workspace = true, features = ["process"] }
 seallink-sdk.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 thiserror.workspace = true
-tokio = { version = "1", features = ["macros", "rt-multi-thread", "time"] }
+tokio = { version = "1", features = ["macros", "net", "rt-multi-thread", "time"] }
 traceloom-core = { path = "../traceloom-core" }
 url.workspace = true
 zeroize.workspace = true
@@ -30,7 +33,7 @@ zeroize.workspace = true
 [dev-dependencies]
 shlex = "2"
 tempfile.workspace = true
-tokio = { version = "1", features = ["io-util", "net"] }
+tokio = { version = "1", features = ["io-util", "process"] }
 
 [lints]
 workspace = true

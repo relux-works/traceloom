@@ -15,7 +15,8 @@ use crate::{
 };
 
 #[derive(Parser)]
-#[command(name = "traceloom", version, color = ColorChoice::Never)]
+#[command(name = "traceloom", version, color = ColorChoice::Never,
+    after_help = "Curator telemetry provider: traceloom attach-provider [--url URL] [--product ID]")]
 pub(crate) struct Cli {
     #[command(flatten)]
     pub options: Options,
@@ -77,7 +78,7 @@ pub(crate) enum Command {
 
 #[derive(Subcommand)]
 pub(crate) enum Auth {
-    Login(Login),
+    Login(Box<Login>),
     Status,
     Logout,
     Methods,
@@ -94,16 +95,26 @@ pub(crate) struct Login {
     #[arg(long)]
     pub genesis: Option<String>,
     /// Private JSON file containing one SealLink signing key.
-    #[arg(long, conflicts_with = "signer_url")]
+    #[arg(long, conflicts_with_all = ["signer_url", "seallink_home", "key_label", "key_alg"])]
     pub key_file: Option<PathBuf>,
-    #[arg(long)]
+    #[arg(long, conflicts_with_all = ["seallink_home", "key_label", "key_alg"])]
     pub signer_url: Option<String>,
+    /// Private SealLink home. Defaults to SEALLINK_SSO_HOME or $HOME/.seallink-sso.
+    #[arg(long, value_name = "DIR")]
+    pub seallink_home: Option<PathBuf>,
+    #[arg(long, value_name = "LABEL", conflicts_with = "key_alg")]
+    pub key_label: Option<String>,
+    #[arg(long, value_name = "ALG")]
+    pub key_alg: Option<String>,
     #[arg(long, value_parser = secret)]
     pub invite: Option<Zeroizing<String>>,
 }
 
 #[derive(Subcommand)]
 pub(crate) enum Admin {
+    /// Manage SealLink identities, project grants and invitations.
+    #[command(subcommand)]
+    Sso(SsoCmd),
     #[command(subcommand)]
     Products(Products),
     /// Manage ingest keys. Requires --product.
@@ -112,6 +123,102 @@ pub(crate) enum Admin {
     /// Manage the product webhook. Requires --product.
     #[command(subcommand)]
     Webhook(WebhookCmd),
+}
+
+#[derive(Args)]
+#[group(required = true, multiple = false)]
+pub(crate) struct Identity {
+    #[arg(long)]
+    pub name: Option<String>,
+    #[arg(long)]
+    pub sub: Option<String>,
+}
+
+const LEVELS: [&str; 6] = [
+    "viewer",
+    "triager",
+    "product_admin",
+    "read",
+    "write",
+    "admin",
+];
+
+#[derive(Subcommand)]
+pub(crate) enum SsoCmd {
+    /// Approve an identity. Pair --product with --level for a project grant.
+    Approve {
+        #[command(flatten)]
+        identity: Identity,
+        #[arg(long)]
+        role: Option<String>,
+        #[arg(long, value_parser = LEVELS)]
+        level: Option<String>,
+    },
+    #[command(subcommand)]
+    Invite(InviteCmd),
+    /// List grants by default, or modify a single product grant.
+    Grants(GrantsCmd),
+    /// Disable an identity, remove a product grant, or revoke an invite.
+    #[command(group(clap::ArgGroup::new("target").required(true).args(["name", "sub", "jti"])))]
+    Revoke {
+        #[arg(long)]
+        name: Option<String>,
+        #[arg(long)]
+        sub: Option<String>,
+        #[arg(long, conflicts_with = "product")]
+        jti: Option<String>,
+    },
+}
+
+#[derive(Subcommand)]
+pub(crate) enum InviteCmd {
+    /// Draft an unsigned invitation. Requires --product.
+    Create {
+        #[arg(long, value_parser = LEVELS)]
+        level: String,
+        #[arg(long)]
+        role: Option<String>,
+        #[arg(long)]
+        target: Option<String>,
+        #[arg(long)]
+        ttl: Option<String>,
+    },
+    /// Read one signed invitation from standard input.
+    Register {
+        #[arg(long, required = true)]
+        invite_token_stdin: bool,
+    },
+    List,
+}
+
+#[derive(Args)]
+pub(crate) struct GrantsCmd {
+    #[command(flatten)]
+    pub filters: GrantFilters,
+    #[command(subcommand)]
+    pub action: Option<GrantsAction>,
+}
+
+#[derive(Args)]
+pub(crate) struct GrantFilters {
+    #[arg(long)]
+    pub role: Option<String>,
+    #[arg(long)]
+    pub name: Option<String>,
+}
+
+#[derive(Subcommand)]
+pub(crate) enum GrantsAction {
+    List(GrantFilters),
+    /// Set a grant. Requires --product.
+    Set {
+        #[command(flatten)]
+        identity: Identity,
+        #[arg(long, value_parser = LEVELS)]
+        level: String,
+    },
+    /// Remove a grant. Requires --product.
+    Revoke(Identity),
 }
 
 #[derive(Subcommand)]
@@ -200,11 +307,12 @@ impl Command {
                     json!({ "query": query, "env": env, "take": take }),
                 )
             }
-            Self::Auth(Auth::Login(login)) => return Ok(Action::Login(Box::new(login))),
+            Self::Auth(Auth::Login(login)) => return Ok(Action::Login(login)),
             Self::Auth(Auth::Logout) => return Ok(Action::Logout),
             Self::Auth(Auth::Status) => Request::get(STATUS_PATH),
             Self::Auth(Auth::Methods) => Request::get("/v1/auth/methods").public(),
             Self::Admin(Admin::Products(products)) => products.prepare()?,
+            Self::Admin(Admin::Sso(cmd)) => cmd.prepare(options.product.as_deref())?,
             Self::Admin(Admin::Keys(keys)) => keys.prepare(product_path("keys")?)?,
             Self::Admin(Admin::Webhook(cmd)) => cmd.prepare(product_path("webhook")?),
         };
@@ -310,7 +418,11 @@ fn skill_bash_commands_parse() -> Result<(), String> {
         let number = index + 1;
         let args = shlex::split(line)
             .ok_or_else(|| format!("SKILL.md:{number} has invalid shell quoting"))?;
-        Cli::try_parse_from(args).map_err(|error| format!("SKILL.md:{number} {error}"))?;
+        if let Some(parsed) = crate::attach::parse(&args) {
+            parsed.map_err(|error| format!("SKILL.md:{number} {error}"))?;
+        } else {
+            Cli::try_parse_from(args).map_err(|error| format!("SKILL.md:{number} {error}"))?;
+        }
         parsed += 1;
     }
     assert!(parsed > 0, "no traceloom commands found in bash blocks");

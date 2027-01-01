@@ -17,6 +17,21 @@ traceloom auth login --url http://127.0.0.1:8080 --name id/operator.triager
 traceloom auth status --url http://127.0.0.1:8080
 ```
 
+### Native agent login
+
+By default, login opens `~/.seallink-sso/keys/<hex>.json`, where `<hex>` is the lowercase hex encoding of the identity name's UTF-8 bytes. Set `SEALLINK_SSO_HOME` or pass `--seallink-home` to choose a different home. Both directories must be owned by the current user with mode `0700`. The single-link key file must be `0600`. Symlinks, duplicate JSON keys and identity or network mismatches stop login.
+
+With multiple keys, select exactly one by label or algorithm. These commands show alternative selections.
+
+```bash
+traceloom auth login --name id/operator.triager --key-label daily
+traceloom auth login --name id/operator.triager --seallink-home "$HOME/.seallink-sso" --key-alg ed25519+ml-dsa-65
+```
+
+Explicit `--key-file` and `--signer-url` each select a separate login method. Automatic fallback to the local signer requires verified absence in the implicit default location with no selector. Only the resulting session goes into the private session cache. Set `TRACELOOM_SESSION_DIR` to isolate that cache.
+
+### Product operations
+
 Query issues, events, traces, and stats (`q` — read-only, product-scoped):
 
 ```bash
@@ -43,7 +58,7 @@ traceloom m --product prod-a 'mute(issue_id="iss_0123456789abcdef", expected_ver
 traceloom m --product prod-a 'link_ref(issue_id="iss_0123456789abcdef", expected_version=2, ref_value="ISSUE-42")'
 ```
 
-Product, key, and optional webhook administration (`product_admin` / `superadmin`):
+Global `admin` and `superadmin` can create and list products. An `admin` receives a project-scoped `product_admin` grant on creation. Key and webhook operations require the appropriate product capabilities. Only `superadmin` can archive products.
 
 ```bash
 traceloom admin products create prod-a --display-name "Product A"
@@ -55,7 +70,48 @@ traceloom admin webhook set --product prod-a --url https://hooks.example.test/tr
 traceloom admin webhook delete --product prod-a
 ```
 
+### Identity administration with `traceloom admin sso`
+
+The global `admin` role grants `products.create`, `products.read`, `sso.approve`, `sso.invite` and `users.manage`. Access to telemetry still requires a product grant. Use either `--name` or `--sub` for an identity. Supply `--product` and `--level` together on approval. The global `--product` and `TRACELOOM_PRODUCT` also apply here.
+
+```bash
+traceloom admin sso approve --name id/operator.triager --product prod-a --level triager
+traceloom admin sso grants --product prod-a --format compact
+traceloom admin sso grants list --name id/operator.triager --format json
+traceloom admin sso grants set --name id/operator.triager --product prod-a --level viewer
+traceloom admin sso grants revoke --name id/operator.triager --product prod-a
+```
+
+`invite create` returns an unsigned draft. Sign it in the identity CLI, then pipe the signed invite to the register command on standard input (16 KiB maximum). Reserve `--token` and `TRACELOOM_TOKEN` exclusively for the caller's session bearer. Keep signed invites out of arguments, environment variables and logs.
+
+```bash
+traceloom admin sso invite create --product prod-a --level viewer --target id/operator.triager --ttl 1h
+traceloom admin sso invite register --invite-token-stdin
+traceloom admin sso invite list --product prod-a
+```
+
+To revoke an invite, clear any global product selection and run `traceloom admin sso revoke --jti` with the invite's 64-character lowercase hexadecimal ID. For an identity, `revoke --name` with a product removes that grant. **Omitting the product disables the identity.**
+
+### Curator telemetry attachment
+
+Configure Curator to invoke the provider with an `attachment-provider/v1` JSON request on stdin. For example, the host can run the following command.
+
+```bash
+traceloom attach-provider --url http://127.0.0.1:9115 --product prod-a
+```
+
+Use the following slot and exact host allowlist.
+
+```toml
+slot = "telemetry"
+allowed_env_keys = ["TRACELOOM_URL", "TRACELOOM_PRODUCT", "TRACELOOM_SESSION_DIR"]
+```
+
+Request parameters `url` and `product` override those arguments. The provider defaults to `http://127.0.0.1:9115` and accepts an HTTPS or loopback HTTP origin. The host may supply a private seat directory or specify an absolute leaf in `params.session_dir`. The `check` operation is read-only. The `prepare` operation can create the private `traceloom` leaf under an existing `0700` seat. Neither operation opens the session cache. A failed 85 ms health probe returns `unavailable` with an empty environment and exit code 0. Inspect the JSON status before using the environment.
+
 ## 2. Embedded Read-Only WebUI
+
+The **Fleet Projects Overview Board** at `/` or `/ui` uses `GET /v1/ui/overview` to show authorized active products, ranked by regressions, open issues and recency. Filter by environment, compare hourly activity over the last 24 hours and open a product to investigate. The board reports truncation above 256 products.
 
 `traceloom-server` serves a self-hosted, zero-CDN, **strictly read-only** WebUI at `/` and `/ui`:
 

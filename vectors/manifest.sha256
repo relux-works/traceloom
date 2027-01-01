@@ -5,3 +5,4 @@ f6dc428a9ba9f77c5b48c697a9b8061e5bc291f7c74536bbeae3b87a83f323ef  conf-004-query
 c2ce281728c4e930125fd8bb3e33757ecb124a1e36940a3cafffff4a67e684ca  conf-005-client-contract.json
 98c25dcb57d24f95836da0d4f24a25e3f95135f0d787bcc2020cfcfb89bf8051  conf-006-webui-security.json
 4706e3498928d14df2a9aef4ee27dbe69391dde6c502fab85a7602335950bf86  conf-007-webhook-outbox.json
+a21076fb74b9971a691d55c038553847d55c8f8050390967f013bcea2afa0efe  conf-008-cli-attach-provider.json

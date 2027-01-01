@@ -2,10 +2,14 @@
 #![forbid(unsafe_code)]
 #![deny(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
+mod attach;
 mod auth;
 mod cli;
 mod client;
+mod custody;
 mod output;
+mod sso;
+mod strict_json;
 
 use clap::{Parser, error::ErrorKind};
 
@@ -15,6 +19,10 @@ pub use output::{CliError, CliOutput};
 
 /// Run one invocation, including the executable name as the first argument.
 pub async fn run_with_args(args: impl IntoIterator<Item = String>) -> Result<CliOutput, CliError> {
+    let args: Vec<_> = args.into_iter().collect();
+    if let Some(parsed) = attach::parse(&args) {
+        return attach::run(parsed?).await;
+    }
     let cli = match Cli::try_parse_from(args) {
         Ok(cli) => cli,
         Err(error)
@@ -47,13 +55,18 @@ pub async fn run_with_args(args: impl IntoIterator<Item = String>) -> Result<Cli
                 .or(cli.options.token.as_ref())
                 .map(|token| token.as_str());
             let status = request.path == STATUS_PATH;
-            let response = api.send(request, token).await?;
-            let response = if status {
+            let response = api.send(&request, token).await?;
+            let mut response = if status {
                 auth::status_summary(response)?
+            } else if let Some(filter) = &request.grants {
+                filter.apply(response)?
             } else {
                 response
             };
-            CliOutput::json(response, cli.options.format, token.as_slice())
+            if request.path.starts_with("/v1/sso/") {
+                output::scrub_sso_fields(&mut response);
+            }
+            CliOutput::json(response, cli.options.format, &request.secrets(token))
         }
     }
 }
