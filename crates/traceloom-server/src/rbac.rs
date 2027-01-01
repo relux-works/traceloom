@@ -19,12 +19,7 @@ pub fn traceloom_catalog() -> Catalog {
         ("admin", ROLE_PRODUCT_ADMIN),
     ];
     let mut capabilities = names(ATOMIC_CAPABILITIES);
-    for admin_cap in [
-        "sso.approve",
-        "sso.invite",
-        "users.manage",
-        "roles.manage",
-    ] {
+    for admin_cap in ["sso.approve", "sso.invite", "users.manage", "roles.manage"] {
         capabilities.push(admin_cap.to_owned());
     }
     Catalog {
