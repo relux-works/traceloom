@@ -1,7 +1,7 @@
-<!-- spec-sync: key=SPEC-008 type=spec state=accepted rev_no=1 rev_id=rev_7ddaebhoc2pnqxag75vslc7lra -->
+<!-- spec-sync: key=SPEC-008 type=spec state=accepted rev_no=2 rev_id=rev_uljp7kupkf2blerxghwmgzik34 -->
 
-> **Key:** `SPEC-008` · **Type:** `spec` · **State:** `accepted` · **Support:** `supported` · **Revision:** `r1` (`rev_7ddaebhoc2pnqxag75vslc7lra`)
-> **Grounded On:** [AXIOM-001](./AXIOM-001.md), [SPEC-003](./SPEC-003.md)
+> **Key:** `SPEC-008` · **Type:** `spec` · **State:** `accepted` · **Support:** `supported` · **Revision:** `r2` (`rev_uljp7kupkf2blerxghwmgzik34`)
+> **Grounded On:** [AXIOM-001](./AXIOM-001.md)
 > **Supports:** [CONF-008](./CONF-008.md)
 
 # SPEC-008: CLI Identity Administration, Native Local Keystore Login & Curator Telemetry Attachment Provider
@@ -43,8 +43,7 @@ The key words "MUST", "MUST NOT", "REQUIRED", "SHALL", "SHALL NOT", "SHOULD", "S
 
 ## 3. State Machine & Data Model
 `traceloom auth login`: `CLI Args -> Explicit Key File | Explicit Signer | Native Keystore (Single-Descriptor O_NOFOLLOW Read -> Unique AuthKey -> Sign Challenge -> Verify -> 0600 Session Cache) | (Verified ENOENT in Implicit Default Only -> Default Local Signer)`.
-`traceloom attach-provider`: `Stdin (<=65536B) -> Closed Request Parse -> Field/Custody Validation -> 85ms /healthz Probe -> Closed 7-Field Response (<=65536B incl. 
-, exit 0)`.
+`traceloom attach-provider`: `Stdin (<=65536B) -> Closed Request Parse -> Field/Custody Validation -> 85ms /healthz Probe -> Closed 7-Field Response (<=65536B incl. `\n`, exit 0)`.
 
 ## 4. Closed Contract & Refusal Codes
 - `traceloom auth login`: `INVALID_KEY_FILE` (exit 2), `LOCAL_KEY_NOT_FOUND` (exit 2), `LOCAL_KEY_SELECTOR_REQUIRED` (exit 2), `INVALID_IDENTITY` (exit 2), `SEALLINK_AUTH` (exit 3/1).

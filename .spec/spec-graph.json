@@ -1,5 +1,5 @@
 {
-  "board_seq": 224,
+  "board_seq": 226,
   "edges": [
     {
       "kind": "supports",
@@ -55,11 +55,6 @@
       "kind": "supports",
       "source": "SPEC-003",
       "target": "CONF-003"
-    },
-    {
-      "kind": "supports",
-      "source": "SPEC-003",
-      "target": "SPEC-008"
     },
     {
       "kind": "supports",
@@ -185,15 +180,15 @@
       "type": "spec"
     },
     {
-      "depth": 2,
+      "depth": 1,
       "entity_id": "ent_mrcebav2qumrb7wdzex246pjeu",
       "file": "specs/SPEC-008.md",
       "key": "SPEC-008",
-      "rev_id": "rev_7ddaebhoc2pnqxag75vslc7lra",
-      "rev_no": 1,
+      "rev_id": "rev_uljp7kupkf2blerxghwmgzik34",
+      "rev_no": 2,
       "state": "accepted",
       "support_state": "supported",
-      "title": "SPEC-008: CLI Identity Administration, Native Local Keystore Login & Curator Telemetry Attachment Provider",
+      "title": "SPEC-008: CLI Ergonomics (admin sso), Native SealLink Keystore Login & Curator attach-provider (slot=telemetry)",
       "type": "spec"
     },
     {
@@ -281,14 +276,14 @@
       "type": "conformance"
     },
     {
-      "depth": 3,
+      "depth": 2,
       "entity_id": "ent_2qplk5sgngxhfrcx6s47dwhuxu",
       "file": "specs/CONF-008.md",
       "key": "CONF-008",
       "rev_id": "rev_siqcwzrkrtfogw6afuybib5a5a",
       "rev_no": 1,
       "state": "accepted",
-      "support_state": "supported",
+      "support_state": "unsupported",
       "title": "CONF-008: CLI Identity Administration, Native Keystore Login & Curator Attachment Provider Conformance Suite",
       "type": "conformance"
     }
@@ -305,7 +300,7 @@
       "conformance": 8,
       "spec": 8
     },
-    "support_edges": 17,
+    "support_edges": 16,
     "total_nodes": 17
   }
 }

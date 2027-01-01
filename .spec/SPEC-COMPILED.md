@@ -1,7 +1,7 @@
 # TraceLoom — Unified Compiled Specification
 
-- **Board Sequence (`board_seq`):** `224`
-- **Published Nodes:** `17` (`17` support edges)
+- **Board Sequence (`board_seq`):** `226`
+- **Published Nodes:** `17` (`16` support edges)
 
 ## Table of Contents
 
@@ -15,7 +15,7 @@
   - [`SPEC-005` — SPEC-005: Thin Non-Blocking Platform Client Contract & traceloom-rs Reference Adapter](./specs/SPEC-005.md) (`accepted`)
   - [`SPEC-006` — SPEC-006: Embedded Strictly Read-Only WebUI, Fleet Projects Overview Board API & Strict CSP/Origin/Host Enforcement](./specs/SPEC-006.md) (`accepted`)
   - [`SPEC-007` — SPEC-007: Optional Per-Product SSRF-Hardened Webhook Outbox & Minimal Metadata Delivery Contract](./specs/SPEC-007.md) (`accepted`)
-  - [`SPEC-008` — SPEC-008: CLI Identity Administration, Native Local Keystore Login & Curator Telemetry Attachment Provider](./specs/SPEC-008.md) (`accepted`)
+  - [`SPEC-008` — SPEC-008: CLI Ergonomics (admin sso), Native SealLink Keystore Login & Curator attach-provider (slot=telemetry)](./specs/SPEC-008.md) (`accepted`)
 - **9. Executable Conformance Suites**
   - [`CONF-001` — CONF-001: Native JSON Ingest & Server-Side Sanitized DTO Conformance Suite](./specs/CONF-001.md) (`accepted`)
   - [`CONF-002` — CONF-002: Fingerprinting, Transactional Dedup & Issue FSM Conformance Suite](./specs/CONF-002.md) (`accepted`)
@@ -212,7 +212,7 @@ The key words "MUST", "MUST NOT", "REQUIRED", "SHALL", "SHALL NOT", "SHOULD", "S
 
 - **Key:** `SPEC-003` · **Type:** `spec` · **State:** `accepted` · **Support:** `supported` · **Depth:** `1` · **Revision:** `r5` (`rev_b3ecyi4buqi2yo3o44jzuur5d4`)
 - **Grounded On:** `AXIOM-001`
-- **Supports:** `CONF-003`, `SPEC-008`
+- **Supports:** `CONF-003`
 
 # SPEC-003: Dual Auth Perimeter, Federated Product-Scoped RBAC, Global Admin Least Privilege & Write-Only Key Custody
 
@@ -583,10 +583,10 @@ Outbox row FSM:
 
 ---
 
-### SPEC-008: CLI Identity Administration, Native Local Keystore Login & Curator Telemetry Attachment Provider
+### SPEC-008: CLI Ergonomics (admin sso), Native SealLink Keystore Login & Curator attach-provider (slot=telemetry)
 
-- **Key:** `SPEC-008` · **Type:** `spec` · **State:** `accepted` · **Support:** `supported` · **Depth:** `2` · **Revision:** `r1` (`rev_7ddaebhoc2pnqxag75vslc7lra`)
-- **Grounded On:** `AXIOM-001`, `SPEC-003`
+- **Key:** `SPEC-008` · **Type:** `spec` · **State:** `accepted` · **Support:** `supported` · **Depth:** `1` · **Revision:** `r2` (`rev_uljp7kupkf2blerxghwmgzik34`)
+- **Grounded On:** `AXIOM-001`
 - **Supports:** `CONF-008`
 
 # SPEC-008: CLI Identity Administration, Native Local Keystore Login & Curator Telemetry Attachment Provider
@@ -628,8 +628,7 @@ The key words "MUST", "MUST NOT", "REQUIRED", "SHALL", "SHALL NOT", "SHOULD", "S
 
 ## 3. State Machine & Data Model
 `traceloom auth login`: `CLI Args -> Explicit Key File | Explicit Signer | Native Keystore (Single-Descriptor O_NOFOLLOW Read -> Unique AuthKey -> Sign Challenge -> Verify -> 0600 Session Cache) | (Verified ENOENT in Implicit Default Only -> Default Local Signer)`.
-`traceloom attach-provider`: `Stdin (<=65536B) -> Closed Request Parse -> Field/Custody Validation -> 85ms /healthz Probe -> Closed 7-Field Response (<=65536B incl. 
-, exit 0)`.
+`traceloom attach-provider`: `Stdin (<=65536B) -> Closed Request Parse -> Field/Custody Validation -> 85ms /healthz Probe -> Closed 7-Field Response (<=65536B incl. `\n`, exit 0)`.
 
 ## 4. Closed Contract & Refusal Codes
 - `traceloom auth login`: `INVALID_KEY_FILE` (exit 2), `LOCAL_KEY_NOT_FOUND` (exit 2), `LOCAL_KEY_SELECTOR_REQUIRED` (exit 2), `INVALID_IDENTITY` (exit 2), `SEALLINK_AUTH` (exit 3/1).
@@ -751,7 +750,7 @@ Covers SSRF against RFC 1918, loopback, link-local cloud metadata (`169.254.169.
 
 ### CONF-008: CLI Identity Administration, Native Keystore Login & Curator Attachment Provider Conformance Suite
 
-- **Key:** `CONF-008` · **Type:** `conformance` · **State:** `accepted` · **Support:** `supported` · **Depth:** `3` · **Revision:** `r1` (`rev_siqcwzrkrtfogw6afuybib5a5a`)
+- **Key:** `CONF-008` · **Type:** `conformance` · **State:** `accepted` · **Support:** `unsupported` · **Depth:** `2` · **Revision:** `r1` (`rev_siqcwzrkrtfogw6afuybib5a5a`)
 - **Grounded On:** `SPEC-008`
 
 # CONF-008: CLI Identity Administration, Native Keystore Login & Curator Attachment Provider Conformance Suite
