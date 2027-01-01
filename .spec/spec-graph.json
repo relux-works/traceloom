@@ -1,5 +1,5 @@
 {
-  "board_seq": 243,
+  "board_seq": 245,
   "edges": [
     {
       "kind": "supports",
@@ -280,11 +280,11 @@
       "entity_id": "ent_2qplk5sgngxhfrcx6s47dwhuxu",
       "file": "specs/CONF-008.md",
       "key": "CONF-008",
-      "rev_id": "rev_rqwzk47gpxpbs5hweo4fqpk2eq",
-      "rev_no": 2,
+      "rev_id": "rev_ex7dpsc4eyu6ywthbdzcg42xde",
+      "rev_no": 3,
       "state": "accepted",
       "support_state": "supported",
-      "title": "CONF-008: CLI admin sso, Native Keystore Login & Curator attach-provider Conformance Suite",
+      "title": "CONF-008: CLI Identity Administration, Native Keystore Login & Curator Attachment Provider Conformance Suite",
       "type": "conformance"
     }
   ],
