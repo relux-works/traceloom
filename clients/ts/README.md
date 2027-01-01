@@ -6,16 +6,19 @@ key on the server.
 
 ## Browser fetch instrumentation
 
+In browsers and other runtimes without host `AsyncLocalStorage`,
+`createBrowserRelayClient` requires an explicit `fetch` function. Omitting it
+throws a `TypeError` at creation, even if `window.fetch` is available.
 Choose one of these ways to keep relay POSTs out of your fetch reports.
 
-- Call `createBrowserRelayClient(config)` before wrapping `window.fetch`.
-  The client keeps the fetch function it sees at creation.
-- Pass an unwrapped function as `config.fetch` if instrumentation is already installed.
-- In an existing wrapper, check `isTraceLoomRequest(input, init)` from
-  `traceloom-ts/browser` before cloning the arguments or scheduling any reports.
+- Capture the unwrapped `rawFetch` before patching `window.fetch` and pass
+  `fetch: rawFetch` to the client.
+- Pass a wrapper that checks `isTraceLoomRequest(input, init)` before cloning
+  the arguments or scheduling any reports. Forward marked calls directly to
+  the unwrapped function.
 
 ```ts
-import { isTraceLoomRequest } from "traceloom-ts/browser";
+import { createBrowserRelayClient, isTraceLoomRequest } from "traceloom-ts/browser";
 
 const rawFetch = window.fetch.bind(window);
 window.fetch = async (input, init) => {
@@ -24,16 +27,19 @@ window.fetch = async (input, init) => {
   // Report the application request here.
   return response;
 };
+
+const client = createBrowserRelayClient({ relayUrl: "/telemetry", fetch: window.fetch });
 ```
 
 The helper checks for the non-enumerable `TRACELOOM_INTERNAL_REQUEST` symbol
 on either argument. An ordinary request to the same URL stays eligible for
 instrumentation. The resolved URL is available as `client.relayUrl`.
 
-The client drops synchronous re-entry and uses host async storage when
-available. Without async storage, a wrapper that observes a relay POST can
-cause a feedback loop by reporting it from a promise callback or timer.
-Unrelated captures remain eligible while a POST is pending.
+The client drops synchronous re-entry. Only hosts with `AsyncLocalStorage`
+can omit `fetch` and use the global function captured at creation. Without
+that context, passing a wrapper that reports relay POSTs after `await`, in
+`.then()` or from a timer can cause a feedback loop. Unrelated captures
+remain eligible while a POST is pending.
 
 ## Node fatal exceptions
 

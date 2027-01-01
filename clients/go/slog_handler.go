@@ -12,6 +12,7 @@ type SlogHandlerOptions struct {
 }
 
 type captureKey struct{ client *Client }
+type suppressCaptureKey struct{}
 type forwardKey struct{ client *Client }
 type inForwardKey struct{}
 
@@ -49,11 +50,14 @@ func (h *slogHandler) Handle(ctx context.Context, r slog.Record) error {
 	// callback that logs with a fresh context has lost all forwarding markers.
 	const downstream = "(*slogHandler).forward"
 	origin := callingFrame("resolveAttr", "(*Client).export", downstream)
+	// The next handler sees forward as its nearest frame, even when this
+	// handler is below its capture threshold. Preserve the original exclusion.
+	suppressed := ctx.Value(suppressCaptureKey{}) != nil || origin == "resolveAttr" || origin == "(*Client).export"
 	if origin == downstream && ctx.Value(inForwardKey{}) == nil {
 		active = true
 	}
 	if h.client != nil && r.Level >= h.level.Level() {
-		if active || ctx.Value(key) != nil || origin == "resolveAttr" || origin == "(*Client).export" {
+		if active || suppressed || ctx.Value(key) != nil {
 			h.client.droppedReentrant.Add(1)
 		} else {
 			h.capture(r)
@@ -65,6 +69,9 @@ func (h *slogHandler) Handle(ctx context.Context, r slog.Record) error {
 	ctx = context.WithValue(ctx, key, true)
 	ctx = context.WithValue(ctx, forward, true)
 	ctx = context.WithValue(ctx, inForwardKey{}, true)
+	if suppressed {
+		ctx = context.WithValue(ctx, suppressCaptureKey{}, true)
+	}
 	return h.forward(ctx, r)
 }
 

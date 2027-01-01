@@ -195,8 +195,10 @@ func New(cfg Config) (*Client, error) {
 	}
 	client := cfg.httpClient()
 	ownsTransport := cfg.HTTPClient == nil || cfg.HTTPClient.Transport == nil
-	// Exporter logs must still reach the application's downstream handler.
+	// Suppress capture across clients even in transport goroutines, while
+	// still forwarding exporter logs to the application's downstream handler.
 	ctx = context.WithValue(ctx, captureKey{c}, true)
+	ctx = context.WithValue(ctx, suppressCaptureKey{}, true)
 	go func() {
 		defer close(c.done)
 		defer cancel()

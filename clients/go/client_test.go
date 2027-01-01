@@ -402,7 +402,7 @@ func checkPanic(t *testing.T, reentrant bool, drops uint64) {
 	c, s := startClient(t, nil, func(cfg *Config) {
 		cfg.HTTPClient = &http.Client{Transport: tr}
 	})
-	tr.hook = func() {
+	tr.hook = func(*http.Request) {
 		if reentrant {
 			CaptureRecovered(c, "nested transport panic")
 		}
@@ -832,12 +832,12 @@ func TestSlogDownstreamFreshContext(t *testing.T) {
 }
 
 type hookTransport struct {
-	hook func()
+	hook func(*http.Request)
 	once sync.Once
 }
 
 func (tr *hookTransport) RoundTrip(r *http.Request) (*http.Response, error) {
-	tr.once.Do(tr.hook)
+	tr.once.Do(func() { tr.hook(r) })
 	return http.DefaultTransport.RoundTrip(r)
 }
 
@@ -847,12 +847,70 @@ func TestSlogTransportWithoutRequestContext(t *testing.T) {
 		cfg.HTTPClient = &http.Client{Transport: tr}
 	})
 	logger := slog.New(NewSlogHandler(c, nil, nil))
-	tr.hook = func() { logger.Error("transport error") }
+	tr.hook = func(*http.Request) { logger.Error("transport error") }
 	logger.Error("outer")
 	drain(t, c)
 	s.received(t, 1)
 	if c.Stats().DroppedReentrant != 1 {
 		t.Fatal("transport log using a fresh context bypassed the capture guard")
+	}
+}
+
+func TestSlogChainedExporter(t *testing.T) {
+	for _, source := range []string{"fresh", "request"} {
+		t.Run(source, func(t *testing.T) {
+			a, first := startClient(t, nil, nil)
+			tr := new(hookTransport)
+			b, second := startClient(t, nil, func(cfg *Config) {
+				cfg.HTTPClient = &http.Client{Transport: tr}
+			})
+			var out strings.Builder
+			text := slog.NewTextHandler(&out, nil)
+			next := NewSlogHandler(b, text, &SlogHandlerOptions{MinLevel: slog.LevelWarn})
+			logger := slog.New(NewSlogHandler(a, next, &SlogHandlerOptions{MinLevel: slog.LevelError}))
+
+			// Run the hook only once and keep both queues open until logging
+			// finishes so shutdown cannot mask a recapture.
+			logged := make(chan struct{})
+			want := []string{"transport fresh", "transport warn"}
+			if source == "request" {
+				want = []string{"transport req"}
+				tr.hook = func(r *http.Request) {
+					// No exporter frame is visible in this goroutine.
+					go func() {
+						logger.ErrorContext(r.Context(), "transport req")
+						close(logged)
+					}()
+				}
+			} else {
+				tr.hook = func(*http.Request) {
+					logger.Error("transport fresh")
+					logger.Warn("transport warn")
+					close(logged)
+				}
+			}
+			logger.Warn("original")
+			select {
+			case <-logged:
+			case <-time.After(testWait):
+				t.Fatal("transport logging did not finish")
+			}
+			drain(t, b)
+			drain(t, a)
+			first.received(t, 0)
+			if env := decodeEnvelope(t, second.received(t, 1)[0]); env.Message != "original" {
+				t.Fatal("exported the wrong record")
+			}
+			if a.Stats() != (Stats{DroppedReentrant: 1}) ||
+				b.Stats() != (Stats{Enqueued: 1, Sent: 1, DroppedReentrant: uint64(len(want))}) {
+				t.Fatalf("unexpected exporter stats A=%+v B=%+v", a.Stats(), b.Stats())
+			}
+			for _, msg := range want {
+				if strings.Count(out.String(), msg) != 1 {
+					t.Fatalf("expected one downstream %q in %q", msg, out.String())
+				}
+			}
+		})
 	}
 }
 

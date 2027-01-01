@@ -206,10 +206,16 @@ fn lock_dir(path: &Path) -> DbResult<DirLock> {
     Ok(lock)
 }
 
+// Exclusive data-directory locking and 0700/0600 custody with O_NOFOLLOW
+// require Unix. Refuse before creating the directory or opening SQLite.
 #[cfg(not(unix))]
-fn lock_dir(path: &Path) -> DbResult<DirLock> {
-    std::fs::create_dir_all(path).map_err(|_| InsufficientStorage)?;
-    Ok(DirLock())
+fn lock_dir(_path: &Path) -> DbResult<DirLock> {
+    Err(InsufficientStorage.into())
+}
+
+#[cfg(not(unix))]
+pub fn permissions(_path: &Path) -> DbResult<()> {
+    Err(InsufficientStorage.into())
 }
 
 #[cfg(unix)]
@@ -242,13 +248,11 @@ fn secure(dir: &rustix::fd::OwnedFd, init: bool) -> rustix::io::Result<()> {
     Ok(())
 }
 
+#[cfg(unix)]
 pub fn permissions(path: &Path) -> DbResult<()> {
-    #[cfg(unix)]
     open_dir(path, false)
         .and_then(|dir| secure(&dir, false))
         .map_err(|_| InsufficientStorage)?;
-    #[cfg(not(unix))]
-    let _ = path;
     Ok(())
 }
 
@@ -389,6 +393,26 @@ mod tests {
         Ok(())
     }
 
+    #[cfg(not(unix))]
+    #[test]
+    fn refuse_before_directory_creation() -> Result<(), Box<dyn std::error::Error>> {
+        use crate::Fault::Domain;
+
+        let root = tempfile::tempdir()?;
+        let config = StoreConfig {
+            data_dir: root.path().join("data"),
+            ..StoreConfig::default()
+        };
+        assert!(matches!(open(&config), Err(Domain(InsufficientStorage))));
+        assert!(matches!(
+            permissions(&config.data_dir),
+            Err(Domain(InsufficientStorage))
+        ));
+        assert!(!config.data_dir.try_exists()?);
+        Ok(())
+    }
+
+    #[cfg(unix)]
     #[test]
     fn connection_contract() -> Result<(), Box<dyn std::error::Error>> {
         let dir = tempfile::tempdir()?;

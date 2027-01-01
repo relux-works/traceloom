@@ -4,6 +4,7 @@ import { test } from "node:test";
 import {
   TRACELOOM_INTERNAL_REQUEST, createBrowserRelayClient, installBrowserErrorHandlers, isTraceLoomRequest,
 } from "../src/browser.js";
+import type { BrowserRelayClient } from "../src/browser.js";
 import { createTraceLoomClient } from "../src/index.js";
 import { createObsErrorBoundaryHandler } from "../src/react.js";
 import type { ObsErrorInfo } from "../src/react.js";
@@ -51,6 +52,21 @@ test("relative and absolute same-origin POST, credentials and immutable headers"
     assert.equal(headers.has("authorization"), false);
     assert.equal(JSON.parse(String(init.body)).schema, ENVELOPE_SCHEMA);
   }
+});
+
+test("method-only relay delegates remain compatible and the factory exposes a string URL", async () => {
+  const client = createBrowserRelayClient({ ...config, fetch: globalThis.fetch });
+  const url: string = client.relayUrl;
+  const delegate: BrowserRelayClient = {
+    captureError: client.captureError,
+    captureEnvelope: client.captureEnvelope,
+    captureSpans: client.captureSpans,
+    stats: client.stats,
+    flush: client.flush,
+    shutdown: client.shutdown,
+  };
+  assert.equal(url, origin + relayUrl);
+  assert.equal(await delegate.shutdown(0), true);
 });
 
 test("only an explicit internal request marker excludes fetch instrumentation", () => {
@@ -116,6 +132,25 @@ test("relay credential checks cover inherited properties and tolerate cycles", (
   }
 });
 
+test("only unreadable unrelated inherited values are skipped during credential checks", () => {
+  class Relay {
+    origin = origin;
+    relayUrl = relayUrl;
+    fetch = globalThis.fetch;
+    get unrelated(): never { throw new Error("unrelated"); }
+  }
+  class WithValue extends Relay { get other() { return "tlk_forbidden"; } }
+  class WithKey extends Relay { get token(): never { throw new Error("unreadable"); } }
+  class WithBrokenOption extends Relay { get service(): string { throw new Error("service unavailable"); } }
+  assert.doesNotThrow(() => createBrowserRelayClient(new Relay()));
+  for (const input of [new WithValue(), new WithKey()]) {
+    assert.throws(() => createBrowserRelayClient(input), /credentials are forbidden/);
+  }
+  assert.throws(() => createBrowserRelayClient(new WithBrokenOption()), /service unavailable/);
+  const own = Object.defineProperty(new Relay(), "extra", { get() { throw new Error("own getter"); } });
+  assert.throws(() => createBrowserRelayClient(own), /own getter/);
+});
+
 test("relay retries are byte-stable, re-entrant capture is dropped and permanent errors settle", async t => {
   t.mock.method(process, "getBuiltinModule", () => undefined);
   const bodies: string[] = [];
@@ -130,7 +165,7 @@ test("relay retries are byte-stable, re-entrant capture is dropped and permanent
     if (bodies.length === 2) return new Response('{"deduplicated":true}', { status: 202 });
     return new Response(null, { status: 400 });
   });
-  const client = createBrowserRelayClient({ ...config, maxBackoffMs: 40, baseBackoffMs: 1 });
+  const client = createBrowserRelayClient({ ...config, fetch: globalThis.fetch, maxBackoffMs: 40, baseBackoffMs: 1 });
   const id = client.captureError("Error", "retry me");
   client.captureError("BadRequest", "permanent");
   assert.equal(await client.flush(2000), true);
@@ -170,8 +205,26 @@ test("host async storage drops a relay hook after await but admits unrelated cap
   assert.equal(await client.shutdown(1000), true);
 });
 
-for (const mode of ["client before wrapper", "explicit raw fetch", "marker check"]) {
-  test(mode + " excludes relay POSTs from promise and timer hooks without async storage", async t => {
+test("without host async storage a preinstalled global fetch wrapper is refused before any POST", t => {
+  t.mock.method(process, "getBuiltinModule", () => undefined);
+  let posts = 0;
+  let client: BrowserRelayClient;
+  t.mock.method(globalThis, "fetch", () => {
+    posts++;
+    return Promise.resolve(new Response(null, { status: 202 })).then(response => {
+      client.captureError("ThenHook", "reported fetch");
+      return response;
+    });
+  });
+  assert.throws(() => { client = createBrowserRelayClient({ origin, relayUrl }); }, {
+    name: "TypeError",
+    message: "Browser relay requires an explicit unwrapped or isTraceLoomRequest-excluding fetch option when host async context is unavailable",
+  });
+  assert.equal(posts, 0);
+});
+
+for (const mode of ["explicit raw fetch", "marker check"]) {
+  test(mode + " excludes relay POSTs from then, timer and await hooks without async storage", async t => {
     t.mock.method(process, "getBuiltinModule", () => undefined);
     const original = globalThis.fetch;
     t.after(() => { globalThis.fetch = original; });
@@ -184,11 +237,11 @@ for (const mode of ["client before wrapper", "explicit raw fetch", "marker check
     const rawFetch: typeof globalThis.fetch = async (input, init) => {
       if (String(input) === origin + relayUrl) {
         posts.push(JSON.parse(String(init?.body)).error_type);
-        if (posts.length === 1) await pending;
+        if (posts.length === 2) await pending;
       }
       return new Response(null, { status: 202 });
     };
-    const wrappedFetch: typeof globalThis.fetch = (input, init) => {
+    const wrappedFetch: typeof globalThis.fetch = async (input, init) => {
       if (mode === "marker check" && isTraceLoomRequest(input, init)) {
         skipped++;
         return rawFetch(input, init);
@@ -199,28 +252,35 @@ for (const mode of ["client before wrapper", "explicit raw fetch", "marker check
       reports.push(new Promise(resolve => {
         setTimeout(() => resolve(client.captureError("TimerHook", String(input))), 0);
       }));
-      return response;
+      const result = await response;
+      reports.push(Promise.resolve(client.captureError("AwaitHook", String(input))));
+      return result;
     };
-    globalThis.fetch = mode === "client before wrapper" ? rawFetch : wrappedFetch;
-    const client = createBrowserRelayClient(mode === "explicit raw fetch" ? { ...config, fetch: rawFetch } : config);
     globalThis.fetch = wrappedFetch;
+    const client = createBrowserRelayClient({ ...config, fetch: mode === "explicit raw fetch" ? rawFetch : wrappedFetch });
 
     assert.ok(client.captureError("Initial", "first"));
-    await Promise.resolve();
+    assert.equal(await client.flush(1000), true);
     assert.deepEqual(posts, ["Initial"]);
     assert.deepEqual(observed, []);
+    assert.equal(client.stats().sent, 1);
+
+    // Hold a second POST open while all three application hooks report.
+    assert.ok(client.captureError("Pending", "second"));
+    await Promise.resolve();
+    assert.deepEqual(posts, ["Initial", "Pending"]);
     const appUrl = origin + "/app";
     await globalThis.fetch(appUrl);
-    assert.equal(reports.length, 2);
+    assert.equal(reports.length, 3);
     assert.ok((await Promise.all(reports)).every(Boolean));
-    assert.equal(client.stats().enqueued, 3);
-    assert.deepEqual(posts, ["Initial"]);
+    assert.equal(client.stats().enqueued, 5);
+    assert.deepEqual(posts, ["Initial", "Pending"]);
     release();
     assert.equal(await client.shutdown(1000), true);
     assert.deepEqual(observed, [appUrl]);
-    assert.deepEqual(posts, ["Initial", "ThenHook", "TimerHook"]);
-    assert.equal(skipped, mode === "marker check" ? 3 : 0);
-    assert.equal(client.stats().sent, 3);
+    assert.deepEqual(posts, ["Initial", "Pending", "ThenHook", "AwaitHook", "TimerHook"]);
+    assert.equal(skipped, mode === "marker check" ? 5 : 0);
+    assert.equal(client.stats().sent, 5);
     assert.equal(client.stats().droppedReentrant, 0);
   });
 }

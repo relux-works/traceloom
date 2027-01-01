@@ -3,9 +3,7 @@ import type { ClientOptions, TraceLoomClient } from "./retry.js";
 
 export type { ClientStats } from "./retry.js";
 
-export interface BrowserRelayClient extends TraceLoomClient {
-  readonly relayUrl: string;
-}
+export type BrowserRelayClient = TraceLoomClient;
 
 export const TRACELOOM_INTERNAL_REQUEST = Symbol.for("traceloom.internalRequest");
 
@@ -28,9 +26,14 @@ export interface BrowserRelayConfig extends Omit<ClientOptions, "service"> {
   origin?: string;
   service?: string;
   headers?: HeadersInit;
-  /** Unwrapped transport. Defaults to the global fetch at client creation. */
+  /** Without host AsyncLocalStorage, pass raw fetch or a wrapper that excludes relay calls via isTraceLoomRequest. */
   fetch?: typeof globalThis.fetch;
 }
+
+const relayConfigKeys = new Set<string>([
+  "relayUrl", "origin", "service", "releaseSha", "headers", "fetch",
+  "queueCapacity", "maxRetries", "baseBackoffMs", "maxBackoffMs", "requestTimeoutMs",
+] satisfies (keyof BrowserRelayConfig)[]);
 
 interface ExportContext {
   run<T>(active: boolean, callback: () => T): T;
@@ -74,7 +77,18 @@ function rejectCredentials(value: unknown, seen = new WeakSet<object>()): void {
   }
   for (const name of names) {
     checkString(name, true);
-    rejectCredentials(Reflect.get(value, name), seen);
+    let entry: unknown;
+    if (Object.hasOwn(value, name) || relayConfigKeys.has(name)) {
+      entry = Reflect.get(value, name);
+    } else {
+      // Unrelated prototype accessors may require state this instance lacks.
+      try {
+        entry = Reflect.get(value, name);
+      } catch {
+        continue;
+      }
+    }
+    rejectCredentials(entry, seen);
   }
 }
 
@@ -95,7 +109,7 @@ function sameOriginUrl(relay: string, origin: string | undefined): string {
   return url.href;
 }
 
-export function createBrowserRelayClient(config: BrowserRelayConfig): BrowserRelayClient {
+export function createBrowserRelayClient(config: BrowserRelayConfig): BrowserRelayClient & { readonly relayUrl: string } {
   rejectCredentials(config);
   const options: ClientOptions = {
     service: config.service ?? "browser",
@@ -114,8 +128,13 @@ export function createBrowserRelayClient(config: BrowserRelayConfig): BrowserRel
   rejectCredentials(options.releaseSha);
   rejectCredentials(headers);
   headers.set("Content-Type", "application/json");
-  const transportFetch = config.fetch ?? globalThis.fetch;
   const exporting = exportContext();
+  // Check and use the same value even when fetch is an accessor.
+  const configuredFetch = config.fetch;
+  if (exporting === undefined && typeof configuredFetch !== "function") {
+    throw new TypeError("Browser relay requires an explicit unwrapped or isTraceLoomRequest-excluding fetch option when host async context is unavailable");
+  }
+  const transportFetch = configuredFetch ?? globalThis.fetch;
   const client = createQueuedClient(options, (_kind, body, signal) => {
     if (typeof transportFetch !== "function") throw new TypeError("Browser fetch unavailable");
     const init: RequestInit = {
@@ -131,7 +150,7 @@ export function createBrowserRelayClient(config: BrowserRelayConfig): BrowserRel
     const send = () => transportFetch.call(globalThis, url, init);
     return exporting ? exporting.run(true, send) : send();
   }, exporting ? () => exporting.getStore() === true : undefined);
-  return Object.defineProperty(client, "relayUrl", { value: url }) as BrowserRelayClient;
+  return Object.defineProperty(client, "relayUrl", { value: url }) as BrowserRelayClient & { readonly relayUrl: string };
 }
 
 export function installBrowserErrorHandlers(
