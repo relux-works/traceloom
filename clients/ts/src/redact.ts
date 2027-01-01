@@ -1,4 +1,5 @@
 export const REDACTED_MARKER = "[REDACTED]";
+export const REDACTED_OVERSIZED = "[REDACTED_OVERSIZED]";
 const encoder = new TextEncoder();
 const structuredToken = /(?<![A-Za-z0-9_])[A-Za-z]{2,8}_[0-9a-f]{16}\.[A-Za-z0-9_-]{20,128}(?![A-Za-z0-9_-])/g;
 
@@ -8,15 +9,53 @@ const queryValue = /([?&](?:token|access_token|refresh_token|id_token|api_key|ap
 const assignedValue = /(\b(?:password|passwd|secret|(?:access[_-]?|refresh[_-]?|id[_-]?)?token|(?:api|private|ingest)[_-]?key|obs[_-]?key(?:[_-]?file)?|cookie)\s*[:=]\s*)(?:"[^"]*"|'[^']*'|[^\s,;&]+)/;
 const sensitiveValue = new RegExp(queryValue.source + "|" + assignedValue.source, "gi");
 
-export function isSensitiveKey(key: string): boolean {
-  const compact = key.toLowerCase().replace(/[^a-z0-9]/g, "");
-  return /password|passwd|passphrase|secret|token|apikey|authorization|cookie|privatekey|signingkey|encryptionkey|masterkey|credential|ingestkey|traceloomkey|sessionid|creditcard|cardnumber|email|phone/.test(compact)
-    || /^(?:obskey(?:file)?|pwd|auth|bearer|session|ssn|cvv|cvc|pin|iban)$/.test(compact);
+export function exceedsKeyLimit(raw: string): boolean {
+  return raw.length > 65536 || encoder.encode(raw).length > 65536;
+}
+
+// CONF-003 with TraceLoom's additional exact keys and compounds on the last lines.
+const EXACT_SENSITIVE_KEYS = new Set(("authorization proxyauthorization cookie setcookie password passwd passphrase pwd " +
+  "secret clientsecret apikey xapikey token accesstoken refreshtoken idtoken sessiontoken csrftoken xsrftoken privatekey " +
+  "signingkey encryptionkey masterkey secretkey bearer credentials credential ssn socialsecuritynumber taxid tin creditcard " +
+  "cardnumber pan cvv cvc pin iban bankaccount email emailaddress phone phonenumber mobile ipaddress clientip xforwardedfor " +
+  "dob dateofbirth passport nationalid " +
+  "obskey obskeyfile ingestkey traceloomkey auth key sig signature session sessionid accesskey authkey").split(" "));
+const SENSITIVE_WORDS = new Set(("password passwd passphrase secret token cookie authorization credential credentials " +
+  "cvv cvc ssn email phone iban passport pin").split(" "));
+const SENSITIVE_COMPOUNDS = ("apikey privatekey secretkey signingkey encryptionkey masterkey creditcard cardnumber taxid " +
+  "nationalid bankaccount dateofbirth socialsecurity xforwardedfor clientip ipaddress " +
+  "ingestkey traceloomkey obskey accesskey sessionid authkey signature").split(" ");
+
+const upper = (c: string) => c >= "A" && c <= "Z";
+const lower = (c: string) => c >= "a" && c <= "z";
+const digit = (c: string) => c >= "0" && c <= "9";
+const asciiLower = (s: string) => s.replace(/[A-Z]/g, c => c.toLowerCase());
+
+export function tokenizeKey(key: string) {
+  const tokens: string[] = [];
+  let start = 0;
+  for (let i = 0; i <= key.length; i++) {
+    const c = key[i], prev = key[i - 1];
+    const delimiter = i === key.length || "_-. :".includes(c);
+    if (delimiter || (upper(c) && (lower(prev) || digit(prev) || (upper(prev) && lower(key[i + 1]))))) {
+      if (start < i) tokens.push(asciiLower(key.slice(start, i)));
+      start = delimiter ? i + 1 : i;
+    }
+  }
+  return tokens;
+}
+
+export function isSensitiveKey(key: string, extraSensitiveKeys: readonly string[] = []): boolean {
+  if (exceedsKeyLimit(key)) return true;
+  const tokens = tokenizeKey(key), compact = tokens.join("");
+  return EXACT_SENSITIVE_KEYS.has(compact) || tokens.some(t => SENSITIVE_WORDS.has(t))
+    || SENSITIVE_COMPOUNDS.some(part => compact.includes(part))
+    || extraSensitiveKeys.some(k => !exceedsKeyLimit(k) && tokenizeKey(k).join("") === compact);
 }
 
 /** Drop terminal/format controls before matching, then truncate only scrubbed UTF-8. */
 export function scrubString(raw: string, maxBytes = 4096, singleLine = false): string {
-  if (raw.length > 65536 || encoder.encode(raw).length > 65536) return "[REDACTED_OVERSIZED]";
+  if (exceedsKeyLimit(raw)) return REDACTED_OVERSIZED;
   const clean = raw
     .replace(/(?:\x1b\]|\x9d)[\s\S]*?(?:\x07|\x1b\\|\x9c|$)/g, "")
     .replace(/(?:\x1b\[|\x9b)[0-?]*[ -/]*[@-~]/g, "")

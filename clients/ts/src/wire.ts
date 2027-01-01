@@ -1,4 +1,4 @@
-import { isSensitiveKey, REDACTED_MARKER, scrubString } from "./redact.js";
+import { exceedsKeyLimit, isSensitiveKey, REDACTED_MARKER, REDACTED_OVERSIZED, scrubString } from "./redact.js";
 
 export const ENVELOPE_SCHEMA = "traceloom-envelope/v1";
 export const SPANS_SCHEMA = "traceloom-spans/v1";
@@ -208,13 +208,20 @@ class TextBudget {
     for (const raw in input) {
       if (!Object.hasOwn(input, raw)) continue;
       check(++count <= limit);
-      const value = input[raw];
-      if (debug) check(raw.length <= 4096 && value.length <= 4096);
-      const key = this.label(raw, 256);
+      if (debug) check(raw.length <= 4096);
+      const oversized = !debug && exceedsKeyLimit(raw);
+      const key = this.label(oversized ? REDACTED_OVERSIZED : raw, 256);
       check(!Object.hasOwn(output, key));
+      if (oversized || isSensitiveKey(raw) || (key !== raw && isSensitiveKey(key))) {
+        output[key] = REDACTED_MARKER;
+        // Retain the raw debug key for size checks without reading its value.
+        if (original) original[raw] = REDACTED_MARKER;
+        continue;
+      }
+      const value = input[raw];
+      if (debug) check(value.length <= 4096);
       this.charge(value);
-      output[key] = isSensitiveKey(raw) || isSensitiveKey(key)
-        ? REDACTED_MARKER : scrubString(value, debug ? 4096 : 2048, true);
+      output[key] = scrubString(value, debug ? 4096 : 2048, true);
       if (original) original[raw] = value;
     }
     if (original) {
