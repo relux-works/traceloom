@@ -1,6 +1,6 @@
 # TraceLoom — Unified Compiled Specification
 
-- **Board Sequence (`board_seq`):** `190`
+- **Board Sequence (`board_seq`):** `192`
 - **Published Nodes:** `15` (`14` support edges)
 
 ## Table of Contents
@@ -21,7 +21,7 @@
   - [`CONF-003` — CONF-003: Dual Auth Perimeter, Product & Global Admin RBAC & Key Custody Conformance Suite](./specs/CONF-003.md) (`accepted`)
   - [`CONF-004` — CONF-004: Scoped SQL Translation, Literal-Only FTS5 & Quota Admission Conformance Suite](./specs/CONF-004.md) (`accepted`)
   - [`CONF-005` — CONF-005: Thin Client Retry Classification, Backoff & Ring Drop Conformance Suite](./specs/CONF-005.md) (`accepted`)
-  - [`CONF-006` — CONF-006: WebUI Read-Only CSP, Origin/Host & DOM Text-Only Conformance Suite](./specs/CONF-006.md) (`accepted`)
+  - [`CONF-006` — CONF-006: WebUI Read-Only CSP, Overview Board, Origin/Host & DOM Hygiene Conformance Suite](./specs/CONF-006.md) (`accepted`)
   - [`CONF-007` — CONF-007: Webhook Outbox Idempotency, SSRF Refusal & Minimal Payload Conformance Suite](./specs/CONF-007.md) (`accepted`)
 
 ---
@@ -599,35 +599,14 @@ Shared language-neutral JSON conformance vectors (`vectors/conf-005-client-contr
 
 ---
 
-### CONF-006: WebUI Read-Only CSP, Origin/Host & DOM Text-Only Conformance Suite
+### CONF-006: WebUI Read-Only CSP, Overview Board, Origin/Host & DOM Hygiene Conformance Suite
 
-- **Key:** `CONF-006` · **Type:** `conformance` · **State:** `accepted` · **Support:** `unsupported` · **Depth:** `2` · **Revision:** `r1` (`rev_3r3gowyrf36pne4e22obfjy7ca`)
+- **Key:** `CONF-006` · **Type:** `conformance` · **State:** `accepted` · **Support:** `supported` · **Depth:** `2` · **Revision:** `r2` (`rev_xbtxtuyrc3i4wnkdn2p7xuo3vq`)
 - **Grounded On:** `SPEC-006`
 
-# CONF-006: WebUI Read-Only CSP, Origin/Host & DOM Text-Only Conformance Suite
+# CONF-006: WebUI Read-Only CSP, Overview Board, Origin/Host & DOM Hygiene Conformance Suite
 
-## 1. Scope & Non-Goals
-Executable language-neutral conformance vector suite (`vectors/conf-006-webui-security.json`) verifying `SPEC-006` WebUI read-only perimeter, strict CSP headers, cookie `Origin` validation, `Host` allowlist enforcement, and zero-`innerHTML`/zero-CDN static asset invariants.
-
-## 2. Terminology & Rules
-Normative terms ("MUST", "MUST NOT", "REQUIRED") follow RFC 2119 and RFC 8174. Every case in `vectors/conf-006-webui-security.json` MUST be executed against `traceloom-server` and embedded `webui/` assets with exact status, code, and header assertions.
-
-## 3. State Machine & Data Model
-Four vector groups: `csp_header_cases` (4 cases), `origin_cookie_cases` (8 cases), `host_allowlist_cases` (7 cases), and `static_asset_hygiene_cases` (5 cases) totaling 24 cases.
-
-## 4. Closed Contract & Refusal Codes
-All negative `Origin` and `Host` vectors MUST produce exact `403 Forbidden` (`FORBIDDEN`) RFC 9457 `application/problem+json` refusals. All WebUI asset routes MUST emit the exact `Content-Security-Policy` string from `SPEC-006`.
-
-## 5. Honest Threat Model
-Covers stored XSS sink regression, inline script/style drift, CSRF via missing or cross-origin `Origin` on cookie requests, DNS rebinding via unallowlisted/userinfo `Host` headers, and accidental mutation route links in Stage-1 read-only WebUI.
-
-## 6. Conformance Matrix
-| Group | Count | Target |
-|---|---:|---|
-| `csp_header_cases` | 4 | `traceloom-server` WebUI router |
-| `origin_cookie_cases` | 8 | `traceloom-server` cookie `Origin` middleware |
-| `host_allowlist_cases` | 7 | `traceloom-server` `Host` allowlist middleware |
-| `static_asset_hygiene_cases` | 5 | Embedded `webui/{index.html,app.js,styles.css}` |
+Executable conformance suite at `vectors/conf-006-webui-security.json` covering `SPEC-006` r2: exact strict CSP and security headers across all 5 embedded assets (`/`, `/ui`, `/assets/tokens.css`, `/assets/styles.css`, `/assets/app.js`), cookie-Origin enforcement (8 cases), Host allowlist enforcement (7 cases), zero-`<form>` / zero-inline-style / text-only DOM / narrow `traceloom_ui_theme_v1`-only storage hygiene checks (5 groups), `GET /v1/ui/overview` multi-tenant snapshot & ranking tests, and live real-binary Playwright + `@axe-core/playwright` E2E across Overview + Explorer × Dark/Light/HC × desktop/tablet/mobile/320px reflow.
 
 ---
 
