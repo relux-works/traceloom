@@ -3,7 +3,7 @@
 > Generated specification snapshot from published knowledge nodes (accepted, superseded, deprecated, retired). Do not hand-edit; regenerate from the source knowledge board.
 
 - **Project:** `TraceLoom`
-- **Board Sequence (`board_seq`):** `116`
+- **Board Sequence (`board_seq`):** `146`
 - **Published Nodes:** `15` (`14` epistemic edges)
 - **Artifacts:** [SPEC-COMPILED.md](./SPEC-COMPILED.md) · [spec-graph.json](./spec-graph.json) · `./specs/<KEY>.md`
 
@@ -18,11 +18,11 @@
 | [SPEC-004](./specs/SPEC-004.md) | `spec` | `accepted` | `supported` | r1 (`rev_ayvl2m6wwxgd73mall44pz6ol4`) | SPEC-004: Single-Writer Microbatched SQLite Storage, Admission Control, Scoped SQL & Literal-Only FTS5 |
 | [SPEC-005](./specs/SPEC-005.md) | `spec` | `accepted` | `supported` | r1 (`rev_unvpkptcw6tuyb5td22hldlwui`) | SPEC-005: Thin Non-Blocking Platform Client Contract & traceloom-rs Reference Adapter |
 | [SPEC-006](./specs/SPEC-006.md) | `spec` | `accepted` | `supported` | r1 (`rev_4576hxg7kkyalobh6qznagtkca`) | SPEC-006: Embedded Strictly Read-Only WebUI Security, CSP, Origin/Host Enforcement & Authenticated Read Surface |
-| [SPEC-007](./specs/SPEC-007.md) | `spec` | `accepted` | `supported` | r1 (`rev_qz2xzyrpx6takjirm4ma363qzm`) | SPEC-007: Optional Per-Product SSRF-Hardened Webhook Outbox & Minimal Metadata Delivery Contract |
+| [SPEC-007](./specs/SPEC-007.md) | `spec` | `accepted` | `supported` | r2 (`rev_6wkmtt73pypyrnaasvatynn2q4`) | SPEC-007: Optional Per-Product SSRF-Hardened Webhook Outbox & Minimal Metadata Delivery Contract |
 | [CONF-001](./specs/CONF-001.md) | `conformance` | `accepted` | `supported` | r1 (`rev_tiup4wycaytixdn4jl7macn7va`) | CONF-001: Native JSON Ingest & Server-Side Sanitized DTO Conformance Suite |
 | [CONF-002](./specs/CONF-002.md) | `conformance` | `accepted` | `supported` | r1 (`rev_z3a5by35hipf43mifyxnyidiwi`) | CONF-002: Fingerprinting, Transactional Dedup & Issue FSM Conformance Suite |
 | [CONF-003](./specs/CONF-003.md) | `conformance` | `accepted` | `supported` | r2 (`rev_ptko7rej5kygrdh32gl3i3tdjq`) | CONF-003: Dual Auth Perimeter, Product RBAC & Key Custody Conformance Suite |
 | [CONF-004](./specs/CONF-004.md) | `conformance` | `accepted` | `supported` | r2 (`rev_3wvisv7l6mc6csop77ipvrmrwe`) | CONF-004: Scoped SQL Translation, Literal-Only FTS5 & Quota Admission Conformance Suite |
 | [CONF-005](./specs/CONF-005.md) | `conformance` | `accepted` | `supported` | r1 (`rev_6dh4e4xcbtrzctzmjpyxghwsau`) | CONF-005: Thin Client Retry Classification, Backoff & Ring Drop Conformance Suite |
 | [CONF-006](./specs/CONF-006.md) | `conformance` | `accepted` | `supported` | r1 (`rev_3r3gowyrf36pne4e22obfjy7ca`) | CONF-006: WebUI Read-Only CSP, Origin/Host & DOM Text-Only Conformance Suite |
-| [CONF-007](./specs/CONF-007.md) | `conformance` | `accepted` | `supported` | r1 (`rev_6cdittchych2icqq6ftqumpvce`) | CONF-007: Webhook Outbox Idempotency, SSRF Refusal & Minimal Payload Conformance Suite |
+| [CONF-007](./specs/CONF-007.md) | `conformance` | `accepted` | `unsupported` | r1 (`rev_6cdittchych2icqq6ftqumpvce`) | CONF-007: Webhook Outbox Idempotency, SSRF Refusal & Minimal Payload Conformance Suite |

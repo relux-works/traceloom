@@ -1,5 +1,5 @@
 {
-  "board_seq": 116,
+  "board_seq": 146,
   "edges": [
     {
       "kind": "supports",
@@ -162,8 +162,8 @@
       "entity_id": "ent_oi7qxml2mkmayw2qgc7rzmamyy",
       "file": "specs/SPEC-007.md",
       "key": "SPEC-007",
-      "rev_id": "rev_qz2xzyrpx6takjirm4ma363qzm",
-      "rev_no": 1,
+      "rev_id": "rev_6wkmtt73pypyrnaasvatynn2q4",
+      "rev_no": 2,
       "state": "accepted",
       "support_state": "supported",
       "title": "SPEC-007: Optional Per-Product SSRF-Hardened Webhook Outbox & Minimal Metadata Delivery Contract",
@@ -249,7 +249,7 @@
       "rev_id": "rev_6cdittchych2icqq6ftqumpvce",
       "rev_no": 1,
       "state": "accepted",
-      "support_state": "supported",
+      "support_state": "unsupported",
       "title": "CONF-007: Webhook Outbox Idempotency, SSRF Refusal & Minimal Payload Conformance Suite",
       "type": "conformance"
     }

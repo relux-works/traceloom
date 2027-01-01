@@ -1,6 +1,6 @@
 <!-- spec-sync: key=CONF-007 type=conformance state=accepted rev_no=1 rev_id=rev_6cdittchych2icqq6ftqumpvce -->
 
-> **Key:** `CONF-007` · **Type:** `conformance` · **State:** `accepted` · **Support:** `supported` · **Revision:** `r1` (`rev_6cdittchych2icqq6ftqumpvce`)
+> **Key:** `CONF-007` · **Type:** `conformance` · **State:** `accepted` · **Support:** `unsupported` · **Revision:** `r1` (`rev_6cdittchych2icqq6ftqumpvce`)
 > **Grounded On:** [SPEC-007](./SPEC-007.md)
 
 # CONF-007: Webhook Outbox Idempotency, SSRF Refusal & Minimal Payload Conformance Suite

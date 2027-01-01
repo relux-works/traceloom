@@ -1,6 +1,6 @@
 # TraceLoom — Unified Compiled Specification
 
-- **Board Sequence (`board_seq`):** `116`
+- **Board Sequence (`board_seq`):** `146`
 - **Published Nodes:** `15` (`14` support edges)
 
 ## Table of Contents
@@ -466,7 +466,7 @@ Response headers invariant on all WebUI routes (`/`, `/ui`, `/assets/*`):
 
 ### SPEC-007: Optional Per-Product SSRF-Hardened Webhook Outbox & Minimal Metadata Delivery Contract
 
-- **Key:** `SPEC-007` · **Type:** `spec` · **State:** `accepted` · **Support:** `supported` · **Depth:** `1` · **Revision:** `r1` (`rev_qz2xzyrpx6takjirm4ma363qzm`)
+- **Key:** `SPEC-007` · **Type:** `spec` · **State:** `accepted` · **Support:** `supported` · **Depth:** `1` · **Revision:** `r2` (`rev_6wkmtt73pypyrnaasvatynn2q4`)
 - **Grounded On:** `AXIOM-001`
 - **Supports:** `CONF-007`
 
@@ -479,7 +479,7 @@ This specification defines the optional per-product HTTPS webhook configuration,
 - At most one optional HTTPS webhook configuration per product (`product_webhooks`), **disabled by default**, managed strictly by `product_admin` (`webhook.manage`) or `superadmin`.
 - Transactional enqueue inside the serialized SQLite issue commit transaction on `new` (`open`, `transition_gen = 1`) or `regressed` (`transition_gen += 1`) transitions when `enabled = 1`, `now >= next_eligible_at`, and per-product notification rate budget permits.
 - Deterministic receiver idempotency key `notification_id = sha256(u32be("v1") || u32be(product_id) || u32be(issue_id) || u64be(transition_gen))` (64 lowercase hex characters).
-- Bounded per-product outbox queue cap (evicting oldest pending rows on overflow with explicit dropped counter), exponential retry schedule (`1s`, `4s`, `16s`, `max_attempts = 3`, `expires_at`), immediate drop on permanent `4xx`, and durable resume of undelivered non-expired rows across process restarts/SIGKILL.
+- Bounded per-product outbox queue cap (evicting oldest unclaimed pending rows on overflow with explicit dropped counter while protecting active claimed deliveries), exponential backoff schedule (`1s`, `4s`, `16s`) with `max_attempts = 3` total attempts (waiting `1s` after failure 1 and `4s` after failure 2 before dropping on failure 3, plus `expires_at`), immediate drop on permanent `4xx`, and durable resume of undelivered non-expired rows across process restarts/SIGKILL.
 - Strict SSRF hardening at configuration time AND connect time (DNS resolution + peer IP validation), HTTPS-only default (explicit loopback-HTTP opt-in strictly for tests), disabled redirects, disabled implicit env proxies, `5s` connect/read timeouts, `4 KiB` response body cap, and strict minimal metadata-only JSON body.
 
 ### Non-Goals
@@ -492,8 +492,8 @@ The key words "MUST", "MUST NOT", "REQUIRED", "SHALL", "SHALL NOT", "SHOULD", "S
 - **TL-WH-002 (Transactional Enqueue & Cooldown):** Enqueue MUST occur inside the same `PRAGMA synchronous = FULL` SQLite transaction as the issue commit when and only when: (a) the issue transitions to `new` (`open`, `transition_gen = 1`) or `regressed` (`state = regressed`, `transition_gen += 1`), (b) the product has an enabled webhook, (c) `now >= next_eligible_at`, and (d) the per-product hourly/window notification budget is not exhausted. On enqueue, `next_eligible_at` MUST advance to `now + cooldown_secs`. Duplicate event ingests MUST NEVER enqueue a notification.
 - **TL-WH-003 (Deterministic `notification_id`):** Each enqueued row MUST compute `notification_id` as lowercase hex `SHA-256(u32be(2) || "v1" || u32be(len(product_id)) || product_id || u32be(len(issue_id)) || issue_id || u64be(transition_gen))` and enforce `UNIQUE(product_id, notification_id)` so retries and crash restarts deliver the exact same `notification_id` and never duplicate an already-delivered transition.
 - **TL-WH-004 (Bounded Outbox, Retry Backoff & Crash Recovery):**
-  1. Per-product pending outbox rows MUST be bounded (`max_outbox_rows_per_product`, default `256`). When full, the oldest pending row MUST be deleted and `outbox_dropped_total` incremented.
-  2. Delivery attempts MUST use exponential backoff delays `1s`, `4s`, `16s` (`max_attempts = 3`) and MUST drop expired rows (`now >= expires_at`) with counter accounting.
+  1. Per-product pending outbox rows MUST be bounded (`max_outbox_rows_per_product`, default `256`). Active deliveries MUST be atomically claimed (`claimed_at IS NOT NULL`) so overflow evicts ONLY the oldest unclaimed pending row (or drops the incoming row if all slots are actively claimed) and increments `outbox_dropped_total`; stale claims MUST reset to unclaimed on server startup.
+  2. Delivery attempts MUST use exponential backoff schedule `1s`, `4s`, `16s` with `max_attempts = 3` total attempts (waiting `1s` after failure 1 and `4s` after failure 2 before dropping on failure 3 without a `16s` wait) and MUST drop expired unclaimed rows (`now >= expires_at`) with counter accounting.
   3. HTTP `2xx` marks the row `delivered` (retaining `(product_id, notification_id)` deduplication receipt until expiry or deleting after marking delivered so restarts NEVER re-send a `2xx`-confirmed notification!).
   4. Permanent `4xx` responses (all `400..499`, except `429 Too Many Requests` and `408 Request Timeout` which MAY retry within `max_attempts`) MUST immediately drop the row without further retries.
   5. On server startup, the background delivery worker MUST resume all `pending` rows with `attempts < max_attempts` and `expires_at > now`, ensuring at-least-once delivery across SIGKILL/crash restarts.
@@ -508,12 +508,12 @@ The key words "MUST", "MUST NOT", "REQUIRED", "SHALL", "SHALL NOT", "SHOULD", "S
 ## 3. State Machine & Data Model
 Tables inside `traceloom.db`:
 - `product_webhooks(product_id PRIMARY KEY, enabled INTEGER NOT NULL, url TEXT NOT NULL, cooldown_secs INTEGER NOT NULL, max_per_hour INTEGER NOT NULL, next_eligible_at INTEGER NOT NULL, window_start INTEGER NOT NULL, window_count INTEGER NOT NULL, updated_at INTEGER NOT NULL)`
-- `notification_outbox(id INTEGER PRIMARY KEY AUTOINCREMENT, product_id TEXT NOT NULL, notification_id TEXT NOT NULL, issue_id TEXT NOT NULL, transition_gen INTEGER NOT NULL, payload_json TEXT NOT NULL, url TEXT NOT NULL, status TEXT NOT NULL CHECK(status IN ('pending','delivered','dropped')), attempts INTEGER NOT NULL, next_attempt_at INTEGER NOT NULL, expires_at INTEGER NOT NULL, created_at INTEGER NOT NULL, UNIQUE(product_id, notification_id))`
+- `notification_outbox(id INTEGER PRIMARY KEY AUTOINCREMENT, product_id TEXT NOT NULL, notification_id TEXT NOT NULL, issue_id TEXT NOT NULL, transition_gen INTEGER NOT NULL, payload_json TEXT NOT NULL, url TEXT NOT NULL, status TEXT NOT NULL CHECK(status IN ('pending','delivered','dropped')), attempts INTEGER NOT NULL, next_attempt_at INTEGER NOT NULL, expires_at INTEGER NOT NULL, created_at INTEGER NOT NULL, claimed_at INTEGER, UNIQUE(product_id, notification_id))`
 
 Outbox row FSM:
 - `pending` -> (connect-time IP check + HTTPS POST `2xx`) -> `delivered` (terminal; never re-sent on restart).
 - `pending` -> (permanent `4xx` except `408`/`429`, SSRF refusal, `attempts + 1 >= 3`, or `now >= expires_at`) -> `dropped` (terminal; `outbox_dropped_total += 1`).
-- `pending` -> (transient `5xx`/`429`/`408`/timeout with `attempts + 1 < 3` and `now < expires_at`) -> `pending` (`attempts += 1`, `next_attempt_at = now + backoff(attempts)` where backoff is `1s`, `4s`, `16s`).
+- `pending` -> (transient `5xx`/`429`/`408`/timeout with `attempts + 1 < 3` and `now < expires_at`) -> `pending` (`attempts += 1`, `claimed_at = NULL`, `next_attempt_at = now + backoff(attempts)` where `backoff(1)=1s`, `backoff(2)=4s`, `backoff(3)=16s`; with `max_attempts = 3`, failures 1 and 2 wait `1s` and `4s` respectively and failure 3 drops).
 
 ## 4. Closed Contract & Refusal Codes
 - `GET /v1/products/{product_id}/webhook` -> `200 OK` (current config or `{"enabled":false}`)
@@ -628,7 +628,7 @@ Covers stored XSS sink regression, inline script/style drift, CSRF via missing o
 
 ### CONF-007: Webhook Outbox Idempotency, SSRF Refusal & Minimal Payload Conformance Suite
 
-- **Key:** `CONF-007` · **Type:** `conformance` · **State:** `accepted` · **Support:** `supported` · **Depth:** `2` · **Revision:** `r1` (`rev_6cdittchych2icqq6ftqumpvce`)
+- **Key:** `CONF-007` · **Type:** `conformance` · **State:** `accepted` · **Support:** `unsupported` · **Depth:** `2` · **Revision:** `r1` (`rev_6cdittchych2icqq6ftqumpvce`)
 - **Grounded On:** `SPEC-007`
 
 # CONF-007: Webhook Outbox Idempotency, SSRF Refusal & Minimal Payload Conformance Suite
