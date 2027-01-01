@@ -553,10 +553,15 @@ async fn load(
     } else {
         None
     };
+    let workers = if phase == Phase::Stress {
+        u64::from(opts.concurrency.min(8))
+    } else {
+        u64::from(opts.concurrency)
+    };
     let plan = Plan {
         phase,
         count,
-        workers: u64::from(opts.concurrency),
+        workers,
         rps,
         start,
         end,
