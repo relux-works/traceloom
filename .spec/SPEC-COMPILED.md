@@ -1,6 +1,6 @@
 # TraceLoom — Unified Compiled Specification
 
-- **Board Sequence (`board_seq`):** `220`
+- **Board Sequence (`board_seq`):** `222`
 - **Published Nodes:** `17` (`17` support edges)
 
 ## Table of Contents
@@ -708,12 +708,12 @@ Shared language-neutral JSON conformance vectors (`vectors/conf-005-client-contr
 
 ### CONF-006: WebUI Read-Only CSP, Overview Board, Origin/Host & DOM Hygiene Conformance Suite
 
-- **Key:** `CONF-006` · **Type:** `conformance` · **State:** `accepted` · **Support:** `unsupported` · **Depth:** `2` · **Revision:** `r2` (`rev_xbtxtuyrc3i4wnkdn2p7xuo3vq`)
+- **Key:** `CONF-006` · **Type:** `conformance` · **State:** `accepted` · **Support:** `supported` · **Depth:** `2` · **Revision:** `r3` (`rev_z6ufq54mbsmluyctxzdn4kjo2i`)
 - **Grounded On:** `SPEC-006`
 
 # CONF-006: WebUI Read-Only CSP, Overview Board, Origin/Host & DOM Hygiene Conformance Suite
 
-Executable conformance suite at `vectors/conf-006-webui-security.json` covering `SPEC-006` r2: exact strict CSP and security headers across all 5 embedded assets (`/`, `/ui`, `/assets/tokens.css`, `/assets/styles.css`, `/assets/app.js`), cookie-Origin enforcement (8 cases), Host allowlist enforcement (7 cases), zero-`<form>` / zero-inline-style / text-only DOM / narrow `traceloom_ui_theme_v1`-only storage hygiene checks (5 groups), `GET /v1/ui/overview` multi-tenant snapshot & ranking tests, and live real-binary Playwright + `@axe-core/playwright` E2E across Overview + Explorer × Dark/Light/HC × desktop/tablet/mobile/320px reflow.
+Executable conformance suite at `vectors/conf-006-webui-security.json` (`26` vector entries) covering `SPEC-006` r4: exact strict CSP and security headers across all 6 embedded assets (`/`, `/ui`, `/assets/tokens.css`, `/assets/styles.css`, `/assets/app.js`, `/assets/favicon.svg`; `ui001..ui006`), cookie-Origin enforcement (8 cases), Host allowlist enforcement (7 cases), and static asset hygiene checks (5 groups: zero `innerHTML`/`eval`/CDN/`<form`/inline styles/`sessionStorage`/mutation paths; narrow `traceloom_ui_theme_v1`-only `localStorage`). Request-target scheme/authority checks, early framing header parity, `GET /v1/ui/overview` multi-tenant snapshot/deadline/ranking tests, and live real-binary Playwright + `@axe-core/playwright` E2E (`webui/e2e/stage2_webui.spec.mjs`) verify runtime behavior.
 
 ---
 
