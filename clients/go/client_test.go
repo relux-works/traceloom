@@ -464,13 +464,13 @@ func TestConfig(t *testing.T) {
 	for _, endpoint := range []string{
 		"http://example.test", "http://127.0.0.2", "http://[::ffff:127.0.0.1]",
 		"http://[localhost]", "http://[127.0.0.1]", "http://localhost:", "http://localhost:65536",
-		"http://localhost.example.test", "http://localhost.", "ftp://localhost",
+		"http://localhost.example.test", "http://localhost.", "http://localho\u017ft", "ftp://localhost",
 		"https://user:pass@collector.test", "https://@collector.test", "https://collector.test?",
 		"https://collector.test?q=1", "https://collector.test#", "https://collector.test/#x", "https:///path",
 	} {
 		reject(testConfig(endpoint))
 	}
-	for _, endpoint := range []string{"http://127.0.0.1", "http://[::1]", "http://localhost"} {
+	for _, endpoint := range []string{"http://127.0.0.1", "http://[::1]", "http://localhost", "http://LOCALHOST:9115"} {
 		local := testConfig(endpoint)
 		local.AllowInsecureHTTPLoopback = false
 		reject(local)
@@ -627,6 +627,36 @@ func TestNativeSanitizationBeforeDelivery(t *testing.T) {
 		!env.Frames[0].InApp || env.Frames[1].Path != "<HOME>/src/main.go" || env.Frames[1].Function != redacted ||
 		len(env.Breadcrumbs) != 1 || env.Breadcrumbs[0].Message != "first\n"+safeURL {
 		t.Fatal("queued message, tags, frames or breadcrumbs did not match the reporting profile")
+	}
+}
+
+func TestNativeHomePathsBeforeDelivery(t *testing.T) {
+	// CONF-004 err003, including paths embedded in native text.
+	const mac = "/" + "Users/devuser/src/app/main.rs"
+	const linux = "/ho" + "me/alice/x"
+	const windows = `c:\uSeRs\bob\src\main.go`
+	const message = "open  (" + mac + ":42), " + linux + "!\nretry " + windows + ". home=/Us\x1b[0mers/devuser."
+	const want = "open  (<HOME>/src/app/main.rs:42), <HOME>/x!\nretry <HOME>/src/main.go. home=<HOME>."
+	c := &Client{service: "test", queue: make(chan queuedItem, 1)}
+	if !c.CaptureEnvelope(Envelope{
+		Message:     message,
+		Breadcrumbs: []Breadcrumb{{Level: "info", Message: message}},
+		Tags:        map[string]string{"source": "at " + windows},
+		Frames:      []Frame{{Module: "in " + linux, Function: "read " + mac, Path: windows}},
+	}) {
+		t.Fatal("native capture refused")
+	}
+	env, body := queuedEnvelope(t, c)
+	for _, user := range []string{"devuser", "alice", "bob"} {
+		if strings.Contains(body, user) {
+			t.Fatal("home directory username reached the queue")
+		}
+	}
+	if env.Message != want || len(env.Breadcrumbs) != 1 || env.Breadcrumbs[0].Message != want ||
+		env.Tags["source"] != "at <HOME>/src/main.go" || len(env.Frames) != 1 ||
+		env.Frames[0].Module != "in <HOME>/x" || env.Frames[0].Function != "read <HOME>/src/app/main.rs" ||
+		env.Frames[0].Path != "<HOME>/src/main.go" {
+		t.Fatal("queued home paths or surrounding text changed unexpectedly")
 	}
 }
 

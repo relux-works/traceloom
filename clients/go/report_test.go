@@ -63,6 +63,29 @@ func TestReportConfigRefusals(t *testing.T) {
 	}
 }
 
+func TestLoopbackEndpointNormalization(t *testing.T) {
+	const want = "http://localhost:9115"
+	cfg, err := obskit.ParseReportConfig(map[string]string{
+		"OBS_DRIVER": "traceloom", "OBS_URL": "http://LOCALHOST:9115/",
+		"OBS_KEY": testKey(), "OBS_ALLOW_INSECURE_LOOPBACK_HTTP": "true",
+	})
+	if err != nil || cfg == nil || cfg.URL != want {
+		t.Fatal("obs-kit failed to normalize the loopback URL")
+	}
+	out, err := ConfigFromReportConfig(cfg, "test")
+	if err != nil || out == nil || out.Endpoint != want {
+		t.Fatal("report configuration failed to preserve the loopback origin")
+	}
+	direct := testConfig("http://LOCALHOST:9115")
+	if err := direct.validate(); err != nil || direct.Endpoint != want {
+		t.Fatal("native configuration failed to normalize the loopback origin")
+	}
+	secure := testConfig("HTTPS://Collector.TEST:9443/")
+	if err := secure.validate(); err != nil || secure.Endpoint != "https://collector.test:9443" {
+		t.Fatal("native configuration failed to normalize the HTTPS origin")
+	}
+}
+
 func TestNoncanonicalIngestKey(t *testing.T) {
 	raw := testKey()[:63] + "B"
 	key := obskit.NewRedactedString(raw)
@@ -214,6 +237,45 @@ func TestReporterErrorWire(t *testing.T) {
 	}) {
 		t.Fatal("tag promotion or redaction mismatch")
 	}
+}
+
+func TestSensitiveKeysBeforeQueueAdmission(t *testing.T) {
+	const private = "withhold-this-value"
+	keys := []string{
+		"access_key", "session_id", "signature", "auth_key", "auth", "key",
+		"OBS_KEY", "OBS_KEY_FILE", "ingestKey", "pwd", "email", "db.AcCeSs#KeY.v2",
+	}
+	tags := map[string]string{"monkey": "visible"}
+	attrs := []slog.Attr{slog.String("monkey", "visible")}
+	for _, key := range keys {
+		tags[key] = private
+		attrs = append(attrs, slog.String(key, private))
+	}
+	// One match exists only before formatting is removed, the other only after.
+	for _, key := range []string{"raw\x1b]signature\a", "se\x1b[31mssion-id"} {
+		tags[key] = private
+		attrs = append(attrs, slog.String(key, private))
+	}
+	c := &Client{service: "test", queue: make(chan queuedItem, 1)}
+	check := func(prefix string) {
+		t.Helper()
+		env, body := queuedEnvelope(t, c)
+		if strings.Contains(body, private) || env.Tags[prefix+"monkey"] != "visible" {
+			t.Fatal("queued tags leaked a value or masked an unrelated key")
+		}
+		for _, key := range append(keys, "raw", "session-id") {
+			if env.Tags[prefix+key] != redacted {
+				t.Errorf("missing redaction for %q", prefix+key)
+			}
+		}
+	}
+	if !c.CaptureEnvelope(Envelope{Tags: tags}) {
+		t.Fatal("native capture refused")
+	}
+	check("")
+	logger := slog.New(NewSlogHandler(c, nil, nil)).WithGroup("request")
+	logger.LogAttrs(context.Background(), slog.LevelError, "failed", attrs...)
+	check("request.")
 }
 
 func TestCollectorProblemProjection(t *testing.T) {

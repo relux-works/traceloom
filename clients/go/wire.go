@@ -184,6 +184,16 @@ func (b *budget) problem(p ProblemDetails) (*ProblemDetails, bool) {
 	return collectorProblem(built), true
 }
 
+// slog flattens groups into dotted labels. Check the attribute itself as
+// well as the full name so a group cannot hide an exact match such as "auth".
+func sensitiveLabel(key string) bool {
+	if sensitiveKey(key) {
+		return true
+	}
+	i := strings.LastIndexByte(key, '.')
+	return i >= 0 && sensitiveKey(key[i+1:])
+}
+
 func (b *budget) labels(src map[string]string, limit int) map[string]string {
 	if len(src) == 0 {
 		return nil
@@ -195,7 +205,7 @@ func (b *budget) labels(src map[string]string, limit int) map[string]string {
 			*b = -1
 			return nil
 		}
-		if len(k) > maxScrubBytes || sensitiveKey(k) || sensitiveKey(key) {
+		if len(k) > maxScrubBytes || sensitiveLabel(k) || key != k && sensitiveLabel(key) {
 			dst[key] = redacted
 		} else {
 			dst[key] = scrub(v, limit)
@@ -246,7 +256,9 @@ func (e Envelope) encode() (string, bool) {
 		}
 		safe := obskit.NewSafeFrame(scrubIngestKeys(f.Module), scrubIngestKeys(f.Function),
 			scrubIngestKeys(f.Path), nil, nil, f.InApp)
-		f.Module, f.Function, f.Path = safe.Module, safe.Function, safe.Path
+		f.Module = scrubHomePaths(safe.Module)
+		f.Function = scrubHomePaths(safe.Function)
+		f.Path = scrubHomePaths(safe.Path)
 	}
 	e.Breadcrumbs = append([]Breadcrumb(nil), e.Breadcrumbs...)
 	for i := range e.Breadcrumbs {

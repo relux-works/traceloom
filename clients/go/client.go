@@ -58,11 +58,12 @@ func (cfg *Config) validate() error {
 		return errors.New("traceloom: empty collector port")
 	}
 	// Hostname alone would also accept bracketed DNS names and IPv4.
-	loopback := authority == "127.0.0.1" || authority == "[::1]" || authority == "localhost"
+	loopback := authority == "127.0.0.1" || authority == "[::1]" ||
+		len(authority) == len("localhost") && strings.EqualFold(authority, "localhost")
 	if u.Scheme != "https" && !(cfg.AllowInsecureHTTPLoopback && u.Scheme == "http" && loopback) {
 		return errors.New("traceloom: HTTPS required except for explicit loopback HTTP")
 	}
-	cfg.Endpoint = u.Scheme + "://" + u.Host
+	cfg.Endpoint = strings.ToLower(u.Scheme) + "://" + strings.ToLower(u.Host)
 	if !validIngestKey(cfg.IngestKey) {
 		return errors.New("traceloom: invalid ingest key")
 	}
@@ -112,7 +113,7 @@ func (cfg Config) httpClient() *http.Client {
 		DialContext: func(ctx context.Context, network, addr string) (net.Conn, error) {
 			// Never resolve a cleartext localhost collector through DNS.
 			host, port, err := net.SplitHostPort(addr)
-			if err == nil && host == "localhost" && cleartext {
+			if err == nil && strings.EqualFold(host, "localhost") && cleartext {
 				conn, err := dialer.DialContext(ctx, network, net.JoinHostPort("127.0.0.1", port))
 				if err == nil {
 					return conn, nil
