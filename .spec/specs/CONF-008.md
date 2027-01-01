@@ -1,6 +1,6 @@
-<!-- spec-sync: key=CONF-008 type=conformance state=accepted rev_no=1 rev_id=rev_siqcwzrkrtfogw6afuybib5a5a -->
+<!-- spec-sync: key=CONF-008 type=conformance state=accepted rev_no=2 rev_id=rev_rqwzk47gpxpbs5hweo4fqpk2eq -->
 
-> **Key:** `CONF-008` · **Type:** `conformance` · **State:** `accepted` · **Support:** `unsupported` · **Revision:** `r1` (`rev_siqcwzrkrtfogw6afuybib5a5a`)
+> **Key:** `CONF-008` · **Type:** `conformance` · **State:** `accepted` · **Support:** `supported` · **Revision:** `r2` (`rev_rqwzk47gpxpbs5hweo4fqpk2eq`)
 > **Grounded On:** [SPEC-008](./SPEC-008.md)
 
 # CONF-008: CLI Identity Administration, Native Keystore Login & Curator Attachment Provider Conformance Suite
