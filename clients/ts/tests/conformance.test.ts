@@ -167,7 +167,11 @@ for (const c of vectors.ring_cases) {
         t.mock.method(globalThis, "fetch", async () => {
           await Promise.resolve();
           if (++calls === 1 && c.reentrant) {
-            process.emit("uncaughtExceptionMonitor", new Error("nested"), "uncaughtException");
+            (process as NodeJS.EventEmitter).emit(
+              "uncaughtExceptionMonitor",
+              new Error("nested"),
+              "uncaughtException",
+            );
           }
           return new Response(null, { status: 202 });
         });
@@ -278,7 +282,11 @@ test("monitor is opt-in, fatal, non-suppressing and removable", async t => {
   t.after(uninstall);
   assert.equal(process.listenerCount("uncaughtException"), before);
   assert.equal(process.listenerCount("uncaughtExceptionMonitor"), monitors + 1);
-  process.emit("uncaughtExceptionMonitor", new Error("fatal " + ingestKey), "uncaughtException");
+  (process as NodeJS.EventEmitter).emit(
+    "uncaughtExceptionMonitor",
+    new Error("fatal " + ingestKey),
+    "uncaughtException",
+  );
   uninstall();
   assert.equal(process.listenerCount("uncaughtExceptionMonitor"), monitors);
   assert.equal(await client.shutdown(5000), true);
