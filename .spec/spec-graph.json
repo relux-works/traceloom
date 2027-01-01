@@ -1,5 +1,5 @@
 {
-  "board_seq": 217,
+  "board_seq": 220,
   "edges": [
     {
       "kind": "supports",
@@ -165,8 +165,8 @@
       "entity_id": "ent_c2pk4polrjss73arovliq6steu",
       "file": "specs/SPEC-006.md",
       "key": "SPEC-006",
-      "rev_id": "rev_wui66gghquuokdglpxsi4hue6q",
-      "rev_no": 2,
+      "rev_id": "rev_dzkjtsvijt2k6yt3bz6wcu5efe",
+      "rev_no": 4,
       "state": "accepted",
       "support_state": "supported",
       "title": "SPEC-006: Embedded Strictly Read-Only WebUI, Fleet Projects Overview Board API & Strict CSP/Origin/Host Enforcement",
@@ -264,7 +264,7 @@
       "rev_id": "rev_xbtxtuyrc3i4wnkdn2p7xuo3vq",
       "rev_no": 2,
       "state": "accepted",
-      "support_state": "supported",
+      "support_state": "unsupported",
       "title": "CONF-006: WebUI Read-Only CSP, Overview Board, Origin/Host & DOM Hygiene Conformance Suite",
       "type": "conformance"
     },
