@@ -3,3 +3,5 @@ e2ac11c211ae83bff0f119026cb0ea9376eb4492da25ecae92defd57eeef83b0  conf-002-finge
 83e8ea641322586c19c0532c92b6a67998565aeccffbad2a09f2a4b815c52efd  conf-003-auth-rbac-keys.json
 f6dc428a9ba9f77c5b48c697a9b8061e5bc291f7c74536bbeae3b87a83f323ef  conf-004-query-fts-storage.json
 9e6179f1dd0153408a62c3feb1071660eb54d32a39baf4c07f2ca200ea42a764  conf-005-client-contract.json
+98c25dcb57d24f95836da0d4f24a25e3f95135f0d787bcc2020cfcfb89bf8051  conf-006-webui-security.json
+4706e3498928d14df2a9aef4ee27dbe69391dde6c502fab85a7602335950bf86  conf-007-webhook-outbox.json

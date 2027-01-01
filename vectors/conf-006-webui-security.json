@@ -1,0 +1,237 @@
+{
+  "schema_version": 1,
+  "suite_id": "CONF-006",
+  "spec_ref": "SPEC-006",
+  "expected_csp": "default-src 'self'; script-src 'self'; style-src 'self'; object-src 'none'; frame-ancestors 'none'; base-uri 'none'",
+  "csp_header_cases": [
+    {
+      "id": "ui001-root-html",
+      "path": "/",
+      "expected_status": 200,
+      "expected_content_type": "text/html; charset=utf-8"
+    },
+    {
+      "id": "ui002-ui-html",
+      "path": "/ui",
+      "expected_status": 200,
+      "expected_content_type": "text/html; charset=utf-8"
+    },
+    {
+      "id": "ui003-app-js",
+      "path": "/assets/app.js",
+      "expected_status": 200,
+      "expected_content_type": "text/javascript; charset=utf-8"
+    },
+    {
+      "id": "ui004-styles-css",
+      "path": "/assets/styles.css",
+      "expected_status": 200,
+      "expected_content_type": "text/css; charset=utf-8"
+    }
+  ],
+  "origin_cookie_cases": [
+    {
+      "id": "orig001-cookie-post-missing-origin-refused",
+      "method": "POST",
+      "has_cookie": true,
+      "has_bearer": false,
+      "host": "127.0.0.1:8080",
+      "origin": null,
+      "scheme": "http",
+      "expect_allow": false,
+      "expected_status": 403,
+      "expected_code": "FORBIDDEN"
+    },
+    {
+      "id": "orig002-cookie-post-cross-origin-refused",
+      "method": "POST",
+      "has_cookie": true,
+      "has_bearer": false,
+      "host": "127.0.0.1:8080",
+      "origin": "https://evil.example.test",
+      "scheme": "http",
+      "expect_allow": false,
+      "expected_status": 403,
+      "expected_code": "FORBIDDEN"
+    },
+    {
+      "id": "orig003-cookie-post-scheme-mismatch-refused",
+      "method": "POST",
+      "has_cookie": true,
+      "has_bearer": false,
+      "host": "app.example.test",
+      "origin": "http://app.example.test",
+      "scheme": "https",
+      "expect_allow": false,
+      "expected_status": 403,
+      "expected_code": "FORBIDDEN"
+    },
+    {
+      "id": "orig004-cookie-post-port-mismatch-refused",
+      "method": "POST",
+      "has_cookie": true,
+      "has_bearer": false,
+      "host": "127.0.0.1:8080",
+      "origin": "http://127.0.0.1:8081",
+      "scheme": "http",
+      "expect_allow": false,
+      "expected_status": 403,
+      "expected_code": "FORBIDDEN"
+    },
+    {
+      "id": "orig005-cookie-post-same-origin-allowed",
+      "method": "POST",
+      "has_cookie": true,
+      "has_bearer": false,
+      "host": "127.0.0.1:8080",
+      "origin": "http://127.0.0.1:8080",
+      "scheme": "http",
+      "expect_allow": true,
+      "expected_status": 200,
+      "expected_code": "OK"
+    },
+    {
+      "id": "orig006-cookie-get-cross-origin-refused",
+      "method": "GET",
+      "has_cookie": true,
+      "has_bearer": false,
+      "host": "127.0.0.1:8080",
+      "origin": "https://evil.example.test",
+      "scheme": "http",
+      "expect_allow": false,
+      "expected_status": 403,
+      "expected_code": "FORBIDDEN"
+    },
+    {
+      "id": "orig007-cookie-get-omitted-origin-allowed",
+      "method": "GET",
+      "has_cookie": true,
+      "has_bearer": false,
+      "host": "127.0.0.1:8080",
+      "origin": null,
+      "scheme": "http",
+      "expect_allow": true,
+      "expected_status": 200,
+      "expected_code": "OK"
+    },
+    {
+      "id": "orig008-bearer-post-without-origin-allowed",
+      "method": "POST",
+      "has_cookie": false,
+      "has_bearer": true,
+      "host": "127.0.0.1:8080",
+      "origin": null,
+      "scheme": "http",
+      "expect_allow": true,
+      "expected_status": 200,
+      "expected_code": "OK"
+    }
+  ],
+  "host_allowlist_cases": [
+    {
+      "id": "host001-loopback-ipv4-allowed",
+      "host": "127.0.0.1:8080",
+      "loopback": true,
+      "allowlist": [],
+      "expect_allow": true
+    },
+    {
+      "id": "host002-loopback-localhost-allowed",
+      "host": "localhost:8080",
+      "loopback": true,
+      "allowlist": [],
+      "expect_allow": true
+    },
+    {
+      "id": "host003-loopback-ipv6-allowed",
+      "host": "[::1]:8080",
+      "loopback": true,
+      "allowlist": [],
+      "expect_allow": true
+    },
+    {
+      "id": "host004-loopback-evil-host-refused",
+      "host": "evil.example.test:8080",
+      "loopback": true,
+      "allowlist": [],
+      "expect_allow": false
+    },
+    {
+      "id": "host005-userinfo-at-sign-refused",
+      "host": "user@127.0.0.1:8080",
+      "loopback": true,
+      "allowlist": [],
+      "expect_allow": false
+    },
+    {
+      "id": "host006-explicit-allowlist-allowed",
+      "host": "traceloom.example.test",
+      "loopback": false,
+      "allowlist": [
+        "traceloom.example.test"
+      ],
+      "expect_allow": true
+    },
+    {
+      "id": "host007-explicit-allowlist-unlisted-refused",
+      "host": "other.example.test",
+      "loopback": false,
+      "allowlist": [
+        "traceloom.example.test"
+      ],
+      "expect_allow": false
+    }
+  ],
+  "static_asset_hygiene_cases": [
+    {
+      "id": "hyg001-no-innerhtml",
+      "forbidden_patterns": [
+        "innerHTML",
+        "outerHTML",
+        "insertAdjacentHTML",
+        "document.write"
+      ]
+    },
+    {
+      "id": "hyg002-no-eval",
+      "forbidden_patterns": [
+        "eval(",
+        "new Function",
+        "setTimeout(\"",
+        "setInterval(\""
+      ]
+    },
+    {
+      "id": "hyg003-no-cdn-urls",
+      "forbidden_patterns": [
+        "https://cdn",
+        "http://cdn",
+        "unpkg.com",
+        "jsdelivr.net",
+        "cdnjs.cloudflare.com",
+        "fonts.googleapis.com"
+      ]
+    },
+    {
+      "id": "hyg004-no-inline-handlers-or-styles",
+      "forbidden_patterns": [
+        "onclick=",
+        "onerror=",
+        "onload=",
+        "<style>",
+        "javascript:"
+      ]
+    },
+    {
+      "id": "hyg005-no-mutation-endpoints",
+      "forbidden_patterns": [
+        "/mutate",
+        "/keys",
+        "/webhook",
+        "/v1/admin",
+        "localStorage",
+        "sessionStorage"
+      ]
+    }
+  ]
+}

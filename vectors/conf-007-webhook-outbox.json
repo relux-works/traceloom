@@ -1,0 +1,225 @@
+{
+  "schema_version": 1,
+  "suite_id": "CONF-007",
+  "spec_ref": "SPEC-007",
+  "notification_id_cases": [
+    {
+      "id": "nid001-new-issue",
+      "product_id": "prod_a",
+      "issue_id": "iss_0123456789abcdef",
+      "transition_gen": 1,
+      "expected_notification_id": "8764d978e4aca9b1da507ee2ebb285d9c32cb1d53f5f5010c21648d33520b560"
+    },
+    {
+      "id": "nid002-regressed-issue",
+      "product_id": "prod_a",
+      "issue_id": "iss_0123456789abcdef",
+      "transition_gen": 2,
+      "expected_notification_id": "0496b316bf8a5a48d662f84f3bff0328ce01ea788477992cde40c97615e69d6f"
+    },
+    {
+      "id": "nid003-different-product",
+      "product_id": "prod_b",
+      "issue_id": "iss_0123456789abcdef",
+      "transition_gen": 1,
+      "expected_notification_id": "f01bcd9d4cf85a29f3b6c16b6c6eef6eb0b7e8432676f733e854539deda40d0a"
+    },
+    {
+      "id": "nid004-high-gen",
+      "product_id": "prod_a",
+      "issue_id": "iss_fedcba9876543210",
+      "transition_gen": 42,
+      "expected_notification_id": "ebad0bd5030d189bc107a89ca8db5220e2a67c096d772a764a0cb64c6fc09de8"
+    }
+  ],
+  "ssrf_url_cases": [
+    {
+      "id": "url001-https-public-allowed",
+      "url": "https://hooks.example.test/traceloom",
+      "allow_loopback_http": false,
+      "expect_ok": true
+    },
+    {
+      "id": "url002-http-public-refused",
+      "url": "http://hooks.example.test/traceloom",
+      "allow_loopback_http": false,
+      "expect_ok": false,
+      "expected_code": "VALIDATION_FAILED"
+    },
+    {
+      "id": "url003-http-loopback-default-refused",
+      "url": "http://127.0.0.1:9999/hook",
+      "allow_loopback_http": false,
+      "expect_ok": false,
+      "expected_code": "VALIDATION_FAILED"
+    },
+    {
+      "id": "url004-http-loopback-optin-allowed",
+      "url": "http://127.0.0.1:9999/hook",
+      "allow_loopback_http": true,
+      "expect_ok": true
+    },
+    {
+      "id": "url005-http-public-with-loopback-optin-still-refused",
+      "url": "http://hooks.example.test/hook",
+      "allow_loopback_http": true,
+      "expect_ok": false,
+      "expected_code": "VALIDATION_FAILED"
+    },
+    {
+      "id": "url006-userinfo-refused",
+      "url": "https://user:pass@hooks.example.test/hook",
+      "allow_loopback_http": false,
+      "expect_ok": false,
+      "expected_code": "VALIDATION_FAILED"
+    },
+    {
+      "id": "url007-fragment-refused",
+      "url": "https://hooks.example.test/hook#frag",
+      "allow_loopback_http": false,
+      "expect_ok": false,
+      "expected_code": "VALIDATION_FAILED"
+    },
+    {
+      "id": "url008-metadata-ip-literal-refused",
+      "url": "https://169.254.169.254/latest/meta-data/",
+      "allow_loopback_http": true,
+      "expect_ok": false,
+      "expected_code": "VALIDATION_FAILED"
+    }
+  ],
+  "ssrf_ip_cases": [
+    {
+      "id": "ip001-public-v4-allowed",
+      "ip": "93.184.216.34",
+      "allow_loopback": false,
+      "expect_allow": true
+    },
+    {
+      "id": "ip002-public-v6-allowed",
+      "ip": "2606:2800:220:1:248:1893:25c8:1946",
+      "allow_loopback": false,
+      "expect_allow": true
+    },
+    {
+      "id": "ip003-loopback-v4-refused",
+      "ip": "127.0.0.1",
+      "allow_loopback": false,
+      "expect_allow": false
+    },
+    {
+      "id": "ip004-loopback-v4-optin-allowed",
+      "ip": "127.0.0.1",
+      "allow_loopback": true,
+      "expect_allow": true
+    },
+    {
+      "id": "ip005-loopback-v6-refused",
+      "ip": "::1",
+      "allow_loopback": false,
+      "expect_allow": false
+    },
+    {
+      "id": "ip006-loopback-v6-optin-allowed",
+      "ip": "::1",
+      "allow_loopback": true,
+      "expect_allow": true
+    },
+    {
+      "id": "ip007-rfc1918-10-refused",
+      "ip": "10.0.0.1",
+      "allow_loopback": true,
+      "expect_allow": false
+    },
+    {
+      "id": "ip008-rfc1918-172-refused",
+      "ip": "172.16.5.4",
+      "allow_loopback": true,
+      "expect_allow": false
+    },
+    {
+      "id": "ip009-rfc1918-192-refused",
+      "ip": "192.168.1.10",
+      "allow_loopback": true,
+      "expect_allow": false
+    },
+    {
+      "id": "ip010-metadata-linklocal-refused",
+      "ip": "169.254.169.254",
+      "allow_loopback": true,
+      "expect_allow": false
+    },
+    {
+      "id": "ip011-cgnat-refused",
+      "ip": "100.64.0.1",
+      "allow_loopback": true,
+      "expect_allow": false
+    },
+    {
+      "id": "ip012-ipv6-ula-refused",
+      "ip": "fd12:3456:789a::1",
+      "allow_loopback": true,
+      "expect_allow": false
+    },
+    {
+      "id": "ip013-ipv6-linklocal-refused",
+      "ip": "fe80::1",
+      "allow_loopback": true,
+      "expect_allow": false
+    },
+    {
+      "id": "ip014-ipv4-mapped-metadata-refused",
+      "ip": "::ffff:169.254.169.254",
+      "allow_loopback": true,
+      "expect_allow": false
+    }
+  ],
+  "retry_and_payload_cases": [
+    {
+      "id": "wh001-backoff-attempt-1",
+      "kind": "backoff",
+      "attempt": 1,
+      "expected_delay_secs": 1
+    },
+    {
+      "id": "wh002-backoff-attempt-2",
+      "kind": "backoff",
+      "attempt": 2,
+      "expected_delay_secs": 4
+    },
+    {
+      "id": "wh003-backoff-attempt-3",
+      "kind": "backoff",
+      "attempt": 3,
+      "expected_delay_secs": 16
+    },
+    {
+      "id": "wh004-status-200-delivered",
+      "kind": "status",
+      "http_status": 200,
+      "expected_outcome": "delivered"
+    },
+    {
+      "id": "wh005-status-400-dropped",
+      "kind": "status",
+      "http_status": 400,
+      "expected_outcome": "dropped"
+    },
+    {
+      "id": "wh006-status-503-retry",
+      "kind": "status",
+      "http_status": 503,
+      "expected_outcome": "retry"
+    }
+  ],
+  "allowed_payload_keys": [
+    "notification_id",
+    "product",
+    "env",
+    "issue_key",
+    "state",
+    "error_type",
+    "release_sha",
+    "issue_url"
+  ]
+}

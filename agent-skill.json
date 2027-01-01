@@ -1,0 +1,21 @@
+{
+  "schema_version": 6,
+  "capabilities": {
+    "network": [
+      "127.0.0.1",
+      "localhost"
+    ],
+    "filesystem": "home-config",
+    "exec": [
+      "traceloom"
+    ],
+    "secrets": [
+      "traceloom-session-token"
+    ],
+    "env_read": [
+      "TRACELOOM_URL",
+      "TRACELOOM_PRODUCT",
+      "TRACELOOM_TOKEN"
+    ]
+  }
+}
