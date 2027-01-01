@@ -3,8 +3,8 @@
 > Generated specification snapshot from published knowledge nodes (accepted, superseded, deprecated, retired). Do not hand-edit; regenerate from the source knowledge board.
 
 - **Project:** `TraceLoom`
-- **Board Sequence (`board_seq`):** `110`
-- **Published Nodes:** `12` (`11` epistemic edges)
+- **Board Sequence (`board_seq`):** `112`
+- **Published Nodes:** `13` (`12` epistemic edges)
 - **Artifacts:** [SPEC-COMPILED.md](./SPEC-COMPILED.md) · [spec-graph.json](./spec-graph.json) · `./specs/<KEY>.md`
 
 ## Table of Contents & Status
@@ -18,6 +18,7 @@
 | [SPEC-004](./specs/SPEC-004.md) | `spec` | `accepted` | `supported` | r1 (`rev_ayvl2m6wwxgd73mall44pz6ol4`) | SPEC-004: Single-Writer Microbatched SQLite Storage, Admission Control, Scoped SQL & Literal-Only FTS5 |
 | [SPEC-005](./specs/SPEC-005.md) | `spec` | `accepted` | `supported` | r1 (`rev_unvpkptcw6tuyb5td22hldlwui`) | SPEC-005: Thin Non-Blocking Platform Client Contract & traceloom-rs Reference Adapter |
 | [SPEC-006](./specs/SPEC-006.md) | `spec` | `accepted` | `supported` | r1 (`rev_4576hxg7kkyalobh6qznagtkca`) | SPEC-006: Embedded Strictly Read-Only WebUI Security, CSP, Origin/Host Enforcement & Authenticated Read Surface |
+| [SPEC-007](./specs/SPEC-007.md) | `spec` | `accepted` | `supported` | r1 (`rev_qz2xzyrpx6takjirm4ma363qzm`) | SPEC-007: Optional Per-Product SSRF-Hardened Webhook Outbox & Minimal Metadata Delivery Contract |
 | [CONF-001](./specs/CONF-001.md) | `conformance` | `accepted` | `supported` | r1 (`rev_tiup4wycaytixdn4jl7macn7va`) | CONF-001: Native JSON Ingest & Server-Side Sanitized DTO Conformance Suite |
 | [CONF-002](./specs/CONF-002.md) | `conformance` | `accepted` | `supported` | r1 (`rev_z3a5by35hipf43mifyxnyidiwi`) | CONF-002: Fingerprinting, Transactional Dedup & Issue FSM Conformance Suite |
 | [CONF-003](./specs/CONF-003.md) | `conformance` | `accepted` | `supported` | r2 (`rev_ptko7rej5kygrdh32gl3i3tdjq`) | CONF-003: Dual Auth Perimeter, Product RBAC & Key Custody Conformance Suite |

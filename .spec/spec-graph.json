@@ -1,5 +1,5 @@
 {
-  "board_seq": 110,
+  "board_seq": 112,
   "edges": [
     {
       "kind": "supports",
@@ -30,6 +30,11 @@
       "kind": "supports",
       "source": "AXIOM-001",
       "target": "SPEC-006"
+    },
+    {
+      "kind": "supports",
+      "source": "AXIOM-001",
+      "target": "SPEC-007"
     },
     {
       "kind": "supports",
@@ -143,6 +148,18 @@
       "type": "spec"
     },
     {
+      "depth": 1,
+      "entity_id": "ent_oi7qxml2mkmayw2qgc7rzmamyy",
+      "file": "specs/SPEC-007.md",
+      "key": "SPEC-007",
+      "rev_id": "rev_qz2xzyrpx6takjirm4ma363qzm",
+      "rev_no": 1,
+      "state": "accepted",
+      "support_state": "supported",
+      "title": "SPEC-007: Optional Per-Product SSRF-Hardened Webhook Outbox & Minimal Metadata Delivery Contract",
+      "type": "spec"
+    },
+    {
       "depth": 2,
       "entity_id": "ent_fx4xjox2apl7bf2thjmc2nnn2m",
       "file": "specs/CONF-001.md",
@@ -208,14 +225,14 @@
   "schema": "spec-graph/v2",
   "stats": {
     "by_state": {
-      "accepted": 12
+      "accepted": 13
     },
     "by_type": {
       "axiom": 1,
       "conformance": 5,
-      "spec": 6
+      "spec": 7
     },
-    "support_edges": 11,
-    "total_nodes": 12
+    "support_edges": 12,
+    "total_nodes": 13
   }
 }
