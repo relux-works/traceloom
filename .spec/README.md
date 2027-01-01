@@ -3,7 +3,7 @@
 > Generated specification snapshot from published knowledge nodes (accepted, superseded, deprecated, retired). Do not hand-edit; regenerate from the source knowledge board.
 
 - **Project:** `TraceLoom`
-- **Board Sequence (`board_seq`):** `26`
+- **Board Sequence (`board_seq`):** `69`
 - **Published Nodes:** `11` (`10` epistemic edges)
 - **Artifacts:** [SPEC-COMPILED.md](./SPEC-COMPILED.md) · [spec-graph.json](./spec-graph.json) · `./specs/<KEY>.md`
 
@@ -14,11 +14,11 @@
 | [AXIOM-001](./specs/AXIOM-001.md) | `axiom` | `accepted` | `supported` | r1 (`rev_7pjji7uyeoxtrdprxsr44ewkw4`) | AXIOM-001: TraceLoom Foundational Architecture & Security Invariants |
 | [SPEC-001](./specs/SPEC-001.md) | `spec` | `accepted` | `supported` | r1 (`rev_lqzghy25ccgmsr5ncrwzngoxrm`) | SPEC-001: Native JSON Ingest Protocols & Mandatory Server-Side Sanitized DTO Boundary |
 | [SPEC-002](./specs/SPEC-002.md) | `spec` | `accepted` | `supported` | r1 (`rev_rmjhwchleq22yrnfcjanqhzove`) | SPEC-002: Fingerprinting, Transactional Event/Span Deduplication, Issue FSM & Versioned Resolution |
-| [SPEC-003](./specs/SPEC-003.md) | `spec` | `accepted` | `supported` | r2 (`rev_p2nveww5axl7grpiifvgks53ye`) | SPEC-003: Dual Auth Perimeter, Federated Product-Scoped RBAC, Storage Isolation & Write-Only Key Custody |
+| [SPEC-003](./specs/SPEC-003.md) | `spec` | `accepted` | `supported` | r4 (`rev_wbdhotf6cftlnpeaq45gaisz3y`) | SPEC-003: Dual Auth Perimeter, Federated Product-Scoped RBAC, Storage Isolation & Write-Only Key Custody |
 | [SPEC-004](./specs/SPEC-004.md) | `spec` | `accepted` | `supported` | r1 (`rev_ayvl2m6wwxgd73mall44pz6ol4`) | SPEC-004: Single-Writer Microbatched SQLite Storage, Admission Control, Scoped SQL & Literal-Only FTS5 |
 | [SPEC-005](./specs/SPEC-005.md) | `spec` | `accepted` | `supported` | r1 (`rev_unvpkptcw6tuyb5td22hldlwui`) | SPEC-005: Thin Non-Blocking Platform Client Contract & traceloom-rs Reference Adapter |
 | [CONF-001](./specs/CONF-001.md) | `conformance` | `accepted` | `supported` | r1 (`rev_tiup4wycaytixdn4jl7macn7va`) | CONF-001: Native JSON Ingest & Server-Side Sanitized DTO Conformance Suite |
 | [CONF-002](./specs/CONF-002.md) | `conformance` | `accepted` | `supported` | r1 (`rev_z3a5by35hipf43mifyxnyidiwi`) | CONF-002: Fingerprinting, Transactional Dedup & Issue FSM Conformance Suite |
-| [CONF-003](./specs/CONF-003.md) | `conformance` | `accepted` | `supported` | r1 (`rev_j2rsf5waet3r4qihfjmevtscxi`) | CONF-003: Dual Auth Perimeter, Product RBAC & Key Custody Conformance Suite |
+| [CONF-003](./specs/CONF-003.md) | `conformance` | `accepted` | `unsupported` | r1 (`rev_j2rsf5waet3r4qihfjmevtscxi`) | CONF-003: Dual Auth Perimeter, Product RBAC & Key Custody Conformance Suite |
 | [CONF-004](./specs/CONF-004.md) | `conformance` | `accepted` | `supported` | r1 (`rev_eh7qa5hk524n5akiuvqnwb3t3a`) | CONF-004: Scoped SQL Translation, Literal-Only FTS5 & Quota Admission Conformance Suite |
 | [CONF-005](./specs/CONF-005.md) | `conformance` | `accepted` | `supported` | r1 (`rev_6dh4e4xcbtrzctzmjpyxghwsau`) | CONF-005: Thin Client Retry Classification, Backoff & Ring Drop Conformance Suite |

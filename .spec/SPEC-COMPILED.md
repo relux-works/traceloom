@@ -1,6 +1,6 @@
 # TraceLoom — Unified Compiled Specification
 
-- **Board Sequence (`board_seq`):** `26`
+- **Board Sequence (`board_seq`):** `69`
 - **Published Nodes:** `11` (`10` support edges)
 
 ## Table of Contents
@@ -204,7 +204,7 @@ The key words "MUST", "MUST NOT", "REQUIRED", "SHALL", "SHALL NOT", "SHOULD", "S
 
 ### SPEC-003: Dual Auth Perimeter, Federated Product-Scoped RBAC, Storage Isolation & Write-Only Key Custody
 
-- **Key:** `SPEC-003` · **Type:** `spec` · **State:** `accepted` · **Support:** `supported` · **Depth:** `1` · **Revision:** `r2` (`rev_p2nveww5axl7grpiifvgks53ye`)
+- **Key:** `SPEC-003` · **Type:** `spec` · **State:** `accepted` · **Support:** `supported` · **Depth:** `1` · **Revision:** `r4` (`rev_wbdhotf6cftlnpeaq45gaisz3y`)
 - **Grounded On:** `AXIOM-001`
 - **Supports:** `CONF-003`
 
@@ -224,7 +224,7 @@ The key words "MUST", "MUST NOT", "REQUIRED", "SHALL", "SHALL NOT", "SHOULD", "S
    - Write-only ingest (`POST /v1/ingest/envelope`, `POST /v1/ingest/spans`): MUST authenticate EXCLUSIVELY via `Authorization: Bearer tlk_...` (or `X-TraceLoom-Key: tlk_...`) and MUST reject federated identity session tokens/cookies with `401 INGEST_UNAUTHORIZED`.
    - Query, mutation, grep, product admin, and key admin routes (`/v1/products/{product_id}/...`, `/v1/admin/...`): MUST authenticate EXCLUSIVELY via the identity provider's `AuthenticatedCaller` (or `SuperadminCaller` for global product creation/archival) and MUST reject `tlk_` ingest keys with `401 UNAUTHORIZED`.
 2. **`TL-AUTH-002` (Shared `Arc<RoleRegistry>` & Closed RBAC Catalog):** TraceLoom MUST construct a single `Arc<RoleRegistry>` wired into both `AuthSdk::with_role_registry` and `RbacAdmin::new` with the exact closed atomic capability catalog:
-   - Capabilities: `issues.read`, `events.read`, `traces.read`, `search.read`, `issues.triage`, `keys.manage`, `retention.manage`, `webhook.manage`, `superadmin.manage`.
+   - Capabilities: product/domain capabilities `issues.read`, `events.read`, `traces.read`, `search.read`, `issues.triage`, `keys.manage`, `retention.manage`, `webhook.manage`, plus global break-glass identity-admin capabilities `superadmin.manage`, `sso.approve`, `sso.invite`, `users.manage`, `roles.manage` (13 total; break-glass capabilities are stripped from all non-superadmin effective grants).
    - Built-in presets:
      * `viewer` (`project`, level `read`): `issues.read`, `events.read`, `traces.read`, `search.read`.
      * `triager` (`project`, level `write`): `viewer` + `issues.triage`.
@@ -411,7 +411,7 @@ Shared language-neutral JSON conformance vectors (`vectors/conf-002-fingerprint-
 
 ### CONF-003: Dual Auth Perimeter, Product RBAC & Key Custody Conformance Suite
 
-- **Key:** `CONF-003` · **Type:** `conformance` · **State:** `accepted` · **Support:** `supported` · **Depth:** `2` · **Revision:** `r1` (`rev_j2rsf5waet3r4qihfjmevtscxi`)
+- **Key:** `CONF-003` · **Type:** `conformance` · **State:** `accepted` · **Support:** `unsupported` · **Depth:** `2` · **Revision:** `r1` (`rev_j2rsf5waet3r4qihfjmevtscxi`)
 - **Grounded On:** `SPEC-003`
 
 # CONF-003: Dual Auth Perimeter, Product RBAC & Key Custody Conformance Suite

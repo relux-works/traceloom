@@ -1,6 +1,6 @@
 <!-- spec-sync: key=CONF-003 type=conformance state=accepted rev_no=1 rev_id=rev_j2rsf5waet3r4qihfjmevtscxi -->
 
-> **Key:** `CONF-003` · **Type:** `conformance` · **State:** `accepted` · **Support:** `supported` · **Revision:** `r1` (`rev_j2rsf5waet3r4qihfjmevtscxi`)
+> **Key:** `CONF-003` · **Type:** `conformance` · **State:** `accepted` · **Support:** `unsupported` · **Revision:** `r1` (`rev_j2rsf5waet3r4qihfjmevtscxi`)
 > **Grounded On:** [SPEC-003](./SPEC-003.md)
 
 # CONF-003: Dual Auth Perimeter, Product RBAC & Key Custody Conformance Suite
