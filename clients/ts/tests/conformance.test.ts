@@ -1,17 +1,20 @@
 import assert from "node:assert/strict";
+import { spawn } from "node:child_process";
 import { randomBytes } from "node:crypto";
 import { once } from "node:events";
 import { readFileSync } from "node:fs";
 import { createServer } from "node:http";
 import type { IncomingHttpHeaders } from "node:http";
-import { test } from "node:test";
+import { describe, test } from "node:test";
 import type { TestContext } from "node:test";
 import { format, inspect } from "node:util";
+import { createBrowserRelayClient } from "../src/browser.js";
 import {
   ENVELOPE_SCHEMA, SPANS_SCHEMA, classifyHttpStatus, computeBackoffMs, createTraceLoomClient,
-  formatTraceparent, installUncaughtExceptionMonitor, parseRetryAfterMs, parseTraceparent,
+  formatTraceparent, installUncaughtExceptionMonitor, parseRetryAfterMs, parseTraceparent, sanitizeEnvelope,
 } from "../src/index.js";
-import type { NodeClientConfig, RetryAction, SpanRecord } from "../src/index.js";
+import type { EnvelopeInput, NodeClientConfig, RetryAction, SpanRecord } from "../src/index.js";
+import { createObsErrorBoundaryHandler } from "../src/react.js";
 
 const traceId = "4bf92f3577b34da6a3ce929d0e0e4736";
 const spanId = "00f067aa0ba902b7";
@@ -39,6 +42,8 @@ interface Reply {
 
 async function loopback(t: TestContext, replies: Reply[] = []) {
   const requests: Received[] = [];
+  let received!: (request: Received) => void;
+  const firstRequest = new Promise<Received>(resolve => { received = resolve; });
   const server = createServer((req, res) => {
     let body = "";
     req.setEncoding("utf8");
@@ -46,6 +51,7 @@ async function loopback(t: TestContext, replies: Reply[] = []) {
     req.on("end", () => {
       const reply = replies[requests.length] ?? { status: 202 };
       requests.push({ method: req.method, url: req.url, headers: req.headers, body, time: performance.now() });
+      if (requests.length === 1) received(requests[0]);
       res.statusCode = reply.status;
       if (reply.retryAfter !== undefined) res.setHeader("Retry-After", reply.retryAfter);
       if (reply.location) res.setHeader("Location", reply.location);
@@ -65,7 +71,7 @@ async function loopback(t: TestContext, replies: Reply[] = []) {
     endpoint: "http://127.0.0.1:" + address.port, allowInsecureHttpLoopback: true, service, ingestKey,
     baseBackoffMs: 2, maxBackoffMs: 40,
   };
-  return { requests, config };
+  return { requests, config, firstRequest };
 }
 
 function checkPost(request: Received, kind: "envelope" | "spans") {
@@ -93,13 +99,34 @@ type RingCase =
   | { id: "rg003-reentrant-panic-guard-skips-nested-capture"; reentrant: boolean; expected_dropped_reentrant: number };
 
 // Compiled tests live in clients/ts/dist-test/tests.
-const vectors: { suite_id: string; retry_cases: RetryCase[]; ring_cases: RingCase[] } = JSON.parse(
-  readFileSync(new URL("../../../../vectors/conf-005-client-contract.json", import.meta.url), "utf8"),
-);
+const vectors: {
+  suite_id: string;
+  default_queue_capacity: number;
+  retry_cases: RetryCase[];
+  ring_cases: RingCase[];
+} = JSON.parse(readFileSync(new URL("../../../../vectors/conf-005-client-contract.json", import.meta.url), "utf8"));
 assert.equal(vectors.suite_id, "CONF-005");
 assert.equal(vectors.retry_cases.length, 15);
 assert.equal(vectors.ring_cases.length, 3);
 assert.equal(new Set([...vectors.retry_cases, ...vectors.ring_cases].map(c => c.id)).size, 18);
+
+test("CONF-005 default capacity bounds both adapters before the first drain", async t => {
+  const capacity = vectors.default_queue_capacity;
+  assert.equal(capacity, 1024);
+  t.mock.method(globalThis, "fetch", async () => new Response(null, { status: 202 }));
+  for (const client of [
+    createTraceLoomClient({ service, ingestKey, endpoint: "https://collector.example.test" }),
+    createBrowserRelayClient({ origin: "https://app.example.test", relayUrl: "/telemetry" }),
+  ]) {
+    for (let i = 0; i <= capacity; i++) {
+      assert.equal(client.captureError("Queue", String(i)) !== null, i < capacity);
+    }
+    assert.equal(client.stats().enqueued, capacity);
+    assert.equal(client.stats().droppedQueueFull, 1);
+    assert.equal(await client.shutdown(5000), true);
+    assert.equal(client.stats().sent, capacity);
+  }
+});
 
 for (const c of vectors.retry_cases) {
   test(c.id, () => {
@@ -275,6 +302,8 @@ test("collector URL and key validation, private credentials and redirect refusal
 
 test("monitor is opt-in, fatal, non-suppressing and removable", async t => {
   const { config, requests } = await loopback(t);
+  // Forward to the real collector while isolating the in-process queue path.
+  t.mock.method(globalThis, "fetch");
   const client = createTraceLoomClient(config);
   const before = process.listenerCount("uncaughtException");
   const monitors = process.listenerCount("uncaughtExceptionMonitor");
@@ -289,11 +318,52 @@ test("monitor is opt-in, fatal, non-suppressing and removable", async t => {
   );
   uninstall();
   assert.equal(process.listenerCount("uncaughtExceptionMonitor"), monitors);
+  assert.equal(client.stats().enqueued, 1);
   assert.equal(await client.shutdown(5000), true);
   assert.equal(requests.length, 1);
   checkPost(requests[0], "envelope");
   assert.equal(JSON.parse(requests[0].body).level, "fatal");
   assert.match(requests[0].body, /"timestamp_ns":\d{19},/);
+});
+
+test("uncaught exception exits 1 and hands the same fatal event to a detached sender", { timeout: 10000 }, async t => {
+  const { config, firstRequest } = await loopback(t);
+  const sdk = new URL("../src/index.js", import.meta.url).href;
+  const source = `
+    import { writeSync } from "node:fs";
+    import { createTraceLoomClient, installUncaughtExceptionMonitor } from ${JSON.stringify(sdk)};
+    const client = createTraceLoomClient({
+      endpoint: process.env.COLLECTOR_URL, ingestKey: process.env.INGEST_KEY,
+      service: "crash-test", allowInsecureHttpLoopback: true,
+    });
+    const capture = client.captureError;
+    client.captureError = (...args) => {
+      const id = capture(...args);
+      if (id) writeSync(1, id);
+      return id;
+    };
+    installUncaughtExceptionMonitor(client);
+    throw new Error("fatal_subprocess_canary");
+  `;
+  const child = spawn(process.execPath, ["--input-type=module", "-e", source], {
+    env: { COLLECTOR_URL: config.endpoint, INGEST_KEY: ingestKey },
+    stdio: ["ignore", "pipe", "ignore"],
+    timeout: 5000,
+  });
+  let capturedId = "";
+  child.stdout.setEncoding("utf8").on("data", (chunk: string) => { capturedId += chunk; });
+  const [code, signal] = await once(child, "close");
+  assert.equal(signal, null);
+  assert.equal(code, 1);
+  assert.match(capturedId, /^[0-9a-f]{32}$/);
+  const request = await firstRequest;
+  checkPost(request, "envelope");
+  assert.ok(Buffer.byteLength(request.body) <= 32 * 1024);
+  const env = JSON.parse(request.body);
+  assert.equal(env.event_id, capturedId);
+  assert.equal(env.level, "fatal");
+  assert.equal(env.message, "fatal_subprocess_canary");
+  assert.equal(env.service, "crash-test");
 });
 
 test("u64, structural and encoded byte limits apply before enqueue", async t => {
@@ -320,13 +390,67 @@ test("u64, structural and encoded byte limits apply before enqueue", async t => 
   assert.equal(requests.length, 1);
 });
 
-test("traceparent preserves future version flags and emits sampled v00 only", () => {
+describe("obs-kit-ts@7b25d49 wire parity", () => {
   const ids = traceId + "-" + spanId;
-  const context = parseTraceparent("01-" + ids + "-ab-extra");
-  assert.deepEqual(context, { version: 1, traceId, parentId: spanId, flagsRaw: 171, emittedV00Flags: 1, isSampled: true });
-  assert.equal(formatTraceparent(context), "00-" + ids + "-01");
-  for (const invalid of ["ff-" + ids + "-01", "00-" + ids + "-01-more", "00-" + ids.toUpperCase() + "-00",
-    "00-" + "0".repeat(32) + "-" + spanId + "-00", "00-" + traceId + "-" + "0".repeat(16) + "-00"]) {
-    assert.throws(() => parseTraceparent(invalid));
-  }
+  const masked = "An internal error occurred. Reference trace_id when contacting support.";
+
+  test("traceparent keeps raw flags and emits only the sampled bit in v00", () => {
+    const v00 = parseTraceparent("00-" + ids + "-00");
+    assert.deepEqual(v00, { version: 0, traceId, parentId: spanId, flagsRaw: 0, emittedV00Flags: 0, isSampled: false });
+    assert.equal(formatTraceparent(v00), "00-" + ids + "-00");
+    const v01 = parseTraceparent("01-" + ids + "-ab-extra");
+    assert.deepEqual(v01, { version: 1, traceId, parentId: spanId, flagsRaw: 171, emittedV00Flags: 1, isSampled: true });
+    assert.equal(formatTraceparent(v01), "00-" + ids + "-01");
+  });
+
+  test("traceparent rejects invalid IDs, versions, encodings and oversized headers", () => {
+    const longest = ("01-" + ids + "-01-").padEnd(256, "x");
+    assert.equal(parseTraceparent(longest).version, 1);
+    for (const [raw, code] of [
+      ["ff-" + ids + "-01", "INVALID_VERSION"],
+      ["00-" + ids + "-01-more", "INVALID_FORMAT"],
+      ["00-" + ids.toUpperCase() + "-00", "INVALID_HEX"],
+      ["00-" + "0".repeat(32) + "-" + spanId + "-00", "ZERO_TRACE_ID"],
+      ["00-" + traceId + "-" + "0".repeat(16) + "-00", "ZERO_PARENT_ID"],
+      [longest + "x", "HEADER_TOO_LONG"],
+    ]) {
+      assert.throws(() => parseTraceparent(raw), { name: "TraceParseError", code });
+    }
+  });
+
+  test("5xx ProblemDetails mask private text and omit field_errors", () => {
+    const problem = {
+      type: "/internal", title: "private title", status: 503, detail: "private detail", code: "UNAVAILABLE",
+      trace_id: traceId, request_id: "req-1", field_errors: [{ field: "email", code: "BAD", message: "private" }],
+    };
+    const env = sanitizeEnvelope({ error_type: problem.code, message: "ops@example.test", problem }, service);
+    assert.deepEqual(env.problem, {
+      type: "about:blank", title: "Service Unavailable", status: 503, detail: masked,
+      code: "UNAVAILABLE", trace_id: traceId, request_id: "req-1",
+    });
+    assert.equal(env.message, "[REDACTED]");
+  });
+
+  test("ObsErrorBoundary forwards a frozen render diagnostic with component names", () => {
+    const diagnostic = Object.freeze({
+      code: "CLIENT_RENDER_ERROR", title: "Unexpected application error", detail: masked,
+      traceId, requestId: "req-2",
+    });
+    const info = Object.freeze({ ...diagnostic, diagnostic, problem: null, componentStack: ["Checkout", "App"] as const });
+    const captured: EnvelopeInput[] = [];
+    const handler = createObsErrorBoundaryHandler({
+      captureEnvelope(input) { captured.push(input); return true; },
+    });
+    handler(info);
+    assert.equal(captured.length, 1);
+    const [env] = captured;
+    assert.equal(env.error_type, diagnostic.code);
+    assert.equal(env.message, masked);
+    assert.equal(env.trace_id, traceId);
+    assert.equal(env.tags?.request_id, diagnostic.requestId);
+    assert.equal(env.service, "browser");
+    assert.equal(env.release_sha, undefined);
+    assert.equal(env.problem, undefined);
+    assert.deepEqual(env.frames?.map(frame => frame.function), info.componentStack);
+  });
 });

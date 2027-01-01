@@ -70,7 +70,7 @@ func (cfg *Config) validate() error {
 		return errors.New("traceloom: invalid service or release")
 	}
 	if cfg.QueueCapacity == 0 {
-		cfg.QueueCapacity = 256
+		cfg.QueueCapacity = 1024
 	}
 	if cfg.QueueCapacity < 16 || cfg.QueueCapacity > 16384 {
 		return errors.New("traceloom: queue capacity outside 16..16384")
@@ -264,19 +264,21 @@ func (c *Client) CaptureSpans(batch SpanBatch) bool {
 
 func (c *Client) enqueue(item queuedItem) bool {
 	// Shutdown is the only writer. Never wait behind it or send after close.
-	if c.admission.TryRLock() {
-		defer c.admission.RUnlock()
-		if !c.closed {
-			select {
-			case c.queue <- item:
-				c.enqueued.Add(1)
-				return true
-			default:
-			}
-		}
+	if !c.admission.TryRLock() {
+		return false
 	}
-	c.droppedQueueFull.Add(1)
-	return false
+	defer c.admission.RUnlock()
+	if c.closed {
+		return false
+	}
+	select {
+	case c.queue <- item:
+		c.enqueued.Add(1)
+		return true
+	default:
+		c.droppedQueueFull.Add(1)
+		return false
+	}
 }
 
 // Shutdown closes admission once. An expired context aborts pending exports.

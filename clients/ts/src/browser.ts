@@ -9,6 +9,20 @@ export interface BrowserRelayConfig extends Omit<ClientOptions, "service"> {
   origin?: string;
   service?: string;
   headers?: HeadersInit;
+  fetch?: typeof globalThis.fetch;
+}
+
+interface ExportContext {
+  run<T>(active: boolean, callback: () => T): T;
+  getStore(): boolean | undefined;
+}
+
+// Use host async context when available without importing Node in browser bundles.
+function exportContext(): ExportContext | undefined {
+  const host = globalThis as { process?: { getBuiltinModule?: (id: string) => unknown } };
+  const hooks = host.process?.getBuiltinModule?.("node:async_hooks") as
+    { AsyncLocalStorage?: new () => ExportContext } | undefined;
+  return hooks?.AsyncLocalStorage ? new hooks.AsyncLocalStorage() : undefined;
 }
 
 function checkString(value: string, field = false): void {
@@ -62,8 +76,10 @@ export function createBrowserRelayClient(config: BrowserRelayConfig): BrowserRel
   rejectCredentials(options.releaseSha);
   rejectCredentials(headers);
   headers.set("Content-Type", "application/json");
-  return createQueuedClient(options, (_kind, body, signal) =>
-    fetch(url, {
+  const exporting = exportContext();
+  return createQueuedClient(options, (_kind, body, signal) => {
+    const fetchFn = options.fetch ?? globalThis.fetch;
+    const send = () => fetchFn(url, {
       method: "POST",
       headers,
       body,
@@ -71,8 +87,9 @@ export function createBrowserRelayClient(config: BrowserRelayConfig): BrowserRel
       mode: "same-origin",
       credentials: "same-origin",
       redirect: "error",
-    })
-  );
+    });
+    return exporting ? exporting.run(true, send) : send();
+  }, exporting ? () => exporting.getStore() === true : undefined);
 }
 
 export function installBrowserErrorHandlers(

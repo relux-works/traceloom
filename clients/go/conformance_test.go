@@ -36,15 +36,20 @@ func TestCONF005(t *testing.T) {
 		t.Fatal(err)
 	}
 	var suite struct {
-		ID    string      `json:"suite_id"`
-		Retry []retryCase `json:"retry_cases"`
-		Ring  []ringCase  `json:"ring_cases"`
+		ID                   string      `json:"suite_id"`
+		DefaultQueueCapacity int         `json:"default_queue_capacity"`
+		Retry                []retryCase `json:"retry_cases"`
+		Ring                 []ringCase  `json:"ring_cases"`
 	}
 	if err := json.Unmarshal(data, &suite); err != nil {
 		t.Fatal(err)
 	}
 	if suite.ID != "CONF-005" || len(suite.Retry) != 15 || len(suite.Ring) != 3 {
 		t.Fatal("unexpected CONF-005 suite or case count")
+	}
+	c, _ := startClient(t, nil, nil)
+	if suite.DefaultQueueCapacity != 1024 || cap(c.queue) != suite.DefaultQueueCapacity {
+		t.Fatalf("default queue capacity %d, CONF-005 specifies %d", cap(c.queue), suite.DefaultQueueCapacity)
 	}
 	seen := make(map[string]bool)
 	for _, tc := range suite.Retry {
@@ -98,7 +103,7 @@ func checkRetryCase(t *testing.T, tc retryCase) {
 	if (header != nil) != (tc.Header != "") {
 		t.Fatal("incorrect Retry-After presence")
 	}
-	for _, attempt := range []uint32{0, 1, 4} {
+	for _, attempt := range []uint32{0, 1, 2, 4, 6, 10} {
 		ceiling := min(int64(100)<<attempt, tc.CapMS)
 		lo, hi := (ceiling+1)/2, ceiling
 		if tc.Header != "" {
@@ -141,8 +146,14 @@ func TestRetryTimingEdges(t *testing.T) {
 			t.Errorf("jitter %d: got %v, want %d ms", jitter, got, want)
 		}
 	}
-	short := time.Second
-	if got := ComputeBackoff(4, 100*time.Millisecond, 10*time.Second, &short, 255); got != 1600*time.Millisecond {
-		t.Errorf("Retry-After shortened local backoff to %v", got)
+	for after, want := range map[time.Duration]time.Duration{
+		-time.Second:    0,
+		0:               0,
+		3 * time.Second: 3 * time.Second,
+		time.Minute:     10 * time.Second,
+	} {
+		if got := ComputeBackoff(6, 100*time.Millisecond, 10*time.Second, &after, 255); got != want {
+			t.Errorf("attempt 6 with Retry-After %v: got %v, want %v", after, got, want)
+		}
 	}
 }

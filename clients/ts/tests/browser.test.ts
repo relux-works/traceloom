@@ -3,6 +3,7 @@ import { test } from "node:test";
 import { createBrowserRelayClient, installBrowserErrorHandlers } from "../src/browser.js";
 import { createObsErrorBoundaryHandler } from "../src/react.js";
 import type { ObsErrorInfo } from "../src/react.js";
+import { CLIENT_RELEASE_SHA, CLIENT_SERVICE, createQueuedClient } from "../src/retry.js";
 import { ENVELOPE_SCHEMA } from "../src/wire.js";
 import type { EnvelopeInput } from "../src/wire.js";
 
@@ -94,26 +95,51 @@ test("relay retries are byte-stable, re-entrant capture is dropped and permanent
   assert.equal(await client.shutdown(0), true);
 });
 
-test("an unrelated error queues while the first relay fetch is pending", async t => {
-  let release!: () => void;
-  const pending = new Promise<void>(resolve => { release = resolve; });
-  const messages: string[] = [];
-  t.mock.method(globalThis, "fetch", async (_url: unknown, init?: RequestInit) => {
-    messages.push(JSON.parse(String(init?.body)).message);
-    if (messages.length === 1) await pending;
-    return new Response(null, { status: 204 });
-  });
+test("a relay fetch completion cannot enqueue its own error", async t => {
   const client = createBrowserRelayClient(config);
+  let calls = 0;
+  t.mock.method(globalThis, "fetch", async () => {
+    await Promise.resolve();
+    if (++calls === 1) client.captureError("AsyncHook", "nested");
+    return new Response(null, { status: 202 });
+  });
   assert.ok(client.captureError("Error", "first"));
-  await Promise.resolve(); // Let the queued drain enter fetch.
-  assert.deepEqual(messages, ["first"]);
-  assert.ok(client.captureError("Error", "second"));
-  release();
+  assert.equal(await client.flush(1000), true);
+  assert.equal(calls, 1);
+  assert.equal(client.stats().sent, 1);
+  assert.equal(client.stats().droppedReentrant, 1);
   assert.equal(await client.shutdown(1000), true);
-  assert.deepEqual(messages, ["first", "second"]);
-  assert.equal(client.stats().droppedReentrant, 0);
-  assert.equal(client.stats().sent, 2);
 });
+
+for (const adapter of ["browser relay", "queue without async storage"]) {
+  test(adapter + " admits unrelated captures but drops the hook after await", async () => {
+    let release!: () => void;
+    const pending = new Promise<void>(resolve => { release = resolve; });
+    const messages: string[] = [];
+    async function hook(body: string): Promise<Response> {
+      messages.push(JSON.parse(body).message);
+      if (messages.length === 1) {
+        await pending;
+        client.captureError("HookAfterAwait", "drop");
+      }
+      return new Response(null, { status: 202 });
+    }
+    const client = adapter === "browser relay"
+      ? createBrowserRelayClient({ ...config, fetch: (_url: unknown, init?: RequestInit) => hook(String(init?.body)) })
+      : createQueuedClient(config, (_kind, body) => hook(body));
+    assert.ok(client.captureError("Error", "first"));
+    await Promise.resolve(); // Let the queued drain enter fetch.
+    assert.deepEqual(messages, ["first"]);
+    assert.ok(client.captureError("Unrelated", "ok"));
+    assert.equal(client.stats().enqueued, 2);
+    release();
+    assert.equal(await client.flush(1000), true);
+    assert.deepEqual(messages, ["first", "ok"]);
+    assert.equal(client.stats().droppedReentrant, 1);
+    assert.equal(client.stats().sent, 2);
+    assert.equal(await client.shutdown(1000), true);
+  });
+}
 
 test("flush and shutdown count in-flight work and honor independent deadlines", async t => {
   let release!: () => void;
@@ -191,6 +217,29 @@ const problem = {
 const info = {
   ...diagnostic, diagnostic, problem, componentStack: ["App", "Bearer hidden", "user@example.test", "\x1b[31mForm\u202e"],
 } as const;
+
+test("ObsErrorBoundary inherits the relay service and release unless overridden", async () => {
+  const captured: EnvelopeInput[] = [];
+  const client = createBrowserRelayClient({
+    origin, relayUrl, service: "checkout", releaseSha: "sha-9",
+    fetch: async (_url: unknown, init?: RequestInit) => {
+      captured.push(JSON.parse(String(init?.body)));
+      return new Response(null, { status: 202 });
+    },
+  });
+  for (const key of [CLIENT_SERVICE, CLIENT_RELEASE_SHA]) {
+    assert.equal(Object.getOwnPropertyDescriptor(client, key)?.enumerable, false);
+  }
+  assert.equal(JSON.stringify(client), "{}");
+  assert.doesNotMatch(Object.keys(client).join(","), /service|release/i);
+  assert.ok(client.captureError("Error", "direct"));
+  createObsErrorBoundaryHandler(client)(info);
+  createObsErrorBoundaryHandler(client, { service: "override", releaseSha: "sha-10" })(info);
+  assert.equal(await client.shutdown(1000), true);
+  assert.deepEqual(captured.map(e => [e.service, e.release_sha]), [
+    ["checkout", "sha-9"], ["checkout", "sha-9"], ["override", "sha-10"],
+  ]);
+});
 
 test("ObsErrorBoundary callback projects a scrubbed envelope before capture and chains onError", () => {
   const captured: EnvelopeInput[] = [];

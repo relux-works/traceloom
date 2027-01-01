@@ -2,6 +2,7 @@
   "schema_version": 1,
   "suite_id": "CONF-005",
   "spec_ref": "SPEC-005",
+  "default_queue_capacity": 1024,
   "retry_cases": [
     {
       "id": "rc001-202-accepted-success",

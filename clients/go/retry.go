@@ -60,10 +60,14 @@ func ParseRetryAfter(header string, maxBackoff time.Duration, now time.Time) (ti
 	return seconds * time.Second, true
 }
 
-// ComputeBackoff uses equal jitter. Attempt zero is the first retry.
+// ComputeBackoff honors Retry-After directly, otherwise using equal jitter.
+// Attempt zero is the first retry.
 func ComputeBackoff(attempt uint32, base, maxBackoff time.Duration, retryAfter *time.Duration, jitterByte byte) time.Duration {
 	if maxBackoff <= 0 {
 		return 0
+	}
+	if retryAfter != nil {
+		return min(max(0, *retryAfter), maxBackoff)
 	}
 	base = max(0, base)
 	ceiling := maxBackoff
@@ -82,9 +86,5 @@ func ComputeBackoff(attempt uint32, base, maxBackoff time.Duration, retryAfter *
 	jitter := time.Duration(jitterByte)
 	// Divide before multiplying so the intermediate fits even at MaxInt64.
 	offset := width/255*jitter + width%255*jitter/255
-	delay := (ceiling - width + offset) * unit
-	if retryAfter != nil {
-		delay = max(delay, *retryAfter)
-	}
-	return min(delay, maxBackoff)
+	return (ceiling - width + offset) * unit
 }

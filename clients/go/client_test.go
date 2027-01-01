@@ -9,9 +9,11 @@ import (
 	"log/slog"
 	"net/http"
 	"net/http/httptest"
+	"runtime"
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 	"unicode/utf8"
@@ -250,94 +252,163 @@ func checkOverflow(t *testing.T, tc ringCase) {
 	}
 }
 
-type panicValue struct {
-	client    *Client
-	reentrant bool
+func observeRepanic(c *Client, trigger func()) (got any) {
+	defer func() { got = recover() }()
+	defer RecoverAndRepanic(c)
+	trigger()
+	return nil
 }
 
-func (v *panicValue) String() string {
-	if v.reentrant {
-		CaptureRecovered(v.client, "nested")
+type blockingPanic struct {
+	called atomic.Bool
+	block  chan struct{}
+}
+
+func (p *blockingPanic) String() string {
+	p.called.Store(true)
+	<-p.block
+	return "unexpected formatter call"
+}
+
+func (p *blockingPanic) Error() string { return p.String() }
+
+func TestRecoverySkipsBlockingMethods(t *testing.T) {
+	for _, joined := range []bool{false, true} {
+		t.Run("joined="+strconv.FormatBool(joined), func(t *testing.T) {
+			c, s := startClient(t, nil, nil)
+			p := &blockingPanic{block: make(chan struct{})}
+			defer close(p.block)
+			var value error = p
+			want := "panic(*traceloom.blockingPanic)"
+			if joined {
+				value = errors.Join(p, errors.New("other"))
+				want = "panic(*errors.joinError)"
+			}
+			result := make(chan any, 1)
+			go func() { result <- observeRepanic(c, func() { panic(value) }) }()
+			select {
+			case got := <-result:
+				if got != value || p.called.Load() {
+					t.Fatal("recovery replaced the panic or called application code")
+				}
+			case <-time.After(time.Second):
+				t.Fatalf("recovery blocked, formatter called=%t", p.called.Load())
+			}
+			drain(t, c)
+			if env := decodeEnvelope(t, s.received(t, 1)[0]); env.Message != want || env.Level != "fatal" {
+				t.Fatal("missing panic type or fatal level")
+			}
+		})
 	}
-	return "panic " + testKey()
+}
+
+func TestPanicMessagePrimitives(t *testing.T) {
+	type namedInt int
+	for _, tc := range []struct {
+		value any
+		want  string
+	}{
+		{[]byte(strings.Repeat("a", 2049)), strings.Repeat("a", 2048)},
+		{true, "true"}, {int(-1), "-1"}, {int8(-8), "-8"}, {int16(-16), "-16"},
+		{int32(-32), "-32"}, {int64(-64), "-64"}, {uint(1), "1"}, {uint8(8), "8"},
+		{uint16(16), "16"}, {uint32(32), "32"}, {uint64(64), "64"}, {uintptr(42), "42"},
+		{float32(1.2), "1.2"}, {float64(-1.25), "-1.25"}, {namedInt(0), "panic(traceloom.namedInt)"},
+	} {
+		if got := panicMessage(tc.value); got != tc.want {
+			t.Errorf("panic message for %T did not match", tc.value)
+		}
+	}
 }
 
 func TestRecoverAndRepanic(t *testing.T) {
-	checkPanic(t, false, 0)
-	checkPanic(t, true, 1)
-	var got any
-	func() {
-		defer func() { got = recover() }()
-		defer RecoverAndRepanic(nil)
-		panic("nil client")
-	}()
-	if got != "nil client" {
+	if got := observeRepanic(nil, func() { panic("nil client") }); got != "nil client" {
 		t.Fatal("nil client swallowed or replaced the panic")
 	}
+	c, s := startClient(t, nil, nil)
+	err := errors.New("simple error")
+	if got := observeRepanic(c, func() { panic(err) }); got != err {
+		t.Fatal("original error did not propagate")
+	}
+	drain(t, c)
+	if env := decodeEnvelope(t, s.received(t, 1)[0]); env.Message != "simple error" {
+		t.Fatal("lost standard error message")
+	}
+	checkPanic(t, false, 0)
 }
 
-type concurrentPanic struct {
-	entered chan<- struct{}
-	release <-chan struct{}
-}
-
-func (p *concurrentPanic) String() string {
-	p.entered <- struct{}{}
-	<-p.release
-	return "concurrent panic"
+func TestRuntimePanicRecovery(t *testing.T) {
+	for name, trigger := range map[string]func(){
+		"bounds":      func() { var values []int; _ = values[1] },
+		"nil pointer": func() { var ptr *int; _ = *ptr },
+		"nil panic":   func() { panic(nil) },
+	} {
+		t.Run(name, func(t *testing.T) {
+			c, s := startClient(t, nil, nil)
+			got, ok := observeRepanic(c, trigger).(runtime.Error)
+			if !ok {
+				t.Fatal("runtime panic did not propagate")
+			}
+			drain(t, c)
+			env := decodeEnvelope(t, s.received(t, 1)[0])
+			if env.Message == "" || env.Message != got.Error() || env.Level != "fatal" {
+				t.Fatal("lost runtime error details")
+			}
+		})
+	}
 }
 
 func TestConcurrentRecovery(t *testing.T) {
 	c, s := startClient(t, nil, nil)
-	entered := make(chan struct{}, 2)
-	release := make(chan struct{})
-	results := make(chan bool, 2)
-	for range 2 {
+	const count = 16
+	start := make(chan struct{})
+	results := make(chan bool, count)
+	want := make(map[string]bool)
+	for i := range count {
+		value := "panic-" + strconv.Itoa(i)
+		want[value] = true
 		go func() {
-			value := &concurrentPanic{entered, release}
-			defer func() { results <- recover() == value }()
-			defer RecoverAndRepanic(c)
-			panic(value)
+			<-start
+			results <- observeRepanic(c, func() { panic(value) }) == value
 		}()
 	}
-	// Neither formatter may finish until both recoveries are in progress.
+	close(start)
 	deadline := time.After(testWait)
-	for range 2 {
+	for range count {
 		select {
-		case <-entered:
+		case ok := <-results:
+			if !ok {
+				t.Fatal("original panic did not propagate")
+			}
 		case <-deadline:
-			close(release)
-			t.Fatal("concurrent panic capture blocked or dropped")
-		}
-	}
-	close(release)
-	for range 2 {
-		if !<-results {
-			t.Fatal("original panic did not propagate")
+			t.Fatal("concurrent recovery blocked")
 		}
 	}
 	drain(t, c)
-	for _, req := range s.received(t, 2) {
-		if env := decodeEnvelope(t, req); env.ErrorType != "Panic" || env.Message != "concurrent panic" {
-			t.Fatal("lost panic details")
+	for _, req := range s.received(t, count) {
+		env := decodeEnvelope(t, req)
+		if env.ErrorType != "Panic" || !want[env.Message] {
+			t.Fatal("lost or duplicated concurrent panic")
 		}
+		delete(want, env.Message)
 	}
-	if stats := c.Stats(); stats != (Stats{Enqueued: 2, Sent: 2}) {
+	if stats := c.Stats(); stats != (Stats{Enqueued: count, Sent: count}) {
 		t.Fatalf("unexpected concurrent panic stats %+v", stats)
 	}
 }
 
 func checkPanic(t *testing.T, reentrant bool, drops uint64) {
 	t.Helper()
-	c, s := startClient(t, nil, nil)
-	value := &panicValue{client: c, reentrant: reentrant}
-	var got any
-	func() {
-		defer func() { got = recover() }()
-		defer RecoverAndRepanic(c)
-		panic(value)
-	}()
-	if got != value {
+	tr := new(hookTransport)
+	c, s := startClient(t, nil, func(cfg *Config) {
+		cfg.HTTPClient = &http.Client{Transport: tr}
+	})
+	tr.hook = func() {
+		if reentrant {
+			CaptureRecovered(c, "nested transport panic")
+		}
+	}
+	value := "panic " + testKey()
+	if got := observeRepanic(c, func() { panic(value) }); got != value {
 		t.Fatal("original panic did not propagate")
 	}
 	drain(t, c)
@@ -354,7 +425,7 @@ func checkPanic(t *testing.T, reentrant bool, drops uint64) {
 func TestConfig(t *testing.T) {
 	cfg := Config{Endpoint: "https://collector.test", Service: "test", IngestKey: testKey()}
 	defaults := cfg
-	if err := defaults.validate(); err != nil || defaults.QueueCapacity != 256 || defaults.MaxRetries != 3 ||
+	if err := defaults.validate(); err != nil || defaults.QueueCapacity != 1024 || defaults.MaxRetries != 3 ||
 		defaults.BaseBackoff != 100*time.Millisecond || defaults.MaxBackoff != 30*time.Second ||
 		defaults.RequestTimeout != 5*time.Second {
 		t.Fatal("incorrect defaults")
@@ -577,6 +648,23 @@ func TestSlogHandler(t *testing.T) {
 	}
 }
 
+func TestSlogIndependentThresholds(t *testing.T) {
+	c, s := startClient(t, nil, nil)
+	var out strings.Builder
+	logger := func(capture, downstream slog.Level) *slog.Logger {
+		next := slog.NewTextHandler(&out, &slog.HandlerOptions{Level: downstream})
+		return slog.New(NewSlogHandler(c, next, &SlogHandlerOptions{MinLevel: capture}))
+	}
+	logger(slog.LevelWarn, slog.LevelError).Warn("capture only")
+	logger(slog.LevelError, slog.LevelInfo).Info("forward only")
+	drain(t, c)
+	env := decodeEnvelope(t, s.received(t, 1)[0])
+	if env.Message != "capture only" || env.Level != "warn" ||
+		strings.Contains(out.String(), "capture only") || !strings.Contains(out.String(), "forward only") {
+		t.Fatal("capture and downstream thresholds interfered")
+	}
+}
+
 type recursiveHandler struct {
 	slog.Handler
 	outer slog.Handler
@@ -593,7 +681,7 @@ func (h *recursiveHandler) Handle(ctx context.Context, r slog.Record) error {
 
 func TestSlogReentrant(t *testing.T) {
 	c, s := startClient(t, nil, nil)
-	next := &recursiveHandler{Handler: slog.DiscardHandler}
+	next := &recursiveHandler{Handler: slog.NewTextHandler(io.Discard, nil)}
 	next.outer = NewSlogHandler(c, next, nil)
 	slog.New(next.outer).Error("outer")
 	drain(t, c)
@@ -654,23 +742,57 @@ func TestSlogDownstreamResolvesLogValuer(t *testing.T) {
 	}
 }
 
-type loggingTransport struct {
-	logger *slog.Logger
-	once   sync.Once
+type downstreamValue func()
+
+func (log downstreamValue) LogValue() slog.Value {
+	log()
+	return slog.StringValue("resolved")
 }
 
-func (tr *loggingTransport) RoundTrip(r *http.Request) (*http.Response, error) {
-	tr.once.Do(func() { tr.logger.Error("transport error") })
+func TestSlogDownstreamFreshContext(t *testing.T) {
+	type key struct{}
+	for name, ctx := range map[string]context.Context{
+		"background": context.Background(),
+		"todo":       context.TODO(),
+		"derived":    context.WithValue(context.Background(), key{}, true),
+	} {
+		t.Run(name, func(t *testing.T) {
+			c, s := startClient(t, nil, nil)
+			var out strings.Builder
+			logger := slog.New(NewSlogHandler(c, slog.NewTextHandler(&out, nil), nil))
+			// Only the downstream handler resolves attributes at INFO.
+			logger.Info("outer", "value", downstreamValue(func() {
+				logger.InfoContext(ctx, "nested info")
+				logger.ErrorContext(ctx, "nested")
+			}))
+			drain(t, c)
+			s.received(t, 0)
+			if !strings.Contains(out.String(), "value=resolved") || strings.Contains(out.String(), "nested") ||
+				c.Stats().DroppedReentrant != 1 {
+				t.Fatal("fresh context bypassed downstream guard")
+			}
+		})
+	}
+}
+
+type hookTransport struct {
+	hook func()
+	once sync.Once
+}
+
+func (tr *hookTransport) RoundTrip(r *http.Request) (*http.Response, error) {
+	tr.once.Do(tr.hook)
 	return http.DefaultTransport.RoundTrip(r)
 }
 
 func TestSlogTransportWithoutRequestContext(t *testing.T) {
-	tr := new(loggingTransport)
+	tr := new(hookTransport)
 	c, s := startClient(t, nil, func(cfg *Config) {
 		cfg.HTTPClient = &http.Client{Transport: tr}
 	})
-	tr.logger = slog.New(NewSlogHandler(c, nil, nil))
-	tr.logger.Error("outer")
+	logger := slog.New(NewSlogHandler(c, nil, nil))
+	tr.hook = func() { logger.Error("transport error") }
+	logger.Error("outer")
 	drain(t, c)
 	s.received(t, 1)
 	if c.Stats().DroppedReentrant != 1 {
@@ -722,12 +844,15 @@ func TestConcurrentCaptureAndShutdown(t *testing.T) {
 	c.CaptureError("First", "before shutdown")
 	start := make(chan struct{})
 	var wg sync.WaitGroup
+	var accepted atomic.Uint64
 	const writers, count = 8, 32
 	for range writers {
 		wg.Go(func() {
 			<-start
 			for range count {
-				c.CaptureError("Concurrent", "test")
+				if c.CaptureEnvelope(Envelope{ErrorType: "Concurrent", Message: "test"}) {
+					accepted.Add(1)
+				}
 			}
 		})
 	}
@@ -743,13 +868,16 @@ func TestConcurrentCaptureAndShutdown(t *testing.T) {
 	}
 	close(start)
 	wg.Wait()
-	if c.CaptureEnvelope(Envelope{Message: "closed"}) {
+	before := c.Stats()
+	if c.CaptureEnvelope(Envelope{Message: "closed"}) || c.CaptureSpans(SpanBatch{Spans: []SpanRecord{
+		{TraceID: testTraceID, SpanID: testSpanID, Name: "closed"},
+	}}) {
 		t.Fatal("admission still open")
 	}
 	drain(t, c)
 	stats := c.Stats()
-	if stats.Enqueued+stats.DroppedQueueFull != writers*count+2 ||
-		stats.Sent != stats.Enqueued || stats.DroppedQueueFull < 1 {
+	if stats != before || stats.Enqueued != 1+accepted.Load() ||
+		stats.Sent != stats.Enqueued || stats.DroppedQueueFull != 0 {
 		t.Fatalf("lost admission or drain outcome %+v", stats)
 	}
 	s.received(t, int(stats.Sent))
