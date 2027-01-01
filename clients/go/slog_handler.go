@@ -41,21 +41,21 @@ func (h *slogHandler) Handle(ctx context.Context, r slog.Record) error {
 	key := captureKey{h.client}
 	forward := forwardKey{h.client}
 	active := ctx.Value(forward) != nil
+	// A downstream LogValuer may log again with a fresh context, even
+	// below the capture threshold. Never forward it back into the handler.
+	const downstream = "(*slogHandler).forward"
+	origin := callingFrame("resolveAttr", "(*Client).export", downstream)
+	if origin == downstream {
+		active = true
+	}
 	if h.client != nil && r.Level >= h.level.Level() {
-		// LogValuer and custom transports can log with a fresh context.
-		// A downstream handler may resolve the same LogValuer again.
-		const downstream = "(*slogHandler).forward"
-		origin := callingFrame("resolveAttr", "(*Client).export", downstream)
-		if origin == downstream && ctx == context.Background() {
-			active = true
-		}
-		if active || ctx.Value(key) != nil || (origin != "" && origin != downstream) {
+		if active || ctx.Value(key) != nil || origin != "" {
 			h.client.droppedReentrant.Add(1)
 		} else {
 			h.capture(r)
 		}
 	}
-	if h.next == nil || active {
+	if h.next == nil || active || !h.next.Enabled(ctx, r.Level) {
 		return nil
 	}
 	ctx = context.WithValue(ctx, key, true)

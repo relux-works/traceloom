@@ -1,4 +1,5 @@
 import type { BrowserRelayClient } from "./browser.js";
+import { CLIENT_RELEASE_SHA, CLIENT_SERVICE } from "./retry.js";
 import { MASKED_5XX_DETAIL, sanitizeEnvelope } from "./wire.js";
 import type { ProblemDetails } from "./wire.js";
 
@@ -23,6 +24,8 @@ export function createObsErrorBoundaryHandler<Info extends ObsErrorInfo = ObsErr
 ): (info: Info) => void {
   return info => {
     try {
+      const service = options.service ?? (client as { [CLIENT_SERVICE]?: string })[CLIENT_SERVICE] ?? "browser";
+      const release = options.releaseSha ?? (client as { [CLIENT_RELEASE_SHA]?: string })[CLIENT_RELEASE_SHA];
       const frames = info.componentStack?.slice(0, 16).map(name => ({
         module: "React", function: name, path: "", in_app: true,
       }));
@@ -33,7 +36,7 @@ export function createObsErrorBoundaryHandler<Info extends ObsErrorInfo = ObsErr
         problem: info.problem ?? undefined,
         tags: { request_id: info.requestId },
         frames,
-      }, options.service ?? "browser", options.releaseSha));
+      }, service, release));
     } catch {
       // Capture failure must not suppress the application's callback.
     }

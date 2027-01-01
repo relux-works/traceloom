@@ -1,10 +1,10 @@
 package traceloom
 
 import (
-	"fmt"
 	"reflect"
 	"runtime"
 	"slices"
+	"strconv"
 	"strings"
 )
 
@@ -47,8 +47,8 @@ func CaptureRecovered(client *Client, recovered any) {
 	if client == nil || recovered == nil {
 		return
 	}
-	// Formatting a panic value can itself enter application recovery code.
-	if callingFrame("CaptureRecovered") != "" {
+	// A transport's recovery hook must not feed another panic into the exporter.
+	if callingFrame("CaptureRecovered", "(*Client).export") != "" {
 		client.droppedReentrant.Add(1)
 		return
 	}
@@ -70,9 +70,41 @@ func CaptureRecovered(client *Client, recovered any) {
 }
 
 func panicMessage(recovered any) (message string) {
-	message = redacted
-	defer func() { _ = recover() }()
-	return fmt.Sprint(recovered)
+	// Match built-in types exactly. Named application types may have methods
+	// that block, panic, or enter the logger again.
+	switch v := recovered.(type) {
+	case nil:
+		return "panic(<nil>)"
+	case string:
+		return v
+	case []byte:
+		return string(v[:min(len(v), messageLimit)])
+	case bool:
+		return strconv.FormatBool(v)
+	case int, int8, int16, int32, int64:
+		return strconv.FormatInt(reflect.ValueOf(v).Int(), 10)
+	case uint, uint8, uint16, uint32, uint64, uintptr:
+		return strconv.FormatUint(reflect.ValueOf(v).Uint(), 10)
+	case float32:
+		return strconv.FormatFloat(float64(v), 'g', -1, 32)
+	case float64:
+		return strconv.FormatFloat(v, 'g', -1, 64)
+	}
+
+	t := reflect.TypeOf(recovered)
+	message = "panic(" + t.String() + ")"
+	if err, ok := recovered.(error); ok {
+		if t.Kind() == reflect.Pointer {
+			t = t.Elem()
+		}
+		// errors.Join also lives in errors, but formats arbitrary child errors.
+		if t.PkgPath() == "runtime" || (t.PkgPath() == "errors" && t.Name() == "errorString") {
+			// A typed nil or zero-value runtime error can itself panic.
+			defer func() { _ = recover() }()
+			return err.Error()
+		}
+	}
+	return message
 }
 
 func sourceFrame(f runtime.Frame) Frame {

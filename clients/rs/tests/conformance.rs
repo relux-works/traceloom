@@ -36,6 +36,7 @@ const SPAN_ID: &str = "00f067aa0ba902b7";
 #[derive(Deserialize)]
 struct Vectors {
     suite_id: String,
+    default_queue_capacity: usize,
     retry_cases: Vec<RetryCase>,
     ring_cases: Vec<RingCase>,
 }
@@ -84,6 +85,9 @@ fn vectors() -> TestResult<Vectors> {
 fn conf_005_all_cases() -> TestResult {
     let vectors = vectors()?;
     assert_eq!(vectors.suite_id, "CONF-005");
+    let defaults = ClientConfig::new(Url::parse("https://example.test")?, key(), "test");
+    assert_eq!(vectors.default_queue_capacity, 1024);
+    assert_eq!(defaults.queue_capacity, vectors.default_queue_capacity);
     assert_eq!(vectors.retry_cases.len(), 15);
     assert_eq!(vectors.ring_cases.len(), 3);
     for case in vectors.retry_cases {
@@ -607,7 +611,6 @@ fn config_debug_redacts_key_and_http_requires_exact_loopback() -> TestResult {
             "{url}"
         );
     }
-    assert_eq!(config.queue_capacity, 1024);
     assert_eq!(config.max_retries, 3);
     assert_eq!(config.base_backoff_ms, 100);
     assert_eq!(config.max_backoff_ms, 30_000);

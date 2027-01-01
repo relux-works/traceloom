@@ -1,6 +1,10 @@
 import { encodeSpanBatch, prepareEnvelope } from "./wire.js";
 import type { CaptureOptions, EnvelopeInput, SpanBatch } from "./wire.js";
 
+// Internal metadata for adapters that project an envelope before capture.
+export const CLIENT_SERVICE = Symbol("traceloom.service");
+export const CLIENT_RELEASE_SHA = Symbol("traceloom.releaseSha");
+
 export type RetryAction = "success" | "retry" | "permanent_drop";
 
 export function classifyHttpStatus(status: number): RetryAction {
@@ -123,7 +127,7 @@ export function createQueuedClient(
 ): TraceLoomClient {
   const service = metadata(options.service);
   const release = options.releaseSha === undefined ? undefined : metadata(options.releaseSha);
-  const capacity = integer(options.queueCapacity ?? 256, 16, 16384);
+  const capacity = integer(options.queueCapacity ?? 1024, 16, 16384);
   const retries = integer(options.maxRetries ?? 3, 0);
   const base = integer(options.baseBackoffMs ?? 100, 0);
   const cap = integer(options.maxBackoffMs ?? 30_000, 0);
@@ -140,14 +144,22 @@ export function createQueuedClient(
   let closed = false;
   let capturing = false;
   let inExport = false;
+  let inFlightExports = 0;
 
-  function request(item: Item): Promise<Response> {
-    // Guard synchronous fetch hooks only. Node also tracks its async context.
-    inExport = true;
+  // Keep the named await frame for engines with async stacks but no async storage.
+  async function traceloomExportTransport(item: Item): Promise<Response> {
+    inFlightExports++;
     try {
-      return post(item.kind, item.body, AbortSignal.timeout(timeout));
+      let pending: Promise<Response>;
+      inExport = true;
+      try {
+        pending = post(item.kind, item.body, AbortSignal.timeout(timeout));
+      } finally {
+        inExport = false;
+      }
+      return await pending;
     } finally {
-      inExport = false;
+      inFlightExports--;
     }
   }
 
@@ -155,7 +167,7 @@ export function createQueuedClient(
     for (let attempt = 0; ; attempt++) {
       let retryAfter: number | null = null;
       try {
-        const response = await request(item);
+        const response = await traceloomExportTransport(item);
         const action = classifyHttpStatus(response.status);
         if (action === "success") {
           counters.deduplicated += await deduplicated(response, item.kind);
@@ -200,7 +212,8 @@ export function createQueuedClient(
   }
 
   function enqueue(build: () => Item): boolean {
-    if (capturing || (inExportContext?.() ?? inExport)) {
+    if (capturing || inExport || Boolean(inExportContext?.())
+      || (inFlightExports > 0 && Boolean(new Error().stack?.includes("traceloomExportTransport")))) {
       counters.droppedReentrant++;
       return false;
     }
@@ -245,7 +258,7 @@ export function createQueuedClient(
     });
   }
 
-  return {
+  const client: TraceLoomClient = {
     captureError(errorType, message, opts: CaptureOptions = {}) {
       let id: string | null = null;
       const accepted = enqueue(() => {
@@ -273,4 +286,7 @@ export function createQueuedClient(
       return flush(timeoutMs);
     },
   };
+  Object.defineProperty(client, CLIENT_SERVICE, { value: service, enumerable: false });
+  Object.defineProperty(client, CLIENT_RELEASE_SHA, { value: release, enumerable: false });
+  return client;
 }
