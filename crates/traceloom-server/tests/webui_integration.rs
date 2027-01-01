@@ -251,6 +251,12 @@ async fn conf_006_embedded_assets_and_hygiene() -> Test {
             assert!(!source.contains(" style="));
         }
     }
+    // A webhook link must serve the same static shell before sign-in.
+    let link = server.get("/ui?product=prod-a&issue=iss_0123456789abcdef");
+    assert_eq!(
+        checked(link, 200).await?.bytes().await?.as_ref(),
+        include_str!("../../../webui/index.html").as_bytes()
+    );
     for path in [
         "/assets/foo.js",
         "/assets/nested/file",

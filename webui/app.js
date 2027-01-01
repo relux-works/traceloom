@@ -4,6 +4,9 @@ const filters = byId("filters");
 const list = byId("list");
 const detail = byId("detail");
 const totals = ["issues", "events", "spans", "occurrences"];
+const params = new URLSearchParams(location.search);
+let pendingProduct = params.get("product");
+let pendingIssue = params.get("issue");
 let view;
 let selection;
 let serviceId;
@@ -177,12 +180,23 @@ async function loadProducts() {
       option.selected = previous === product_id;
       product.append(option);
     }
+    if (pendingProduct !== null) {
+      const requested = pendingProduct;
+      pendingProduct = null;
+      if (!products.some(row => row.product_id === requested)) {
+        pendingIssue = null;
+        product.selectedIndex = -1;
+        byId("notice").textContent = "Requested product is unavailable.";
+        return;
+      }
+      product.value = requested;
+    }
     if (!products.length) {
+      pendingIssue = null;
       byId("notice").textContent = "No active products are available to this account.";
       return;
     }
     if (previous !== product.value) resetFilters();
-    byId("workspace").hidden = false;
     refresh();
   } catch (error) {
     report(error, byId("notice"), signal);
@@ -238,42 +252,62 @@ async function findIssues(signal) {
   const env = byId("env").value;
   const state = byId("state").value;
   const regressions = byId("regressions").checked;
-  const args = [];
-  if (env) args.push(`env=${JSON.stringify(env)}`);
-  if (!regressions && state) args.push(`state=${JSON.stringify(state)}`);
-  const operation = regressions ? "regressions" : "issues";
-  const dsl = `${operation}(${args.join(", ")}) take 50`;
-  if (!search) return { rows: await query(dsl, signal), scope: "Latest 50 issues" };
+  if (!search) {
+    const args = [];
+    if (env) args.push(`env=${JSON.stringify(env)}`);
+    if (!regressions && state) args.push(`state=${JSON.stringify(state)}`);
+    const operation = regressions ? "regressions" : "issues";
+    const dsl = `${operation}(${args.join(", ")}) take 50`;
+    return { rows: await query(dsl, signal), scope: "Latest 50 issues" };
+  }
 
   const { items } = await request(endpoint() + "/grep", {
     query: search, env: env || undefined, take: 50
   }, signal);
   // Search hits are events, newest first. Keep the newest match for each issue.
   const hits = new Map();
-  for (const hit of items) {
+  for (const hit of items.slice(0, 50)) {
     if (!hits.has(hit.issue_id)) hits.set(hit.issue_id, hit);
   }
   if (!state && !regressions) return { rows: [...hits.values()], scope: "Latest 50 event hits" };
-  const issues = await query(dsl, signal);
-  const rows = issues.filter(row => hits.has(row.issue_id));
-  return { rows, scope: "Latest 50 filtered issues and 50 event hits" };
+
+  // Event recency and issue recency are independent. Resolve only the hits,
+  // retaining their order even when detail requests finish out of order.
+  const wanted = regressions ? "regressed" : state;
+  const ids = [...hits.keys()];
+  const rows = [];
+  const batchSize = 6;
+  for (let i = 0; i < ids.length; i += batchSize) {
+    signal.throwIfAborted();
+    const batch = await Promise.all(ids.slice(i, i + batchSize).map(async id => {
+      try {
+        return await query(`detail(issue_id=${JSON.stringify(id)})`, signal);
+      } catch (error) {
+        if (error.status === 404) return null;
+        throw error;
+      }
+    }));
+    rows.push(...batch.filter(issue => issue?.state === wanted));
+  }
+  return { rows, initialDetail: rows[0], scope: "Filtered matches from latest 50 event hits" };
 }
 
 async function refresh() {
   if (!product.value || !filters.reportValidity()) return;
+  // Consume the link before awaiting so a product switch cannot inherit it.
+  const requestedIssue = pendingIssue;
+  pendingIssue = null;
   clearView();
+  byId("workspace").hidden = false;
   view = new AbortController();
   const { signal } = view;
   loadStats(signal);
   byId("count").textContent = "Loading issues…";
   try {
-    const { rows, scope } = await findIssues(signal);
+    const { rows, scope, initialDetail } = await findIssues(signal);
     if (signal.aborted) return;
     byId("count").textContent = `${rows.length} shown · ${scope}`;
-    if (!rows.length) {
-      detail.append(element("p", "No matching issues. Try clearing the filters."));
-      return;
-    }
+    let matchingButton = null;
     for (const row of rows) {
       const item = element("li");
       const button = element("button");
@@ -283,10 +317,17 @@ async function refresh() {
       top.append(element("span", `${row.service} · ${row.env}`, "small"));
       button.append(top, element("strong", row.error_type), element("span", row.message, "preview"));
       button.addEventListener("click", () => selectIssue(row.issue_id, button, true));
+      if (row.issue_id === requestedIssue) matchingButton = button;
       item.append(button);
       list.append(item);
     }
-    selectIssue(rows[0].issue_id, list.querySelector("button"), false);
+    if (requestedIssue !== null) {
+      selectIssue(requestedIssue, matchingButton, false);
+    } else if (rows.length) {
+      selectIssue(rows[0].issue_id, list.querySelector("button"), false, initialDetail);
+    } else {
+      detail.append(element("p", "No matching issues. Try clearing the filters."));
+    }
   } catch (error) {
     report(error, byId("count"), signal);
   }
@@ -327,6 +368,21 @@ function table(parent, title, fields) {
   parent.append(grid);
 }
 
+function triageActions(state) {
+  switch (state) {
+    case "open":
+    case "triaged":
+    case "regressed":
+      return ["triage", "resolve", "mute", "link_ref"];
+    case "muted":
+      return ["triage", "resolve", "link_ref"];
+    case "resolved":
+      return ["link_ref"];
+    default:
+      return [];
+  }
+}
+
 function commands(issue) {
   const box = element("details");
   // Only the canonical identifiers and decimal version can enter shell text.
@@ -339,7 +395,7 @@ function commands(issue) {
   box.append(element("summary", "CLI triage commands"),
     element("p", "Run in your terminal with triage access. Replace <reference> before linking."));
   const args = `issue_id=${JSON.stringify(issue.issue_id)}, expected_version=${issue.issue_version}`;
-  for (const action of ["triage", "resolve", "mute", "link_ref"]) {
+  for (const action of triageActions(issue.state)) {
     const extra = action === "link_ref" ? ', ref_value="<reference>"' : "";
     const command = `traceloom m --product ${product.value} '${action}(${args}${extra})'`;
     box.append(snippet(command, action + " command"));
@@ -418,17 +474,17 @@ async function renderTrace(traceId, signal) {
   }
 }
 
-async function selectIssue(id, button, focus) {
+async function selectIssue(id, button, focus, initialDetail) {
   selection?.abort();
   selection = new AbortController();
   const { signal } = selection;
   list.querySelector("[aria-current]")?.removeAttribute("aria-current");
-  button.setAttribute("aria-current", "true");
+  button?.setAttribute("aria-current", "true");
   detail.replaceChildren(element("p", "Loading issue…"));
   if (focus && matchMedia("(max-width: 48rem)").matches) detail.focus();
   const arg = `issue_id=${JSON.stringify(id)}`;
   try {
-    const issue = await query(`detail(${arg})`, signal);
+    const issue = initialDetail ?? await query(`detail(${arg})`, signal);
     if (signal.aborted) return;
     renderIssue(issue);
   } catch (error) {

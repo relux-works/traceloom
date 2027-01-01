@@ -452,7 +452,7 @@ impl Store {
 
     // Serialize revocation with dispatch for this product without holding the
     // SQLite writer or blocking unrelated products during network I/O.
-    pub(crate) async fn webhook_gate(&self, p: &str) -> Result<OwnedMutexGuard<()>, CoreError> {
+    async fn webhook_gate(&self, p: &str) -> Result<OwnedMutexGuard<()>, CoreError> {
         let gate = {
             let mut gates = self.writer.webhook_gates.lock().map_err(|_| Overloaded)?;
             gates.retain(|_, g| g.strong_count() > 0);
@@ -535,14 +535,15 @@ impl Store {
                 let dropped =
                     w.db.prepare_cached(
                         "UPDATE notification_outbox SET status='dropped'
-                     WHERE status='pending' AND expires_at<=?1",
+                         WHERE status='pending' AND claimed_at IS NULL AND expires_at<=?1",
                     )?
                     .execute([now])?;
                 w.effects.dropped += dropped as u64;
                 let mut select = w.db.prepare_cached(
                     "SELECT id,product_id,notification_id,url,payload_json,attempts,expires_at
                      FROM notification_outbox
-                     WHERE status='pending' AND next_attempt_at<=?1 AND attempts<3
+                     WHERE status='pending' AND claimed_at IS NULL
+                       AND next_attempt_at<=?1 AND attempts<3
                      ORDER BY id LIMIT ?2",
                 )?;
                 let rows = select.query_map(params![now, limit.min(i64::MAX as usize)], |r| {
@@ -561,6 +562,30 @@ impl Store {
             .await
     }
 
+    /// Claim a still-due snapshot before POST. Hold the returned product gate
+    /// through settlement so webhook edits cannot race the delivery.
+    pub async fn begin_outbox_delivery(
+        &self,
+        entry: &OutboxEntry,
+        now: i64,
+    ) -> Result<Option<OwnedMutexGuard<()>>, CoreError> {
+        let gate = self.webhook_gate(&entry.product_id).await?;
+        let (p, id, attempts) = (entry.product_id.clone(), entry.id, entry.attempts);
+        let changes = self
+            .writer
+            .submit(Kind::Admin, p.len(), move |w| {
+                let now = w.effective_now(now);
+                let mut claim = w.db.prepare_cached(
+                    "UPDATE notification_outbox SET claimed_at=?5
+                     WHERE id=?1 AND product_id=?2 AND status='pending' AND claimed_at IS NULL
+                       AND attempts=?3 AND attempts<3 AND next_attempt_at<=?4 AND expires_at>?4",
+                )?;
+                Ok(claim.execute(params![id, p, attempts, now, now])?)
+            })
+            .await?;
+        Ok((changes == 1).then_some(gate))
+    }
+
     pub async fn finish_outbox(
         &self,
         id: i64,
@@ -577,7 +602,7 @@ impl Store {
                     .query_row([id], |r| Ok((r.get::<_, u32>(0)?, r.get::<_, i64>(1)?)))
                     .optional()?;
                 let Some((mut attempts, expires)) = pending else {
-                    // Already settled, cancelled or evicted during delivery.
+                    // Already settled or cancelled.
                     return Ok(());
                 };
                 let now = w.effective_now(now);
@@ -595,13 +620,15 @@ impl Store {
                         }
                     }
                 };
-                w.db.prepare_cached(
-                    "UPDATE notification_outbox SET status=?2,attempts=?3,next_attempt_at=?4
+                let mut finish = w.db.prepare_cached(
+                    "UPDATE notification_outbox
+                     SET status=?2,attempts=?3,next_attempt_at=?4,claimed_at=NULL
                      WHERE id=?1 AND status='pending'",
-                )?
-                .execute(params![id, status, attempts, due])?;
-                w.effects.delivered += u64::from(status == "delivered");
-                w.effects.dropped += u64::from(status == "dropped");
+                )?;
+                if finish.execute(params![id, status, attempts, due])? == 1 {
+                    w.effects.delivered += u64::from(status == "delivered");
+                    w.effects.dropped += u64::from(status == "dropped");
+                }
                 Ok(())
             })
             .await
@@ -964,7 +991,7 @@ impl Write<'_> {
 
     fn cancel_outbox(&mut self, p: &str) -> DbResult<()> {
         self.effects.dropped += self.db.execute(
-            "UPDATE notification_outbox SET status='dropped'
+            "UPDATE notification_outbox SET status='dropped',claimed_at=NULL
              WHERE product_id=?1 AND status='pending'",
             [p],
         )? as u64;
@@ -1007,6 +1034,29 @@ impl Write<'_> {
             return Ok(());
         }
 
+        // Replays must not evict a different notification or consume budget.
+        let notification_id = compute_notification_id_v1(p, id, generation);
+        let exists: bool = db
+            .prepare_cached(
+                "SELECT EXISTS(SELECT 1 FROM notification_outbox
+                 WHERE product_id=?1 AND notification_id=?2)",
+            )?
+            .query_row(params![p, notification_id], |r| r.get(0))?;
+        if exists {
+            return Ok(());
+        }
+        let claimed_count: u64 = db
+            .prepare_cached(
+                "SELECT count(*) FROM notification_outbox
+                 WHERE product_id=?1 AND status='pending' AND claimed_at IS NOT NULL",
+            )?
+            .query_row([p], |r| r.get(0))?;
+        let capacity = self.cfg.max_outbox_rows_per_product;
+        if claimed_count >= capacity {
+            self.effects.dropped += 1;
+            return Ok(());
+        }
+
         let base = self
             .cfg
             .public_base_url
@@ -1014,7 +1064,7 @@ impl Write<'_> {
             .unwrap_or("")
             .trim_end_matches('/');
         let payload = WebhookPayload {
-            notification_id: compute_notification_id_v1(p, id, generation),
+            notification_id,
             product: p.into(),
             env: scope.env().into(),
             issue_key: id.into(),
@@ -1025,43 +1075,36 @@ impl Write<'_> {
         };
         let json = serde_json::to_string(&payload).map_err(|_| ValidationFailed)?;
         let expires = now.saturating_add_unsigned(self.cfg.outbox_ttl_secs);
-        // Leave one slot for this transition. A replay must not evict a
-        // different notification or consume the product's budget.
-        let keep = self
-            .cfg
-            .max_outbox_rows_per_product
+        // Reserve space for every in-flight delivery and this transition.
+        let keep_unclaimed = capacity
             .saturating_sub(1)
+            .saturating_sub(claimed_count)
             .min(i64::MAX as u64);
         let evicted = db
             .prepare_cached(
                 "DELETE FROM notification_outbox WHERE id IN (
-                SELECT id FROM notification_outbox WHERE product_id=?1 AND status='pending'
-                ORDER BY id DESC LIMIT -1 OFFSET ?2)
-             AND NOT EXISTS (SELECT 1 FROM notification_outbox
-                WHERE product_id=?1 AND notification_id=?3)",
+                    SELECT id FROM notification_outbox
+                    WHERE product_id=?1 AND status='pending' AND claimed_at IS NULL
+                    ORDER BY id DESC LIMIT -1 OFFSET ?2)",
             )?
-            .execute(params![p, keep, payload.notification_id])?;
+            .execute(params![p, keep_unclaimed])?;
         self.effects.dropped += evicted as u64;
-        let inserted = db
-            .prepare_cached(
-                "INSERT OR IGNORE INTO notification_outbox(product_id,notification_id,issue_id,
+        db.prepare_cached(
+            "INSERT INTO notification_outbox(product_id,notification_id,issue_id,
                 transition_gen,payload_json,url,status,attempts,next_attempt_at,
-                expires_at,created_at)
-             VALUES(?1,?2,?3,?4,?5,?6,'pending',0,?7,?8,?7)",
-            )?
-            .execute(params![
-                p,
-                payload.notification_id,
-                id,
-                generation,
-                json,
-                url,
-                now,
-                expires
-            ])?;
-        if inserted == 0 {
-            return Ok(());
-        }
+                expires_at,created_at,claimed_at)
+             VALUES(?1,?2,?3,?4,?5,?6,'pending',0,?7,?8,?7,NULL)",
+        )?
+        .execute(params![
+            p,
+            payload.notification_id,
+            id,
+            generation,
+            json,
+            url,
+            now,
+            expires
+        ])?;
         db.prepare_cached(
             "UPDATE product_webhooks SET next_eligible_at=?2,window_start=?3,window_count=?4
              WHERE product_id=?1",

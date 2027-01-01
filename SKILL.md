@@ -46,10 +46,10 @@ traceloom m --product prod-a 'link_ref(issue_id="iss_0123456789abcdef", expected
 Product, key, and optional webhook administration (`product_admin` / `superadmin`):
 
 ```bash
-traceloom admin products create --product-id prod-a --display-name "Product A"
+traceloom admin products create prod-a --display-name "Product A"
 traceloom admin keys create --product prod-a --env prod --label backend-api
-traceloom admin keys rotate --product prod-a --key-id 0123456789abcdef --drain-secs 3600
-traceloom admin keys revoke --product prod-a --key-id 0123456789abcdef
+traceloom admin keys rotate 0123456789abcdef --product prod-a --drain-secs 3600
+traceloom admin keys revoke 0123456789abcdef --product prod-a
 traceloom admin webhook get --product prod-a
 traceloom admin webhook set --product prod-a --url https://hooks.example.test/traceloom --cooldown-secs 300 --max-per-hour 20
 traceloom admin webhook delete --product prod-a
@@ -68,7 +68,7 @@ traceloom admin webhook delete --product prod-a
 
 - Disabled by default; at most one HTTPS webhook per product.
 - Enqueues transactionally inside the `PRAGMA synchronous = FULL` issue commit on `new` (`open`, `transition_gen = 1`) or `regressed` (`transition_gen += 1`) when `now >= next_eligible_at` and per-product hourly budget permits.
-- Stable `notification_id` (`sha256` over `(v1, product_id, issue_id, transition_gen)`), exponential retry (`1s`, `4s`, `16s`, `max_attempts = 3`), immediate drop on permanent `4xx`, durable resume across crashes/restarts.
+- Deliveries resume after crashes with a stable `notification_id` (`sha256` over `(v1, product_id, issue_id, transition_gen)`). The exponential backoff schedule is `1s`, `4s`, `16s`. With `max_attempts = 3` total attempts, the dispatcher waits 1s after failure 1 and 4s after failure 2, then drops on failure 3 without a 16s wait. Permanent `4xx` responses cause an immediate drop.
 - Connect-time IP validation blocks private, loopback, link-local/metadata (`169.254.169.254`), CGNAT, and IPv4-mapped IPv6 addresses, disables redirects and env proxies, enforces 5s timeouts and a 4 KiB response cap, and emits ONLY minimal 8-field metadata JSON (zero stacktraces, messages, tags, or secrets).
 
 ## 4. Thin Native Clients

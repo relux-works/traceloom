@@ -2230,6 +2230,7 @@ dependencies = [
  "seallink-sdk",
  "serde",
  "serde_json",
+ "shlex",
  "tempfile",
  "thiserror",
  "tokio",

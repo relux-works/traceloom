@@ -1,6 +1,7 @@
 /target/
 /clients/ts/node_modules/
 /clients/ts/dist/
+/clients/ts/dist-test/
 /webui/node_modules/
 /.DS_Store
 *.db

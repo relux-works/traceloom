@@ -28,6 +28,7 @@ url.workspace = true
 zeroize.workspace = true
 
 [dev-dependencies]
+shlex = "2"
 tempfile.workspace = true
 tokio = { version = "1", features = ["io-util", "net"] }
 
