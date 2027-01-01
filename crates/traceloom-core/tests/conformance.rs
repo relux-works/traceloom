@@ -128,9 +128,9 @@ fn conf_001_ingest() -> TestResult {
         for case in cases(&suite, group, count)? {
             let raw = field(case, "raw_json")?.as_bytes();
             let parsed = if group == "envelope_cases" {
-                SanitizedEnvelope::parse_and_sanitize(raw).map(|e| serde_json::to_value(e))
+                SanitizedEnvelope::parse_and_sanitize(raw).map(serde_json::to_value)
             } else {
-                SanitizedSpanBatch::parse_and_sanitize(raw).map(|b| serde_json::to_value(b))
+                SanitizedSpanBatch::parse_and_sanitize(raw).map(serde_json::to_value)
             };
             assert_eq!(case["expect_ok"], parsed.is_ok(), "{}", case["id"]);
             match parsed {
