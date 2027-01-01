@@ -271,7 +271,11 @@ impl AsyncWrite for GuardedStream {
     fn poll_flush(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
         let this = self.get_mut();
         ready!(Pin::new(&mut this.inner).poll_flush(cx))?;
-        if let Phase::AwaitFlush { reader, wrote: true } = &mut this.phase {
+        if let Phase::AwaitFlush {
+            reader,
+            wrote: true,
+        } = &mut this.phase
+        {
             if let Some(waker) = reader.take() {
                 waker.wake();
             }

@@ -694,7 +694,11 @@ async fn sdk_content_encoding_is_identity_only() -> Test {
             CoreError::UnsupportedContentEncoding,
         )?;
     }
-    response(challenge().header(header::CONTENT_ENCODING, "Identity"), 200).await?;
+    response(
+        challenge().header(header::CONTENT_ENCODING, "Identity"),
+        200,
+    )
+    .await?;
     s.shutdown().await
 }
 
