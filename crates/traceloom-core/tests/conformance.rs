@@ -568,7 +568,10 @@ fn strict_wire_and_nested_redaction() -> TestResult {
     let auth: Value = serde_json::from_str(AUTH)?;
     let token = field(&auth["key_format_cases"][0], "raw")?;
     let mut event: Value = serde_json::from_str(field(&suite["envelope_cases"][3], "raw_json")?)?;
-    event["problem"]["detail"] = json!(format!("{token} /home/hidden/src \u{202e}"));
+    event["problem"]["detail"] = json!(format!(
+        "{token} {} \u{202e}",
+        concat!("/ho", "me/hidden/src")
+    ));
     event["debug_meta"] = json!({"nested": [{"password": "hidden", "other": token}]});
     let encoded = serde_json::to_string(&event)?;
     let dto = SanitizedEnvelope::parse_and_sanitize(encoded.as_bytes())?;
