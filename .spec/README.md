@@ -3,7 +3,7 @@
 > Generated specification snapshot from published knowledge nodes (accepted, superseded, deprecated, retired). Do not hand-edit; regenerate from the source knowledge board.
 
 - **Project:** `TraceLoom`
-- **Board Sequence (`board_seq`):** `71`
+- **Board Sequence (`board_seq`):** `73`
 - **Published Nodes:** `11` (`10` epistemic edges)
 - **Artifacts:** [SPEC-COMPILED.md](./SPEC-COMPILED.md) · [spec-graph.json](./spec-graph.json) · `./specs/<KEY>.md`
 
@@ -19,6 +19,6 @@
 | [SPEC-005](./specs/SPEC-005.md) | `spec` | `accepted` | `supported` | r1 (`rev_unvpkptcw6tuyb5td22hldlwui`) | SPEC-005: Thin Non-Blocking Platform Client Contract & traceloom-rs Reference Adapter |
 | [CONF-001](./specs/CONF-001.md) | `conformance` | `accepted` | `supported` | r1 (`rev_tiup4wycaytixdn4jl7macn7va`) | CONF-001: Native JSON Ingest & Server-Side Sanitized DTO Conformance Suite |
 | [CONF-002](./specs/CONF-002.md) | `conformance` | `accepted` | `supported` | r1 (`rev_z3a5by35hipf43mifyxnyidiwi`) | CONF-002: Fingerprinting, Transactional Dedup & Issue FSM Conformance Suite |
-| [CONF-003](./specs/CONF-003.md) | `conformance` | `accepted` | `unsupported` | r1 (`rev_j2rsf5waet3r4qihfjmevtscxi`) | CONF-003: Dual Auth Perimeter, Product RBAC & Key Custody Conformance Suite |
+| [CONF-003](./specs/CONF-003.md) | `conformance` | `accepted` | `supported` | r2 (`rev_ptko7rej5kygrdh32gl3i3tdjq`) | CONF-003: Dual Auth Perimeter, Product RBAC & Key Custody Conformance Suite |
 | [CONF-004](./specs/CONF-004.md) | `conformance` | `accepted` | `supported` | r2 (`rev_3wvisv7l6mc6csop77ipvrmrwe`) | CONF-004: Scoped SQL Translation, Literal-Only FTS5 & Quota Admission Conformance Suite |
 | [CONF-005](./specs/CONF-005.md) | `conformance` | `accepted` | `supported` | r1 (`rev_6dh4e4xcbtrzctzmjpyxghwsau`) | CONF-005: Thin Client Retry Classification, Backoff & Ring Drop Conformance Suite |

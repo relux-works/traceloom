@@ -1,6 +1,6 @@
 # TraceLoom — Unified Compiled Specification
 
-- **Board Sequence (`board_seq`):** `71`
+- **Board Sequence (`board_seq`):** `73`
 - **Published Nodes:** `11` (`10` support edges)
 
 ## Table of Contents
@@ -411,7 +411,7 @@ Shared language-neutral JSON conformance vectors (`vectors/conf-002-fingerprint-
 
 ### CONF-003: Dual Auth Perimeter, Product RBAC & Key Custody Conformance Suite
 
-- **Key:** `CONF-003` · **Type:** `conformance` · **State:** `accepted` · **Support:** `unsupported` · **Depth:** `2` · **Revision:** `r1` (`rev_j2rsf5waet3r4qihfjmevtscxi`)
+- **Key:** `CONF-003` · **Type:** `conformance` · **State:** `accepted` · **Support:** `supported` · **Depth:** `2` · **Revision:** `r2` (`rev_ptko7rej5kygrdh32gl3i3tdjq`)
 - **Grounded On:** `SPEC-003`
 
 # CONF-003: Dual Auth Perimeter, Product RBAC & Key Custody Conformance Suite
