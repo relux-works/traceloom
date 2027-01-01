@@ -66,7 +66,7 @@ func (cfg *Config) validate() error {
 	if !validIngestKey(cfg.IngestKey) {
 		return errors.New("traceloom: invalid ingest key")
 	}
-	if len(cfg.Service) > 64 || strings.TrimSpace(cleanText(cfg.Service)) == "" || len(cfg.ReleaseSHA) > 64 {
+	if len(cfg.Service) > 64 || strings.TrimSpace(scrub(cfg.Service, 64)) == "" || len(cfg.ReleaseSHA) > 64 {
 		return errors.New("traceloom: invalid service or release")
 	}
 	if cfg.QueueCapacity == 0 {

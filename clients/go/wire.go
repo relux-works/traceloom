@@ -3,6 +3,8 @@ package traceloom
 import (
 	"encoding/json"
 	"strings"
+
+	obskit "github.com/relux-works/obs-kit/obs-kit-go"
 )
 
 const (
@@ -13,6 +15,8 @@ const (
 	spansLimit    = 512 << 10
 	metaLimit     = 4096
 	messageLimit  = 2048
+	maxSpans      = 128
+	maxHints      = 4
 )
 
 type Envelope struct {
@@ -86,7 +90,7 @@ func validLevel(level string) bool {
 }
 
 func validEventID(id string) bool {
-	if len(id) == 0 || len(id) > 64 || validIngestKey(id) {
+	if len(id) == 0 || len(id) > 64 || looksLikeIngestKey(id) {
 		return false
 	}
 	for i := range len(id) {
@@ -139,6 +143,47 @@ func (b *budget) text(s string, limit int) string {
 	return scrub(s, limit)
 }
 
+func (b *budget) message(s string) string {
+	if !b.take(s) {
+		return ""
+	}
+	return scrubText(s, messageLimit, false)
+}
+
+// The collector uses the default registry and accepts only these seven fields.
+func collectorProblem(p obskit.ProblemDetails) *ProblemDetails {
+	return &ProblemDetails{
+		Type: obskit.AboutBlank, Title: p.Title, Status: p.Status, Detail: p.Detail,
+		Code: p.Code, TraceID: p.TraceID.String(), RequestID: p.RequestID.String(),
+	}
+}
+
+func (b *budget) problem(p ProblemDetails) (*ProblemDetails, bool) {
+	if !b.take(p.Type) || !b.take(p.Title) || !b.take(p.Detail) ||
+		!b.take(p.Code) || !b.take(p.TraceID) || !b.take(p.RequestID) {
+		return nil, false
+	}
+	// Check the original ID. Removing controls could turn it into a different valid ID.
+	id, err := obskit.ParseRequestID(p.RequestID)
+	if err != nil || scrub(p.RequestID, 128) != p.RequestID {
+		id = "REDACTED"
+	}
+	input := obskit.ProblemBuildInput{
+		Type: obskit.AboutBlank, Status: p.Status, Code: p.Code,
+		TraceID: obskit.TraceID(p.TraceID), RequestID: id,
+	}
+	if p.Status < 500 {
+		input.Title = scrub(p.Title, 256)
+		input.Detail = scrub(p.Detail, 1024)
+	}
+	// The profile supplies the status-specific title and masked detail for 5xx.
+	built, err := obskit.BuildProblemDetails(input, nil)
+	if err != nil {
+		return nil, false
+	}
+	return collectorProblem(built), true
+}
+
 func (b *budget) labels(src map[string]string, limit int) map[string]string {
 	if len(src) == 0 {
 		return nil
@@ -150,7 +195,7 @@ func (b *budget) labels(src map[string]string, limit int) map[string]string {
 			*b = -1
 			return nil
 		}
-		if sensitiveKey(k) || sensitiveKey(key) {
+		if len(k) > maxScrubBytes || sensitiveKey(k) || sensitiveKey(key) {
 			dst[key] = redacted
 		} else {
 			dst[key] = scrub(v, limit)
@@ -174,39 +219,34 @@ func (e Envelope) encode() (string, bool) {
 		(e.TraceID != "" && !validTracePart(e.TraceID, 32)) ||
 		(e.SpanID != "" && !validTracePart(e.SpanID, 16)) ||
 		len(e.Frames) > 64 || len(e.Breadcrumbs) > 32 || len(e.Tags) > 32 ||
-		len(e.FingerprintHint) > 4 || !validMeta(e.DebugMeta) {
+		len(e.FingerprintHint) > maxHints || !validMeta(e.DebugMeta) {
 		return "", false
 	}
 
 	left := budget(envelopeLimit)
 	e.Service = left.text(e.Service, 64)
 	e.ErrorType = left.text(e.ErrorType, 128)
-	e.Message = left.text(e.Message, messageLimit)
+	e.Message = left.message(e.Message)
 	e.ReleaseSHA = left.text(e.ReleaseSHA, 64)
 	if strings.TrimSpace(e.Service) == "" || strings.TrimSpace(e.ErrorType) == "" {
 		return "", false
 	}
 	if e.Problem != nil {
-		p := *e.Problem
-		p.Type = left.text(p.Type, 256)
-		p.Title = left.text(p.Title, 256)
-		p.Detail = left.text(p.Detail, 1024)
-		p.Code = left.text(p.Code, 128)
-		p.TraceID = left.text(p.TraceID, 32)
-		p.RequestID = left.text(p.RequestID, 128)
-		if p.Status >= 500 && p.Status < 600 {
-			p.Type = "about:blank"
-			p.Title = "Internal Server Error"
-			p.Detail = "An internal error occurred. Reference trace_id when contacting support."
+		var ok bool
+		e.Problem, ok = left.problem(*e.Problem)
+		if !ok {
+			return "", false
 		}
-		e.Problem = &p
 	}
 	e.Frames = append([]Frame(nil), e.Frames...)
 	for i := range e.Frames {
 		f := &e.Frames[i]
-		f.Module = left.text(f.Module, 256)
-		f.Function = left.text(f.Function, 256)
-		f.Path = left.text(f.Path, 2048)
+		if !left.take(f.Module) || !left.take(f.Function) || !left.take(f.Path) {
+			return "", false
+		}
+		safe := obskit.NewSafeFrame(scrubIngestKeys(f.Module), scrubIngestKeys(f.Function),
+			scrubIngestKeys(f.Path), nil, nil, f.InApp)
+		f.Module, f.Function, f.Path = safe.Module, safe.Function, safe.Path
 	}
 	e.Breadcrumbs = append([]Breadcrumb(nil), e.Breadcrumbs...)
 	for i := range e.Breadcrumbs {
@@ -215,13 +255,13 @@ func (e Envelope) encode() (string, bool) {
 			return "", false
 		}
 		c.Category = left.text(c.Category, 256)
-		c.Message = left.text(c.Message, messageLimit)
+		c.Message = left.message(c.Message)
 	}
-	e.FingerprintHint = append([]string(nil), e.FingerprintHint...)
-	for i, hint := range e.FingerprintHint {
-		e.FingerprintHint[i] = left.text(hint, 64)
-		if strings.TrimSpace(e.FingerprintHint[i]) == "" {
-			return "", false
+	hints := e.FingerprintHint
+	e.FingerprintHint = nil
+	for _, hint := range hints {
+		if clean := strings.TrimSpace(left.text(hint, 64)); clean != "" {
+			e.FingerprintHint = append(e.FingerprintHint, clean)
 		}
 	}
 	e.Tags = left.labels(e.Tags, messageLimit)
@@ -233,7 +273,7 @@ func (e Envelope) encode() (string, bool) {
 }
 
 func (batch SpanBatch) encode() (string, bool) {
-	if batch.Schema != SpansSchema || len(batch.Spans) == 0 || len(batch.Spans) > 128 {
+	if batch.Schema != SpansSchema || len(batch.Spans) == 0 || len(batch.Spans) > maxSpans {
 		return "", false
 	}
 	left := budget(spansLimit)
