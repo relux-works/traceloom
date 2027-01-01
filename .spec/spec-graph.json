@@ -1,5 +1,5 @@
 {
-  "board_seq": 112,
+  "board_seq": 114,
   "edges": [
     {
       "kind": "supports",
@@ -60,6 +60,11 @@
       "kind": "supports",
       "source": "SPEC-005",
       "target": "CONF-005"
+    },
+    {
+      "kind": "supports",
+      "source": "SPEC-006",
+      "target": "CONF-006"
     }
   ],
   "nodes": [
@@ -218,6 +223,18 @@
       "support_state": "supported",
       "title": "CONF-005: Thin Client Retry Classification, Backoff & Ring Drop Conformance Suite",
       "type": "conformance"
+    },
+    {
+      "depth": 2,
+      "entity_id": "ent_c76mmqbmutduhlqtgqg5uraajy",
+      "file": "specs/CONF-006.md",
+      "key": "CONF-006",
+      "rev_id": "rev_3r3gowyrf36pne4e22obfjy7ca",
+      "rev_no": 1,
+      "state": "accepted",
+      "support_state": "supported",
+      "title": "CONF-006: WebUI Read-Only CSP, Origin/Host & DOM Text-Only Conformance Suite",
+      "type": "conformance"
     }
   ],
   "project_name": "TraceLoom",
@@ -225,14 +242,14 @@
   "schema": "spec-graph/v2",
   "stats": {
     "by_state": {
-      "accepted": 13
+      "accepted": 14
     },
     "by_type": {
       "axiom": 1,
-      "conformance": 5,
+      "conformance": 6,
       "spec": 7
     },
-    "support_edges": 12,
-    "total_nodes": 13
+    "support_edges": 13,
+    "total_nodes": 14
   }
 }

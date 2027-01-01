@@ -1,7 +1,7 @@
 # TraceLoom — Unified Compiled Specification
 
-- **Board Sequence (`board_seq`):** `112`
-- **Published Nodes:** `13` (`12` support edges)
+- **Board Sequence (`board_seq`):** `114`
+- **Published Nodes:** `14` (`13` support edges)
 
 ## Table of Contents
 
@@ -21,6 +21,7 @@
   - [`CONF-003` — CONF-003: Dual Auth Perimeter, Product RBAC & Key Custody Conformance Suite](./specs/CONF-003.md) (`accepted`)
   - [`CONF-004` — CONF-004: Scoped SQL Translation, Literal-Only FTS5 & Quota Admission Conformance Suite](./specs/CONF-004.md) (`accepted`)
   - [`CONF-005` — CONF-005: Thin Client Retry Classification, Backoff & Ring Drop Conformance Suite](./specs/CONF-005.md) (`accepted`)
+  - [`CONF-006` — CONF-006: WebUI Read-Only CSP, Origin/Host & DOM Text-Only Conformance Suite](./specs/CONF-006.md) (`accepted`)
 
 ---
 
@@ -391,6 +392,7 @@ Client APIs expose `ClientStats { enqueued, sent, deduplicated, dropped_queue_fu
 
 - **Key:** `SPEC-006` · **Type:** `spec` · **State:** `accepted` · **Support:** `supported` · **Depth:** `1` · **Revision:** `r1` (`rev_4576hxg7kkyalobh6qznagtkca`)
 - **Grounded On:** `AXIOM-001`
+- **Supports:** `CONF-006`
 
 # SPEC-006: Embedded Strictly Read-Only WebUI Security, CSP, Origin/Host Enforcement & Authenticated Read Surface
 
@@ -587,6 +589,38 @@ Shared language-neutral JSON conformance vectors (`vectors/conf-004-query-fts-st
 # CONF-005: Thin Client Retry Classification, Backoff & Ring Drop Conformance Suite
 
 Shared language-neutral JSON conformance vectors (`vectors/conf-005-client-contract.json`) verifying `SPEC-005`: HTTP status retry vs permanent-4xx drop classification, `Retry-After` parsing/clamping, bounded exponential backoff, stable `event_id` across retries, bounded ring overflow accounting, panic re-entrancy guard, and `tracing` `on_record` capture.
+
+---
+
+### CONF-006: WebUI Read-Only CSP, Origin/Host & DOM Text-Only Conformance Suite
+
+- **Key:** `CONF-006` · **Type:** `conformance` · **State:** `accepted` · **Support:** `supported` · **Depth:** `2` · **Revision:** `r1` (`rev_3r3gowyrf36pne4e22obfjy7ca`)
+- **Grounded On:** `SPEC-006`
+
+# CONF-006: WebUI Read-Only CSP, Origin/Host & DOM Text-Only Conformance Suite
+
+## 1. Scope & Non-Goals
+Executable language-neutral conformance vector suite (`vectors/conf-006-webui-security.json`) verifying `SPEC-006` WebUI read-only perimeter, strict CSP headers, cookie `Origin` validation, `Host` allowlist enforcement, and zero-`innerHTML`/zero-CDN static asset invariants.
+
+## 2. Terminology & Rules
+Normative terms ("MUST", "MUST NOT", "REQUIRED") follow RFC 2119 and RFC 8174. Every case in `vectors/conf-006-webui-security.json` MUST be executed against `traceloom-server` and embedded `webui/` assets with exact status, code, and header assertions.
+
+## 3. State Machine & Data Model
+Four vector groups: `csp_header_cases` (4 cases), `origin_cookie_cases` (8 cases), `host_allowlist_cases` (7 cases), and `static_asset_hygiene_cases` (5 cases) totaling 24 cases.
+
+## 4. Closed Contract & Refusal Codes
+All negative `Origin` and `Host` vectors MUST produce exact `403 Forbidden` (`FORBIDDEN`) RFC 9457 `application/problem+json` refusals. All WebUI asset routes MUST emit the exact `Content-Security-Policy` string from `SPEC-006`.
+
+## 5. Honest Threat Model
+Covers stored XSS sink regression, inline script/style drift, CSRF via missing or cross-origin `Origin` on cookie requests, DNS rebinding via unallowlisted/userinfo `Host` headers, and accidental mutation route links in Stage-1 read-only WebUI.
+
+## 6. Conformance Matrix
+| Group | Count | Target |
+|---|---:|---|
+| `csp_header_cases` | 4 | `traceloom-server` WebUI router |
+| `origin_cookie_cases` | 8 | `traceloom-server` cookie `Origin` middleware |
+| `host_allowlist_cases` | 7 | `traceloom-server` `Host` allowlist middleware |
+| `static_asset_hygiene_cases` | 5 | Embedded `webui/{index.html,app.js,styles.css}` |
 
 ---
 
