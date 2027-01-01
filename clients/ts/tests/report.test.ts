@@ -9,6 +9,7 @@ import { createBrowserRelayReporter, isTraceLoomRequest } from "../src/browser.j
 import {
   createTraceLoomClient, createTraceLoomReporter, ENVELOPE_SCHEMA, REDACTED_MARKER, SPANS_SCHEMA,
 } from "../src/index.js";
+import type { Envelope, SpanBatch } from "../src/index.js";
 import {
   adaptClientToReporter, createBrowserRelayReporter as browserFactory, createReporterFromConfig,
   DEFAULT_BROWSER_RELAY_PATH, FLEET_PILOT_QUEUE_CAPACITY,
@@ -202,15 +203,20 @@ test("Node delivers a scrubbed error and 129 same-service spans in two ordered b
   })));
 });
 
-test("trySpans preserves service boundaries and order within a single call", async () => {
-  const batches: { service: string; spans: { name: string }[] }[] = [];
+function recordingReporter<T extends Envelope | SpanBatch>() {
+  const bodies: T[] = [];
   const reporter = createReporterFromConfig(config, {
-    fetch: (_input, init) => {
-      batches.push(JSON.parse(String(init?.body)));
-      return Promise.resolve(new Response(null, { status: 202 }));
+    fetch: (input, init) => {
+      bodies.push(JSON.parse(String(init?.body)));
+      return accept(input, init);
     },
   });
   assert.ok(reporter);
+  return { reporter, bodies };
+}
+
+test("trySpans preserves service boundaries and order within a single call", async () => {
+  const { reporter, bodies: batches } = recordingReporter<SpanBatch>();
   assert.equal(reporter.trySpans([
     span, { ...span, service: "billing", operation: "charge" }, { ...span, service: "orders", operation: "fulfill" },
   ]), true);
@@ -218,6 +224,31 @@ test("trySpans preserves service boundaries and order within a single call", asy
   assert.deepEqual(batches.map(b => [b.service, b.spans.map(s => s.name)]), [
     ["api", ["query"]], ["billing", ["charge"]], ["orders", ["fulfill"]],
   ]);
+});
+
+test("trySpans admits both later batches after a throwing first service getter", async () => {
+  const { reporter, bodies } = recordingReporter<SpanBatch>();
+  const throwingServiceSpan = { ...span, get service(): never { throw new Error("unavailable"); } };
+  const billing = { ...span, service: "billing", operation: "charge" };
+  assert.equal(reporter.trySpans([
+    throwingServiceSpan, ...Array<SafeSpanLike>(127).fill(span), billing,
+  ]), false);
+  assert.equal(await reporter.shutdown(1000), true);
+  assert.deepEqual(bodies.map(b => [b.service, b.spans.length]), [[config.service, 127], ["billing", 1]]);
+  assert.equal(bodies[1].spans[0].name, "charge");
+});
+
+test("trySpans flushes valid runs around throwing array and projection getters", async () => {
+  const { reporter, bodies } = recordingReporter<SpanBatch>();
+  const spans = [
+    span, span, { ...span, operation: "middle" },
+    { ...span, get operation(): never { throw new Error("unavailable"); } },
+    { ...span, operation: "last" },
+  ];
+  Object.defineProperty(spans, 1, { get() { throw new Error("unavailable"); } });
+  assert.equal(reporter.trySpans(spans), false);
+  assert.equal(await reporter.shutdown(1000), true);
+  assert.deepEqual(bodies.map(b => b.spans.map(s => s.name)), [["query"], ["middle"], ["last"]]);
 });
 
 test("native captureEnvelope normalizes registered problems and scrubs controls, tokens and URLs", async () => {
@@ -284,20 +315,53 @@ test("adapting an existing client projects only wire fields and respects request
   assert.equal(client.stats().sent, 2);
 });
 
+function sensitiveLabels() {
+  let reads = 0;
+  const labels: Record<string, string> = { region: "west" };
+  for (const key of ["password", "OBS_KEY", "token"]) {
+    Object.defineProperty(labels, key, {
+      enumerable: true, get(): never { reads++; throw new Error("sensitive value accessed"); },
+    });
+  }
+  return { labels, get reads() { return reads; } };
+}
+
+const redactedLabels = { region: "west", password: "[REDACTED]", OBS_KEY: "[REDACTED]", token: "[REDACTED]" };
+
+test("tryError redacts sensitive tags without invoking their getters", async () => {
+  const { reporter, bodies } = recordingReporter<Envelope>();
+  const tags = sensitiveLabels();
+  assert.equal(reporter.tryError({ ...event, tags: tags.labels }), true);
+  assert.equal(await reporter.shutdown(1000), true);
+  assert.equal(tags.reads, 0);
+  assert.deepEqual(bodies.map(b => b.tags), [{ ...redactedLabels, request_id: event.request_id }]);
+});
+
+test("trySpans redacts sensitive attributes without invoking their getters", async () => {
+  const { reporter, bodies } = recordingReporter<SpanBatch>();
+  const attributes = sensitiveLabels();
+  assert.equal(reporter.trySpans([{ ...span, attributes: attributes.labels }]), true);
+  assert.equal(await reporter.shutdown(1000), true);
+  assert.equal(attributes.reads, 0);
+  assert.deepEqual(bodies.map(b => b.spans.map(s => s.attributes)), [[redactedLabels]]);
+});
+
 test("oversized tags and span attributes are refused before any value getter runs", async () => {
   const reporter = createReporterFromConfig(config, { fetch: accept });
   assert.ok(reporter);
   let reads = 0;
-  const labels: Record<string, string> = {};
-  for (let i = 0; i < 64; i++) {
-    Object.defineProperty(labels, "tag-" + i, {
-      enumerable: true, get() { reads++; return "value"; },
-    });
+  for (const size of [33, 64]) {
+    const labels: Record<string, string> = {};
+    for (let i = 0; i < size; i++) {
+      Object.defineProperty(labels, "tag-" + i, {
+        enumerable: true, get() { reads++; return "value"; },
+      });
+    }
+    assert.equal(reporter.tryError({ ...event, tags: labels }), false);
+    assert.equal(reads, 0);
+    assert.equal(reporter.trySpans([{ ...span, attributes: labels }]), false);
+    assert.equal(reads, 0);
   }
-  assert.equal(reporter.tryError({ ...event, tags: labels }), false);
-  assert.equal(reads, 0);
-  assert.equal(reporter.trySpans([{ ...span, attributes: labels }]), false);
-  assert.equal(reads, 0);
   assert.equal(reporter.stats().enqueued, 0);
   assert.equal(await reporter.shutdown(1000), true);
 });

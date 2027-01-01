@@ -1,3 +1,4 @@
+import { isSensitiveKey, REDACTED_MARKER } from "./redact.js";
 import { CLIENT_RELEASE_SHA, CLIENT_SERVICE } from "./retry.js";
 import type { ClientStats, TraceLoomClient } from "./retry.js";
 import { SPANS_SCHEMA } from "./wire.js";
@@ -90,7 +91,15 @@ function copyBoundedLabels(input: Readonly<Record<string, string>>, maxEntries: 
     keys.push(key);
   }
   const labels: Record<string, string> = Object.create(null);
-  for (const key of keys) labels[key] = input[key];
+  for (const key of keys) {
+    if (isSensitiveKey(key)) {
+      labels[key] = REDACTED_MARKER;
+      continue;
+    }
+    const value = input[key];
+    if (typeof value !== "string") return null;
+    labels[key] = value;
+  }
   return labels;
 }
 
@@ -103,18 +112,12 @@ function projectSpan(span: SafeSpanLike): SpanRecord | null {
 
 const SPANS_PER_BATCH = 128;
 
-function captureBatch(client: TraceLoomClient, service: string | undefined, batch: readonly SafeSpanLike[]): boolean {
+function captureBatch(client: TraceLoomClient, service: string | undefined, spans: readonly SpanRecord[]): boolean {
   if (service === undefined) return false;
   try {
-    const spans: SpanRecord[] = [];
-    for (const span of batch) {
-      const record = projectSpan(span);
-      if (record === null) return false;
-      spans.push(record);
-    }
     return client.captureSpans({ schema: SPANS_SCHEMA, service, spans });
   } catch {
-    // A failed projection or capture must not suppress later batches.
+    // A failed capture must not suppress later batches.
     return false;
   }
 }
@@ -176,20 +179,33 @@ export function adaptClientToReporter(client: TraceLoomClient): TraceLoomReporte
         const defaultService = metadata[CLIENT_SERVICE];
         let accepted = true;
         let service: string | undefined;
-        const batch: SafeSpanLike[] = [];
+        let batch: SpanRecord[] = [];
         const submitBatch = () => {
+          if (!batch.length) return;
           if (!captureBatch(client, service, batch)) accepted = false;
-          batch.length = 0;
+          batch = [];
         };
         for (let i = 0; i < count; i++) {
-          const span: SafeSpanLike = spans[i];
-          const effectiveService = span.service || defaultService;
-          if (batch.length && effectiveService !== service) submitBatch();
+          let effectiveService: string | undefined;
+          let record: SpanRecord | null;
+          try {
+            const span: SafeSpanLike = spans[i];
+            effectiveService = span.service || defaultService;
+            record = projectSpan(span);
+          } catch {
+            record = null;
+          }
+          if (record === null) {
+            submitBatch();
+            accepted = false;
+            continue;
+          }
+          if (effectiveService !== service) submitBatch();
           service = effectiveService;
-          batch.push(span);
+          batch.push(record);
           if (batch.length === SPANS_PER_BATCH) submitBatch();
         }
-        if (batch.length) submitBatch();
+        submitBatch();
         return accepted;
       } catch {
         return false;
