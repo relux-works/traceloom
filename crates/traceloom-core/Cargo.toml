@@ -4,6 +4,7 @@ version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
+publish.workspace = true
 description = "Pure TraceLoom wire schemas, sanitized DTO boundary, canonical v1 fingerprinting, ingest key primitives, and scoped query/FTS parsing."
 
 [dependencies]

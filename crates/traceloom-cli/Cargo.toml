@@ -4,6 +4,7 @@ version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
+publish.workspace = true
 description = "Agents-first TraceLoom CLI (q, m, grep, auth, admin) with federated SSO authentication."
 
 [[bin]]

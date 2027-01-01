@@ -4,6 +4,7 @@ version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
+publish.workspace = true
 description = "Thin non-blocking Rust client adapter for TraceLoom with bounded ring, panic hook, and composable tracing layer."
 
 [dependencies]

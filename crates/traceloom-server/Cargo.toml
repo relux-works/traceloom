@@ -4,6 +4,7 @@ version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
+publish.workspace = true
 description = "Dual-auth TraceLoom collector HTTP server, product-scoped RBAC API, and reproducible capacity benchmark runner."
 
 [[bin]]
