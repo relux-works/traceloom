@@ -12,10 +12,15 @@ mod router;
 mod webhook;
 pub mod webui;
 
-use std::sync::Arc;
+use std::{
+    sync::Arc,
+    time::{SystemTime, UNIX_EPOCH},
+};
 
 use axum::extract::FromRef;
 use seallink_sdk::{AuthSdk, RbacAdmin, RoleRegistry, SsoState, SystemClock};
+use tokio::sync::Semaphore;
+use traceloom_core::rbac::PRODUCT_DOMAIN_CAPABILITIES;
 use traceloom_store::Store;
 
 use admission::Admission;
@@ -29,6 +34,10 @@ pub struct AppState {
     store: Store,
     sso: SsoState,
     roles: Arc<RoleRegistry>,
+    product_domain_mask: u64,
+    sso_store: Arc<seallink_sdk::Store>,
+    overview_permits: Arc<Semaphore>,
+    now_ns: Arc<dyn Fn() -> u64 + Send + Sync>,
     admission: Arc<Admission>,
     loopback: bool,
     allowed_hosts: Arc<[String]>,
@@ -55,7 +64,7 @@ impl AppState {
             RoleRegistry::new_with_store(rbac::traceloom_catalog(), Arc::clone(&sso_store)).await?,
         );
         let sdk = Arc::new(
-            AuthSdk::new(cfg, resolver, sso_store, Arc::new(SystemClock))?
+            AuthSdk::new(cfg, resolver, Arc::clone(&sso_store), Arc::new(SystemClock))?
                 .with_role_registry(Arc::clone(&roles)),
         );
         let admin = Arc::new(RbacAdmin::new(Arc::clone(&sdk), Arc::clone(&roles)));
@@ -64,7 +73,16 @@ impl AppState {
         Ok(Self {
             store: Store::open(store_config).await?,
             sso: SsoState::new(sdk, admin),
+            product_domain_mask: roles.catalog().cap_mask(PRODUCT_DOMAIN_CAPABILITIES),
             roles,
+            sso_store,
+            overview_permits: Arc::new(Semaphore::new(1)),
+            now_ns: Arc::new(|| {
+                let ns = SystemTime::now()
+                    .duration_since(UNIX_EPOCH)
+                    .map_or(0, |d| d.as_nanos());
+                ns.min(u128::from(u64::MAX)) as u64
+            }),
             admission,
             loopback: config.listen.ip().is_loopback(),
             allowed_hosts: config.allowed_hosts.clone().into(),
@@ -75,6 +93,12 @@ impl AppState {
             },
             allow_loopback_webhook_http: config.allow_loopback_webhook_http,
         })
+    }
+
+    #[must_use]
+    pub fn with_clock_ns(mut self, clock: impl Fn() -> u64 + Send + Sync + 'static) -> Self {
+        self.now_ns = Arc::new(clock);
+        self
     }
 
     #[must_use]

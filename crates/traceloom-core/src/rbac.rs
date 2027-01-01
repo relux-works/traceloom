@@ -9,14 +9,33 @@ pub const CAP_ISSUES_TRIAGE: &str = "issues.triage";
 pub const CAP_KEYS_MANAGE: &str = "keys.manage";
 pub const CAP_RETENTION_MANAGE: &str = "retention.manage";
 pub const CAP_WEBHOOK_MANAGE: &str = "webhook.manage";
+pub const CAP_PRODUCTS_READ: &str = "products.read";
+pub const CAP_PRODUCTS_CREATE: &str = "products.create";
+pub const CAP_PRODUCTS_ARCHIVE: &str = "products.archive";
 pub const CAP_SUPERADMIN_MANAGE: &str = "superadmin.manage";
+pub const CAP_SSO_APPROVE: &str = "sso.approve";
+pub const CAP_SSO_INVITE: &str = "sso.invite";
+pub const CAP_USERS_MANAGE: &str = "users.manage";
+pub const CAP_ROLES_MANAGE: &str = "roles.manage";
 
 pub const ROLE_VIEWER: &str = "viewer";
 pub const ROLE_TRIAGER: &str = "triager";
 pub const ROLE_PRODUCT_ADMIN: &str = "product_admin";
+pub const ROLE_ADMIN: &str = "admin";
 pub const ROLE_SUPERADMIN: &str = "superadmin";
 pub const ROLE_GUEST: &str = "guest";
 pub const ROLE_USER: &str = "user";
+
+pub const PRODUCT_DOMAIN_CAPABILITIES: &[&str] = &[
+    CAP_ISSUES_READ,
+    CAP_EVENTS_READ,
+    CAP_TRACES_READ,
+    CAP_SEARCH_READ,
+    CAP_ISSUES_TRIAGE,
+    CAP_KEYS_MANAGE,
+    CAP_RETENTION_MANAGE,
+    CAP_WEBHOOK_MANAGE,
+];
 
 pub const ATOMIC_CAPABILITIES: &[&str] = &[
     CAP_ISSUES_READ,
@@ -27,15 +46,36 @@ pub const ATOMIC_CAPABILITIES: &[&str] = &[
     CAP_KEYS_MANAGE,
     CAP_RETENTION_MANAGE,
     CAP_WEBHOOK_MANAGE,
+    CAP_PRODUCTS_READ,
+    CAP_PRODUCTS_CREATE,
+    CAP_PRODUCTS_ARCHIVE,
     CAP_SUPERADMIN_MANAGE,
 ];
 
 #[must_use]
 pub fn preset_capabilities(role: &str) -> &'static [&'static str] {
     match role {
-        ROLE_VIEWER => &ATOMIC_CAPABILITIES[..4],
-        ROLE_TRIAGER => &ATOMIC_CAPABILITIES[..5],
-        ROLE_PRODUCT_ADMIN => &ATOMIC_CAPABILITIES[..8],
+        ROLE_VIEWER => &[
+            CAP_ISSUES_READ,
+            CAP_EVENTS_READ,
+            CAP_TRACES_READ,
+            CAP_SEARCH_READ,
+        ],
+        ROLE_TRIAGER => &[
+            CAP_ISSUES_READ,
+            CAP_EVENTS_READ,
+            CAP_TRACES_READ,
+            CAP_SEARCH_READ,
+            CAP_ISSUES_TRIAGE,
+        ],
+        ROLE_PRODUCT_ADMIN => PRODUCT_DOMAIN_CAPABILITIES,
+        ROLE_ADMIN => &[
+            CAP_PRODUCTS_CREATE,
+            CAP_PRODUCTS_READ,
+            CAP_SSO_APPROVE,
+            CAP_SSO_INVITE,
+            CAP_USERS_MANAGE,
+        ],
         ROLE_SUPERADMIN => &["*"],
         _ => &[],
     }
@@ -48,13 +88,31 @@ pub fn authorize_preset(
     capability: &str,
 ) -> Result<(), CoreError> {
     let caps = preset_capabilities(role);
+    // Global operations are decided before any product lookup.
+    if matches!(
+        capability,
+        CAP_PRODUCTS_READ
+            | CAP_PRODUCTS_CREATE
+            | CAP_PRODUCTS_ARCHIVE
+            | CAP_SUPERADMIN_MANAGE
+            | CAP_SSO_APPROVE
+            | CAP_SSO_INVITE
+            | CAP_USERS_MANAGE
+            | CAP_ROLES_MANAGE
+    ) {
+        return if role == ROLE_SUPERADMIN || (role == ROLE_ADMIN && caps.contains(&capability)) {
+            Ok(())
+        } else {
+            Err(CoreError::Forbidden)
+        };
+    }
     if validate_product_id(target_product).is_err()
         || caps.is_empty()
         || (role != ROLE_SUPERADMIN && grant_product != Some(target_product))
     {
         return Err(CoreError::NotFound);
     }
-    if ATOMIC_CAPABILITIES.contains(&capability)
+    if PRODUCT_DOMAIN_CAPABILITIES.contains(&capability)
         && (caps.contains(&"*") || caps.contains(&capability))
     {
         Ok(())

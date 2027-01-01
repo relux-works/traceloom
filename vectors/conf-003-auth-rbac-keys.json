@@ -132,6 +132,58 @@
       "capability": "issues.read",
       "expected_status": 404,
       "expected_code": "NOT_FOUND"
+    },
+    {
+      "id": "rb011-admin-products-create-200",
+      "role": "admin",
+      "grant_product": null,
+      "target_product": "prod_b",
+      "capability": "products.create",
+      "expected_status": 200
+    },
+    {
+      "id": "rb012-admin-products-read-200",
+      "role": "admin",
+      "grant_product": null,
+      "target_product": "prod_b",
+      "capability": "products.read",
+      "expected_status": 200
+    },
+    {
+      "id": "rb013-admin-products-archive-403",
+      "role": "admin",
+      "grant_product": null,
+      "target_product": "prod_b",
+      "capability": "products.archive",
+      "expected_status": 403,
+      "expected_code": "FORBIDDEN"
+    },
+    {
+      "id": "rb014-admin-superadmin-manage-403",
+      "role": "admin",
+      "grant_product": null,
+      "target_product": "prod_b",
+      "capability": "superadmin.manage",
+      "expected_status": 403,
+      "expected_code": "FORBIDDEN"
+    },
+    {
+      "id": "rb015-admin-keys-manage-404",
+      "role": "admin",
+      "grant_product": null,
+      "target_product": "prod_b",
+      "capability": "keys.manage",
+      "expected_status": 404,
+      "expected_code": "NOT_FOUND"
+    },
+    {
+      "id": "rb016-admin-issues-read-404",
+      "role": "admin",
+      "grant_product": null,
+      "target_product": "prod_b",
+      "capability": "issues.read",
+      "expected_status": 404,
+      "expected_code": "NOT_FOUND"
     }
   ],
   "lifecycle_cases": [

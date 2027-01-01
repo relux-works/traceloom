@@ -1136,3 +1136,350 @@ async fn sustained_durable_ingest() -> Test {
     assert!(rate >= 500.0, "{rate:.1} durable events/s");
     Ok(())
 }
+
+#[tokio::test]
+async fn pre_stage_two_database_preserves_products_and_resumes_only_pending_creators() -> Test {
+    let dir = tempdir()?;
+    let cfg = config(dir.path());
+    let path = cfg.data_dir.join("traceloom.db");
+    let store = Store::open(cfg.clone()).await?;
+    let (product, scope) = provision(&store, "legacy").await?;
+    ingest(&store, &scope, "a", "before migration", 1).await?;
+    store.shutdown().await?;
+    // Reproduce the earlier schema with real sequence, usage, key and event rows.
+    Connection::open(&path)?.execute_batch(
+        "ALTER TABLE products DROP COLUMN creator_grant_pending;
+         ALTER TABLE products DROP COLUMN created_by_sub;",
+    )?;
+    let store = Store::open(cfg.clone()).await?;
+    let legacy: (Option<String>, i64) = Connection::open(&path)?.query_row(
+        "SELECT created_by_sub,creator_grant_pending FROM products WHERE product_id='legacy'",
+        [],
+        |row| Ok((row.get(0)?, row.get(1)?)),
+    )?;
+    assert_eq!(legacy, (None, 0));
+    assert_eq!(stats(&store, &product).await?.events, 1);
+    assert_eq!(
+        ingest(&store, &scope, "b", "after migration", 2)
+            .await?
+            .server_seq,
+        2
+    );
+    assert!(matches!(
+        store
+            .begin_admin_product_create("legacy", "New", 3, "actor")
+            .await,
+        Err(ProductExists)
+    ));
+    store
+        .begin_admin_product_create("pending", "Initial", 4, "actor")
+        .await?;
+    store
+        .begin_admin_product_create("archived", "Old", 4, "actor")
+        .await?;
+    store.archive_product("archived").await?;
+    store
+        .create_product_with_creator("other", "Other", 4, Some("root"), false)
+        .await?;
+    store.shutdown().await?;
+
+    let reopened = Store::open(cfg).await?;
+    assert_eq!(stats(&reopened, &product).await?.events, 2);
+    for (id, actor) in [
+        ("pending", "other"),
+        ("archived", "actor"),
+        ("other", "root"),
+    ] {
+        assert!(matches!(
+            reopened
+                .begin_admin_product_create(id, "Retry", 5, actor)
+                .await,
+            Err(ProductExists)
+        ));
+    }
+    let resumed = reopened
+        .begin_admin_product_create("pending", "Retry", 6, "actor")
+        .await?;
+    assert_eq!(
+        (resumed.created_at, resumed.display_name.as_str()),
+        (4, "Initial")
+    );
+    reopened.complete_creator_grant("pending").await?;
+    assert!(matches!(
+        reopened
+            .begin_admin_product_create("pending", "Retry", 7, "actor")
+            .await,
+        Err(ProductExists)
+    ));
+    let db = Connection::open(&path)?;
+    let mut query = db.prepare("SELECT product_id,created_by_sub,creator_grant_pending FROM products WHERE created_by_sub IS NOT NULL ORDER BY product_id")?;
+    let rows = query
+        .query_map([], |row| {
+            Ok((
+                row.get::<_, String>(0)?,
+                row.get::<_, String>(1)?,
+                row.get::<_, bool>(2)?,
+            ))
+        })?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    assert_eq!(
+        rows,
+        vec![
+            ("archived".to_owned(), "actor".to_owned(), true),
+            ("other".to_owned(), "root".to_owned(), false),
+            ("pending".to_owned(), "actor".to_owned(), false),
+        ]
+    );
+    drop(query);
+    drop(db);
+    reopened.shutdown().await?;
+    Ok(())
+}
+
+fn authorize_all(id: &str) -> Result<Option<Product>, CoreError> {
+    Product::from_verified_rbac(id).map(Some)
+}
+
+fn overview_permit() -> Test<tokio::sync::OwnedSemaphorePermit> {
+    Ok(std::sync::Arc::new(tokio::sync::Semaphore::new(1)).try_acquire_owned()?)
+}
+
+#[tokio::test]
+async fn overview_uses_nanoseconds_for_order_and_all_retained_events_for_recency() -> Test {
+    let dir = tempdir()?;
+    let cfg = config(dir.path());
+    let store = Store::open(cfg.clone()).await?;
+    for id in [
+        "absent",
+        "alpha",
+        "beta",
+        "early",
+        "latest",
+        "open",
+        "regressed",
+        "urgent",
+    ] {
+        let (_, scope) = provision(&store, id).await?;
+        ingest(&store, &scope, "first", "timeout", 1).await?;
+    }
+    let db = Connection::open(cfg.data_dir.join("traceloom.db"))?;
+    db.execute_batch(
+        "UPDATE events SET timestamp_ns=CASE product_id
+             WHEN 'absent' THEN '1x' WHEN 'early' THEN '0'
+             WHEN 'latest' THEN '200000000000002' ELSE '200000000000001' END;
+         UPDATE issues SET state='regressed' WHERE product_id IN ('regressed','urgent');
+         INSERT INTO issues(product_id,issue_id,env,fingerprint,service,error_type,message,
+              state,issue_version,transition_gen,first_seq,last_seq,occurrence_count)
+         SELECT product_id,'next','prod','f','api','Deadline','failure',
+            CASE product_id WHEN 'urgent' THEN 'regressed' ELSE 'open' END,1,1,2,2,1
+            FROM products WHERE product_id IN ('urgent','regressed','open');
+         INSERT INTO issues(product_id,issue_id,env,fingerprint,service,error_type,message,
+             state,issue_version,transition_gen,first_seq,last_seq,occurrence_count)
+         VALUES ('urgent','triaged','prod','g','api','Deadline','failure','triaged',1,1,3,3,1),
+                ('urgent','muted','prod','h','api','Deadline','failure','muted',1,1,4,4,1);",
+    )?;
+    let snapshot = store
+        .read_overview(None, 200_000_000_000_003, overview_permit()?, authorize_all)
+        .await?;
+    let ordered: Vec<_> = snapshot
+        .products
+        .iter()
+        .map(|p| p.product_id.as_str())
+        .collect();
+    assert_eq!(
+        ordered,
+        [
+            "urgent",
+            "regressed",
+            "open",
+            "latest",
+            "alpha",
+            "beta",
+            "early",
+            "absent"
+        ]
+    );
+    let urgent = &snapshot.products[0];
+    assert_eq!(
+        (
+            urgent.regressed_count,
+            urgent.triaged_count,
+            urgent.total_issues
+        ),
+        (2, 1, 4)
+    );
+    assert_eq!(
+        urgent.top_issue.as_ref().ok_or("top regression")?.issue_id,
+        "next"
+    );
+    assert_eq!(
+        snapshot.products[1]
+            .top_issue
+            .as_ref()
+            .ok_or("older regression")?
+            .state,
+        IssueState::Regressed
+    );
+    assert_eq!(
+        snapshot.products[2]
+            .top_issue
+            .as_ref()
+            .ok_or("newest open")?
+            .issue_id,
+        "next"
+    );
+    assert_eq!(
+        snapshot.products[6].last_event_at.as_deref(),
+        Some("1970-01-01T00:00:00Z")
+    );
+    assert_eq!(snapshot.products[6].events_24h, 0);
+    assert!(snapshot.products[7].last_event_at.is_none());
+    assert_eq!(snapshot.fleet_totals.events_24h, 6);
+    // The beginning of Unix time exercises saturating subtraction and rejects a numeric prefix.
+    let epoch = store
+        .read_overview(None, 1, overview_permit()?, authorize_all)
+        .await?;
+    assert_eq!(epoch.fleet_totals.events_24h, 1);
+    db.execute(
+        "UPDATE events SET timestamp_ns='18446744073709551615' WHERE product_id='early'",
+        [],
+    )?;
+    let max = store
+        .read_overview(None, u64::MAX, overview_permit()?, authorize_all)
+        .await?;
+    assert_eq!(max.products[3].product_id, "early");
+    assert_eq!(
+        max.products[3].last_event_at.as_deref(),
+        Some("2554-07-21T23:34:33Z")
+    );
+    assert_eq!(max.products[3].hourly_24h[23], 1);
+    drop(db);
+    store.shutdown().await?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn overview_keeps_one_wal_snapshot_during_ingest_and_releases_on_errors() -> Test {
+    use std::{sync::mpsc, time::Duration};
+    let dir = tempdir()?;
+    let cfg = config(dir.path());
+    let store = Store::open(cfg.clone()).await?;
+    let (_, scope) = provision(&store, "alpha").await?;
+    store.create_product("beta", "Beta", 1).await?;
+    ingest(&store, &scope, "first", "error", 1).await?;
+    let (started, ready) = tokio::sync::oneshot::channel();
+    let (release, resume) = mpsc::channel();
+    let worker = store.clone();
+    let permit = overview_permit()?;
+    let read = tokio::spawn(async move {
+        let mut started = Some(started);
+        worker
+            .read_overview(None, u64::MAX, permit, move |id| {
+                if let Some(signal) = started.take() {
+                    signal.send(()).map_err(|_| Overloaded)?;
+                    resume
+                        .recv_timeout(Duration::from_secs(4))
+                        .map_err(|_| Overloaded)?;
+                }
+                authorize_all(id)
+            })
+            .await
+    });
+    tokio::time::timeout(Duration::from_secs(3), ready).await??;
+    ingest(&store, &scope, "second", "error", 2).await?;
+    store.archive_product("beta").await?;
+    store.create_product("gamma", "New", 3).await?;
+    let wal = cfg.data_dir.join("traceloom.db-wal");
+    assert!(std::fs::metadata(&wal)?.len() > 0);
+    release.send(())?;
+    let old = read.await??;
+    assert_eq!(old.products[1].product_id, "beta");
+    assert_eq!(old.fleet_totals.events_24h, 1);
+    assert_eq!(
+        old.products[0]
+            .top_issue
+            .as_ref()
+            .ok_or("missing issue")?
+            .occurrence_count,
+        1
+    );
+    let new = store
+        .read_overview(None, u64::MAX, overview_permit()?, authorize_all)
+        .await?;
+    assert_eq!(new.products[1].product_id, "gamma");
+    assert_eq!(new.fleet_totals.events_24h, 2);
+    assert_eq!(
+        new.products[0]
+            .top_issue
+            .as_ref()
+            .ok_or("missing issue")?
+            .occurrence_count,
+        2
+    );
+    assert!(matches!(
+        store
+            .read_overview(None, 0, overview_permit()?, |id| {
+                if id == "gamma" {
+                    Err(Overloaded)
+                } else {
+                    authorize_all(id)
+                }
+            })
+            .await,
+        Err(Overloaded)
+    ));
+    assert!(matches!(
+        store
+            .read_overview(None, 0, overview_permit()?, |_| authorize_all("gamma"))
+            .await,
+        Err(Forbidden)
+    ));
+    store.run_maintenance().await?;
+    assert_eq!(store.metrics().busy_errors, 0);
+    assert!(store.metrics().wal_high_water_bytes > 0);
+    assert_eq!(std::fs::metadata(&wal)?.len(), 0);
+    store.shutdown().await?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn cancelled_overview_keeps_permit_until_blocking_worker_exits() -> Test {
+    use std::{
+        sync::{Arc, mpsc},
+        time::Duration,
+    };
+    let dir = tempdir()?;
+    let store = Store::open(config(dir.path())).await?;
+    store.create_product("alpha", "Alpha", 1).await?;
+    let semaphore = Arc::new(tokio::sync::Semaphore::new(1));
+    let permit = semaphore.clone().try_acquire_owned()?;
+    let worker = store.clone();
+    let (started, ready) = tokio::sync::oneshot::channel();
+    let (release, resume) = mpsc::channel();
+    let read = tokio::spawn(async move {
+        let mut started = Some(started);
+        worker
+            .read_overview(None, 0, permit, move |id| {
+                started
+                    .take()
+                    .ok_or(Overloaded)?
+                    .send(())
+                    .map_err(|_| Overloaded)?;
+                resume
+                    .recv_timeout(Duration::from_secs(4))
+                    .map_err(|_| Overloaded)?;
+                authorize_all(id)
+            })
+            .await
+    });
+    tokio::time::timeout(Duration::from_secs(3), ready).await??;
+    read.abort();
+    assert!(matches!(read.await, Err(e) if e.is_cancelled()));
+    assert_eq!(semaphore.available_permits(), 0);
+    release.send(())?;
+    let permit = tokio::time::timeout(Duration::from_secs(3), semaphore.acquire_owned()).await??;
+    let result = store.read_overview(None, 0, permit, authorize_all).await?;
+    assert_eq!(result.total_authorized, 1);
+    store.shutdown().await?;
+    Ok(())
+}

@@ -414,18 +414,77 @@ impl Store {
         display_name: &str,
         now_unix: i64,
     ) -> Result<ProductRecord, CoreError> {
+        self.create_product_with_creator(product_id, display_name, now_unix, None, false)
+            .await
+    }
+
+    pub async fn begin_admin_product_create(
+        &self,
+        product_id: &str,
+        display_name: &str,
+        now_unix: i64,
+        actor_id: &str,
+    ) -> Result<ProductRecord, CoreError> {
+        self.create_product_with_creator(product_id, display_name, now_unix, Some(actor_id), true)
+            .await
+    }
+
+    pub async fn create_product_with_creator(
+        &self,
+        product_id: &str,
+        display_name: &str,
+        now_unix: i64,
+        created_by_sub: Option<&str>,
+        creator_grant_pending: bool,
+    ) -> Result<ProductRecord, CoreError> {
         validate_product_id(product_id)?;
+        if created_by_sub == Some("") || (creator_grant_pending && created_by_sub.is_none()) {
+            return Err(ValidationFailed);
+        }
         let p = product_id.to_owned();
         let name = label(display_name)?;
-        self.writer.submit(Kind::Admin, name.len() + p.len(), move |w| {
-            if w.db.execute("INSERT OR IGNORE INTO products(product_id,display_name,created_at) VALUES(?1,?2,?3)",
-                params![p, name, now_unix])? == 0 {
-                return Err(ValidationFailed.into());
+        let creator = created_by_sub.map(str::to_owned);
+        let bytes = name.len() + p.len() + created_by_sub.map_or(0, str::len);
+        self.writer.submit(Kind::Admin, bytes, move |w| {
+            let inserted = w.db.execute(
+                "INSERT INTO products(product_id,display_name,created_at,created_by_sub,creator_grant_pending)
+                 VALUES(?1,?2,?3,?4,?5) ON CONFLICT(product_id) DO NOTHING",
+                params![p, name, now_unix, creator, creator_grant_pending],
+            )?;
+            if inserted == 0 {
+                if !creator_grant_pending {
+                    return Err(ProductExists.into());
+                }
+                // Resume only the original creator's unfinished grant. Never
+                // replace the original name, creation time, sequence or usage.
+                return w.db.query_row(
+                    "SELECT product_id,display_name,created_at,archived FROM products
+                     WHERE product_id=?1 AND archived=0 AND created_by_sub=?2 AND creator_grant_pending=1",
+                    params![p, creator], reader::product,
+                ).optional()?.ok_or(ProductExists.into());
             }
             w.db.execute("INSERT INTO product_sequences(product_id) VALUES(?1)", [&p])?;
             w.db.execute("INSERT INTO product_usage(product_id) VALUES(?1)", [&p])?;
             Ok(ProductRecord { product_id: p, display_name: name, created_at: now_unix, archived: false })
         }).await
+    }
+
+    pub async fn complete_creator_grant(&self, product_id: &str) -> Result<(), CoreError> {
+        validate_product_id(product_id)?;
+        let p = product_id.to_owned();
+        self.writer
+            .submit(Kind::Admin, p.len(), move |w| {
+                let updated = w.db.execute(
+                    "UPDATE products SET creator_grant_pending=0
+                     WHERE product_id=?1 AND archived=0",
+                    [p],
+                )?;
+                if updated == 0 {
+                    return Err(ProductExists.into());
+                }
+                Ok(())
+            })
+            .await
     }
 
     pub async fn archive_product(&self, product_id: &str) -> Result<ProductRecord, CoreError> {
@@ -1399,7 +1458,7 @@ mod tests {
         let stats = Counters::default();
         db.busy_timeout(Duration::ZERO)?;
         readers[0].execute_batch("BEGIN; SELECT count(*) FROM products;")?;
-        db.execute("INSERT INTO products VALUES('alpha','Example',0,0)", [])?;
+        db.execute("INSERT INTO products(product_id,display_name,created_at,archived) VALUES('alpha','Example',0,0)", [])?;
         assert!(maintain(&db, &cfg, &stats, false).is_ok());
         assert_eq!(stats.snapshot().busy_errors, 1);
         readers[0].execute_batch("COMMIT")?;

@@ -9,7 +9,7 @@ description = "Single-writer microbatched SQLite WAL/FTS5 storage engine, transa
 
 [dependencies]
 obs-kit-rs.workspace = true
-rusqlite.workspace = true
+rusqlite = { workspace = true, features = ["hooks"] }
 serde.workspace = true
 serde_json.workspace = true
 sha2.workspace = true

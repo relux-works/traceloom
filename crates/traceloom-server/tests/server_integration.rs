@@ -60,6 +60,13 @@ fn string<'a>(value: &'a Value, field: &str) -> Test<&'a str> {
 async fn response(req: RequestBuilder, code: u16) -> Test<Value> {
     let response = req.send().await?;
     assert_eq!(response.status().as_u16(), code);
+    let path = response.url().path();
+    if path.starts_with(PRODUCTS)
+        || path.starts_with("/v1/products/")
+        || path.starts_with("/v1/ui/")
+    {
+        assert!(!response.headers()["x-traceloom-session"].is_empty());
+    }
     assert_eq!(response.headers()[header::CACHE_CONTROL], "no-store");
     assert_eq!(
         response.headers()[header::X_CONTENT_TYPE_OPTIONS],
@@ -147,6 +154,31 @@ fn config(dir: &TempDir) -> Test<ServerConfig> {
 
 impl Server {
     async fn start(events: u64, bytes: u64) -> Test<(Self, String, String)> {
+        Self::with_products(events, bytes, &["prod-a", "prod-b"]).await
+    }
+
+    async fn with_admin() -> Test<(Self, String, String)> {
+        let (server, admin, user) = Self::with_products(2000, 32 << 20, &["prod-b"]).await?;
+        response(
+            server
+                .as_root("/v1/sso/approve")
+                .json(&json!({"name":"id/triage", "role":"admin"})),
+            200,
+        )
+        .await?;
+        let sso = SsoState::from_ref(&server.state);
+        let caller = sso.admin.principal(&admin).await?;
+        assert_eq!(caller.global_role, "admin");
+        assert!(!caller.is_superadmin());
+        assert!(caller.scopes.is_empty());
+        Ok((server, admin, user))
+    }
+
+    async fn with_products(
+        events: u64,
+        bytes: u64,
+        products: &[&str],
+    ) -> Test<(Self, String, String)> {
         let dir = tempfile::tempdir()?;
         let mut cfg = config(&dir)?;
         cfg.rate_events_per_sec = events;
@@ -252,7 +284,7 @@ impl Server {
         let viewer = sessions.pop().ok_or("viewer session")?;
         let triager = sessions.pop().ok_or("triager session")?;
         server.root = sessions.pop().ok_or("root session")?;
-        for id in ["prod-a", "prod-b"] {
+        for &id in products {
             let created = response(
                 server.as_root(PRODUCTS).json(&json!({"product_id":id})),
                 201,
@@ -305,7 +337,7 @@ impl Server {
                 .iter()
                 .any(|grant| grant.project_id == "prod-a" && grant.preset == role)
         );
-        assert_eq!(roles.catalog().capabilities.len(), 13);
+        assert_eq!(roles.catalog().capabilities.len(), 16);
         Ok(())
     }
 
@@ -1029,6 +1061,9 @@ fn exact_catalog() -> Test {
             "keys.manage",
             "retention.manage",
             "webhook.manage",
+            "products.read",
+            "products.create",
+            "products.archive",
             "superadmin.manage",
             "sso.approve",
             "sso.invite",
@@ -1036,17 +1071,62 @@ fn exact_catalog() -> Test {
             "roles.manage",
         ]
     );
-    assert_eq!(catalog.builtins.len(), 6);
-    assert_eq!(catalog.builtins[3].capabilities, ["*"]);
+    assert_eq!(catalog.builtins.len(), 7);
+    let expected: [(&str, &str, &[&str]); 7] = [
+        (
+            "viewer",
+            "project",
+            &["issues.read", "events.read", "traces.read", "search.read"],
+        ),
+        (
+            "triager",
+            "project",
+            &[
+                "issues.read",
+                "events.read",
+                "traces.read",
+                "search.read",
+                "issues.triage",
+            ],
+        ),
+        (
+            "product_admin",
+            "project",
+            &[
+                "issues.read",
+                "events.read",
+                "traces.read",
+                "search.read",
+                "issues.triage",
+                "keys.manage",
+                "retention.manage",
+                "webhook.manage",
+            ],
+        ),
+        (
+            "admin",
+            "global",
+            &[
+                "products.create",
+                "products.read",
+                "sso.approve",
+                "sso.invite",
+                "users.manage",
+            ],
+        ),
+        ("superadmin", "global", &["*"]),
+        ("user", "global", &[]),
+        ("guest", "global", &[]),
+    ];
+    for (preset, (slug, scope, caps)) in catalog.builtins.iter().zip(expected) {
+        assert!(preset.builtin);
+        assert_eq!(preset.slug, slug);
+        assert_eq!(preset.scope, scope);
+        assert_eq!(preset.capabilities, caps);
+    }
     assert_eq!(
         catalog.break_glass_capabilities,
-        [
-            "superadmin.manage",
-            "sso.approve",
-            "sso.invite",
-            "users.manage",
-            "roles.manage",
-        ]
+        ["superadmin.manage", "roles.manage", "products.archive"]
     );
     assert_eq!(
         catalog
@@ -1059,4 +1139,383 @@ fn exact_catalog() -> Test {
         ]
     );
     Ok(())
+}
+
+#[tokio::test]
+async fn admin_onboarding_does_not_confer_fleet_or_break_glass_access() -> Test {
+    use CoreError::{Forbidden, NotFound, ProductExists};
+    let (s, admin, member) = Server::with_admin().await?;
+    let post = |path: &str| s.post(path).bearer_auth(&admin);
+    let get = |path: &str| s.get(path).bearer_auth(&admin);
+    let create = || post(PRODUCTS).json(&json!({"product_id":"prod-a","display_name":"Alpha"}));
+    let created = response(create(), 201).await?;
+    assert_eq!(created["display_name"], "Alpha");
+    assert!(created.get("created_by_sub").is_none());
+    assert!(created.get("creator_grant_pending").is_none());
+    refusal(create(), ProductExists).await?;
+    refusal(
+        s.as_root(PRODUCTS).json(&json!({"product_id":"prod-a"})),
+        ProductExists,
+    )
+    .await?;
+    refusal(
+        post(PRODUCTS).json(&json!({"product_id":"prod-b"})),
+        ProductExists,
+    )
+    .await?;
+    let sso = SsoState::from_ref(&s.state);
+    let creator = sso.admin.principal(&admin).await?;
+    assert_eq!(creator.scopes.len(), 1);
+    let grant = &creator.scopes[0];
+    assert_eq!(grant.project_id, "prod-a");
+    assert_eq!(grant.role, "product_admin");
+    assert_eq!(grant.level, "admin");
+    assert!(grant.dimensions.is_none());
+    let list = response(get(PRODUCTS), 200).await?;
+    assert_eq!(list["products"].as_array().ok_or("products")?.len(), 2);
+    assert_eq!(list["products"][1]["product_id"], "prod-b");
+
+    let key = response(post(KEYS).json(&json!({"env":"prod"})), 201).await?;
+    let id = string(&key, "key_id")?;
+    let replacement = response(
+        post(&format!("{KEYS}/{id}/rotate")).json(&json!({"drain_secs":0})),
+        200,
+    )
+    .await?;
+    let next = string(&replacement, "new_key_id")?;
+    let revoked = response(post(&format!("{KEYS}/{next}/revoke")).json(&json!({})), 200).await?;
+    assert_eq!(revoked["state"], "revoked");
+    response(get(KEYS), 200).await?;
+    response(get("/v1/products/prod-a/webhook"), 200).await?;
+    for path in ["/v1/ui/overview", "/v1/ui/products"] {
+        let view = response(get(path), 200).await?;
+        let products = view["products"].as_array().ok_or("missing products")?;
+        assert_eq!(products.len(), 1);
+        assert_eq!(products[0]["product_id"], "prod-a");
+    }
+    for id in ["prod-a", "prod-b", "ghost"] {
+        refusal(
+            post(&format!("{PRODUCTS}/{id}/archive")).json(&json!({})),
+            Forbidden,
+        )
+        .await?;
+    }
+    refusal(
+        s.as_root(&format!("{PRODUCTS}/ghost/archive"))
+            .json(&json!({})),
+        NotFound,
+    )
+    .await?;
+    for id in ["prod-b", "ghost"] {
+        for op in ["query", "grep", "mutate", "keys"] {
+            refusal(
+                post(&format!("/v1/products/{id}/{op}")).json(&json!({})),
+                NotFound,
+            )
+            .await?;
+        }
+        for op in ["keys", "webhook"] {
+            refusal(get(&format!("/v1/products/{id}/{op}")), NotFound).await?;
+        }
+    }
+    for level in ["viewer", "triager", "product_admin"] {
+        let input = json!({"name":"id/view","project_id":"prod-a","level":level});
+        response(post("/v1/sso/approve").json(&input), 200).await?;
+        let p = sso.admin.principal(&member).await?;
+        assert_eq!(p.scopes[0].role, level);
+        response(
+            s.post(QUERY)
+                .bearer_auth(&member)
+                .json(&json!({"dsl":"stats()"})),
+            200,
+        )
+        .await?;
+        if level == "product_admin" {
+            response(s.get(KEYS).bearer_auth(&member), 200).await?;
+        } else {
+            refusal(s.get(KEYS).bearer_auth(&member), Forbidden).await?;
+        }
+        for request in [
+            s.get(PRODUCTS),
+            s.post(PRODUCTS).json(&json!({"product_id":"another"})),
+            s.post(&format!("{PRODUCTS}/prod-a/archive"))
+                .json(&json!({})),
+        ] {
+            refusal(request.bearer_auth(&member), Forbidden).await?;
+        }
+    }
+    for path in ["/v1/sso/approve", "/auth/admin/approve"] {
+        for body in [
+            json!({"name":"id/view","role":"superadmin"}),
+            json!({"name":"id/root","role":"user"}),
+        ] {
+            refusal(post(path).json(&body), Forbidden).await?;
+        }
+    }
+    refusal(
+        post("/v1/sso/revoke").json(&json!({"name":"id/root"})),
+        Forbidden,
+    )
+    .await?;
+    refusal(
+        post("/v1/sso/approve")
+            .json(&json!({"name":"id/view","project_id":"prod-b","level":"product_admin"})),
+        Forbidden,
+    )
+    .await?;
+    for base in ["/v1/roles", "/auth/admin/presets"] {
+        for path in [base.to_owned(), format!("{base}/viewer")] {
+            response(get(&path), 200).await?;
+            refusal(
+                post(&path).json(
+                    &json!({"slug":"custom","scope":"project","capabilities":["issues.read"]}),
+                ),
+                Forbidden,
+            )
+            .await?;
+            refusal(
+                s.http
+                    .delete(format!("{}{path}", s.base))
+                    .bearer_auth(&admin)
+                    .json(&json!({"slug":"custom"})),
+                Forbidden,
+            )
+            .await?;
+        }
+    }
+    response(
+        post("/v1/sso/revoke").json(&json!({"name":"id/view","project_id":"prod-a"})),
+        200,
+    )
+    .await?;
+    refusal(s.get(KEYS).bearer_auth(&member), NotFound).await?;
+    assert!(sso.admin.principal(&s.root).await?.is_superadmin());
+    s.shutdown().await
+}
+
+#[tokio::test]
+async fn global_admin_can_delegate_only_held_invite_grants() -> Test {
+    let (s, admin, _) = Server::with_admin().await?;
+    let post = |path: &str| s.post(path).bearer_auth(&admin);
+    response(post(PRODUCTS).json(&json!({"product_id":"prod-a"})), 201).await?;
+    let invites = "/v1/sso/invites";
+    for body in [
+        json!({"project_id":"prod-a","level":"viewer","role":"superadmin"}),
+        json!({"project_id":"prod-b","level":"product_admin"}),
+    ] {
+        refusal(post(invites).json(&body), CoreError::Forbidden).await?;
+    }
+    for revoke in ["/v1/sso/invites/revoke", "/auth/invites/revoke"] {
+        let draft = response(
+            post(invites).json(&json!({"project_id":"prod-a","level":"viewer"})),
+            200,
+        )
+        .await?;
+        let jti = string(&draft, "jti")?;
+        assert_eq!(draft["status"], "draft");
+        let list = || {
+            s.get("/v1/sso/invites?project_id=prod-a")
+                .bearer_auth(&admin)
+        };
+        for status in ["draft", "revoked"] {
+            if status == "revoked" {
+                response(post(revoke).json(&json!({"jti":jti})), 200).await?;
+            }
+            let body = response(list(), 200).await?;
+            assert!(
+                body["invites"]
+                    .as_array()
+                    .ok_or("invites")?
+                    .iter()
+                    .any(|e| e["jti"] == jti && e["status"] == status)
+            );
+        }
+    }
+    s.shutdown().await
+}
+
+#[tokio::test]
+async fn creator_retries_reconcile_pending_without_restoring_revoked_or_reduced_grants() -> Test {
+    const RECEIPTS: &str = "traceloom_creator_grants_v1";
+    let (s, admin, _) = Server::with_admin().await?;
+    let sso = SsoState::from_ref(&s.state);
+    let actor = sso.admin.principal(&admin).await?.actor_id;
+    let data = config(&s.dir)?.data_dir;
+    let db = rusqlite::Connection::open(data.join("traceloom.db"))?;
+    let root = sso.admin.principal(&s.root).await?;
+    let provenance: (String, bool) = db.query_row(
+        "SELECT created_by_sub,creator_grant_pending FROM products WHERE product_id='prod-b'",
+        [],
+        |r| Ok((r.get(0)?, r.get(1)?)),
+    )?;
+    assert_eq!(provenance, (root.actor_id, false));
+    let create = || {
+        s.post(PRODUCTS)
+            .bearer_auth(&admin)
+            .json(&json!({"product_id":"prod-a","display_name":"Retry"}))
+    };
+    // Interrupt before the SSO commit. A malformed journal must fail closed.
+    s.state
+        .store()
+        .begin_admin_product_create("prod-a", "Original", 1, &actor)
+        .await?;
+    sso.sdk
+        .store()
+        .mutate(|st| {
+            st.system_state.insert(RECEIPTS.into(), Value::Null);
+            Ok(())
+        })
+        .await?;
+    refusal(create(), CoreError::Overloaded).await?;
+    assert!(sso.admin.principal(&admin).await?.scopes.is_empty());
+    sso.sdk
+        .store()
+        .mutate(|st| {
+            st.system_state.remove(RECEIPTS);
+            Ok(())
+        })
+        .await?;
+    let granted = response(create(), 201).await?;
+    assert_eq!(granted["display_name"], "Original");
+    assert_eq!(granted["created_at"], 1);
+    let reopened = seallink_sdk::Store::open_async(&data.join("seallink-auth")).await?;
+    let (receipt, scopes) = reopened
+        .try_read(|st| {
+            (
+                st.system_state[RECEIPTS]["prod-a"].clone(),
+                st.records[&actor].scopes.clone(),
+            )
+        })
+        .await?;
+    assert_eq!(receipt, true);
+    assert_eq!(scopes.len(), 1);
+    assert_eq!(scopes[0].preset, "product_admin");
+    response(s.get(KEYS).bearer_auth(&admin), 200).await?;
+
+    for (path, input, denied) in [
+        (
+            "/v1/sso/approve",
+            json!({"name":"id/triage","project_id":"prod-a","level":"viewer"}),
+            CoreError::Forbidden,
+        ),
+        (
+            "/v1/sso/revoke",
+            json!({"name":"id/triage","project_id":"prod-a"}),
+            CoreError::NotFound,
+        ),
+    ] {
+        // Recreate the crash window after the SSO commit and before SQLite acknowledgement.
+        assert_eq!(
+            db.execute(
+                "UPDATE products SET creator_grant_pending=1 WHERE product_id='prod-a'",
+                []
+            )?,
+            1
+        );
+        response(s.as_root(path).json(&input), 200).await?;
+        let before = sso.admin.principal(&admin).await?.scopes;
+        assert_eq!(response(create(), 201).await?, granted);
+        assert_eq!(sso.admin.principal(&admin).await?.scopes, before);
+        refusal(s.get(KEYS).bearer_auth(&admin), denied).await?;
+        refusal(create(), CoreError::ProductExists).await?;
+        let pending: bool = db.query_row(
+            "SELECT creator_grant_pending FROM products WHERE product_id='prod-a'",
+            [],
+            |r| r.get(0),
+        )?;
+        assert!(!pending);
+    }
+    drop(db);
+    s.shutdown().await
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn creator_losing_admin_during_body_read_cannot_receive_a_grant() -> Test {
+    use axum::body::{Body, Bytes, to_bytes};
+    use http_body_util::{BodyExt, Full};
+    use tower::ServiceExt;
+
+    let (s, admin, _) = Server::with_admin().await?;
+    let sso = SsoState::from_ref(&s.state);
+    let actor = sso.admin.principal(&admin).await?.actor_id;
+    let (entered, ready) = oneshot::channel();
+    let (release, resume) = std::sync::mpsc::channel();
+    let mut entered = Some(entered);
+    // The handler authenticates and checks products.create before polling the body.
+    let body =
+        Full::new(Bytes::from_static(br#"{"product_id":"prod-a"}"#)).map_frame(move |frame| {
+            if let Some(start) = entered.take() {
+                let _ = start.send(());
+                let _ = tokio::task::block_in_place(|| resume.recv_timeout(Duration::from_secs(4)));
+            }
+            frame
+        });
+    let request = http::Request::post(PRODUCTS)
+        .header(header::HOST, "localhost")
+        .header(header::CONTENT_TYPE, "application/json")
+        .header(header::AUTHORIZATION, format!("Bearer {admin}"))
+        .body(Body::new(body))?;
+    let pending = tokio::spawn(router(s.state.clone()).oneshot(request));
+    tokio::time::timeout(Duration::from_secs(3), ready).await??;
+    sso.sdk
+        .store()
+        .mutate(|st| {
+            let record = st
+                .records
+                .get_mut(&actor)
+                .ok_or_else(|| SdkError::not_found("admin"))?;
+            record.role = "user".into();
+            Ok(())
+        })
+        .await?;
+    release.send(())?;
+    let (parts, body) = pending.await??.into_parts();
+    check_refusal(
+        parts.status,
+        &parts.headers,
+        &to_bytes(body, 4096).await?,
+        CoreError::Forbidden,
+    )?;
+    assert!(s.state.store().product_exists_active("prod-a").await?);
+    assert!(
+        sso.sdk
+            .store()
+            .try_read(|st| st.records[&actor].scopes.is_empty()
+                && !st.system_state.contains_key("traceloom_creator_grants_v1"))
+            .await?
+    );
+    s.shutdown().await
+}
+
+#[tokio::test]
+async fn lifecycle_capabilities_alone_do_not_make_a_global_admin() -> Test {
+    let (s, _, user) = Server::start(2000, 32 << 20).await?;
+    response(
+        s.as_root("/v1/roles").json(&json!({
+            "slug":"onboarding","scope":"global","capabilities":["products.read","products.create"]
+        })),
+        200,
+    )
+    .await?;
+    response(
+        s.as_root("/v1/sso/approve")
+            .json(&json!({"name":"id/view","role":"onboarding"})),
+        200,
+    )
+    .await?;
+    let sso = SsoState::from_ref(&s.state);
+    let principal = sso.admin.principal(&user).await?;
+    for cap in ["products.read", "products.create"] {
+        assert!(sso.admin.roles().try_has_capability(&principal, cap, "")?);
+    }
+    refusal(s.get(PRODUCTS).bearer_auth(&user), CoreError::Forbidden).await?;
+    refusal(
+        s.post(PRODUCTS)
+            .bearer_auth(&user)
+            .json(&json!({"product_id":"prod-c"})),
+        CoreError::Forbidden,
+    )
+    .await?;
+    refusal(s.get(KEYS).bearer_auth(&user), CoreError::NotFound).await?;
+    s.shutdown().await
 }

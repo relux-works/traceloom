@@ -23,6 +23,9 @@ use traceloom_server::{
 
 type Test<T = ()> = Result<T, Box<dyn std::error::Error>>;
 const VECTORS: &str = include_str!("../../../vectors/conf-006-webui-security.json");
+const OVERVIEW: &str = "/v1/ui/overview";
+const HOUR: u64 = 3_600_000_000_000;
+const NOW: u64 = 48 * HOUR;
 const PRODUCTS: &str = "/v1/ui/products";
 const QUERY: &str = "/v1/products/prod-a/query";
 const OTHER: &str = "https://other.example.test";
@@ -109,6 +112,15 @@ impl Server {
         allowed_hosts: Vec<String>,
         keys: &[(&str, SigningKey)],
     ) -> Test<Self> {
+        Self::with_clock(insecure, allowed_hosts, keys, || NOW).await
+    }
+
+    async fn with_clock(
+        insecure: bool,
+        allowed_hosts: Vec<String>,
+        keys: &[(&str, SigningKey)],
+        clock: impl Fn() -> u64 + Send + Sync + 'static,
+    ) -> Test<Self> {
         let dir = tempfile::tempdir()?;
         let mut cfg = config(&dir)?;
         cfg.allow_insecure_cookies = insecure;
@@ -127,7 +139,7 @@ impl Server {
             )?;
             cfg.loopback_static_identities_file = Some(path);
         }
-        let state = AppState::open(&cfg).await?;
+        let state = AppState::open(&cfg).await?.with_clock_ns(clock);
         let listener = TcpListener::bind(cfg.listen).await?;
         let base = format!("http://{}", listener.local_addr()?);
         let app = router(state.clone());
@@ -251,6 +263,15 @@ async fn conf_006_embedded_assets_and_hygiene() -> Test {
             assert!(!source.contains(" style="));
         }
     }
+    let tokens = checked(server.get("/assets/tokens.css"), 200).await?;
+    assert_eq!(
+        tokens.headers()[header::CONTENT_TYPE],
+        "text/css; charset=utf-8"
+    );
+    assert_eq!(
+        tokens.bytes().await?.as_ref(),
+        include_bytes!("../../../webui/tokens.css")
+    );
     // A webhook link must serve the same static shell before sign-in.
     let link = server.get("/ui?product=prod-a&issue=iss_0123456789abcdef");
     assert_eq!(
@@ -627,6 +648,15 @@ async fn live_product_isolation_and_cookie_origin() -> Test {
             checked(before, 200).await?.json::<Value>().await?,
             json!({"products": []})
         );
+        let overview = server.get(OVERVIEW).header(header::COOKIE, &cookie);
+        assert_eq!(
+            checked(overview, 200).await?.json::<Value>().await?,
+            json!({
+                "window_hours":24, "generated_at_ns":NOW, "env":null, "total_authorized":0,
+                "truncated":false, "products":[],
+                "fleet_totals":{"authorized_products":0,"attention_count":0,"open_issues":0,"regressed_issues":0,"events_24h":0}
+            })
+        );
         // Grant on the existing sessions, including a product archived below.
         for id in ["prod-a", "retired"] {
             let grant = ApproveInput {
@@ -656,11 +686,23 @@ async fn live_product_isolation_and_cookie_origin() -> Test {
     store.archive_product("retired").await?;
     for (name, cookie) in sessions {
         let get = |path| server.get(path).header(header::COOKIE, &cookie);
-        for path in [PRODUCTS, "/auth/me"] {
+        let me = checked(get("/auth/me"), 200).await?.json::<Value>().await?;
+        let session = me["session_id"].as_str().ok_or("missing session id")?;
+        for path in [PRODUCTS, OVERVIEW, "/auth/me"] {
             refusal(get(path).header(header::ORIGIN, OTHER), Forbidden).await?;
             for req in [get(path), get(path).header(header::ORIGIN, &server.base)] {
-                let data: Value = checked(req, 200).await?.json().await?;
-                if path == PRODUCTS {
+                let response = checked(req, 200).await?;
+                if path != "/auth/me" {
+                    assert_eq!(response.headers()["x-traceloom-session"], session);
+                }
+                let data: Value = response.json().await?;
+                if path == OVERVIEW {
+                    assert_eq!(data["total_authorized"], 1);
+                    assert_eq!(data["products"].as_array().ok_or("products")?.len(), 1);
+                    assert_eq!(data["products"][0]["product_id"], "prod-a");
+                    assert_eq!(data["products"][0]["top_issue"], Value::Null);
+                    assert_eq!(data["products"][0]["last_event_at"], Value::Null);
+                } else if path == PRODUCTS {
                     assert_eq!(
                         data,
                         json!({"products": [{"product_id": "prod-a", "display_name": "Alpha"}]})
@@ -698,12 +740,223 @@ async fn live_product_isolation_and_cookie_origin() -> Test {
             refusal(post().bearer_auth("probe"), Forbidden).await?;
             refusal(post().header(header::ORIGIN, OTHER), Forbidden).await?;
             let allowed = post().header(header::ORIGIN, &server.base);
-            let result: Value = checked(allowed, 200).await?.json().await?;
+            let response = checked(allowed, 200).await?;
+            if path != "/auth/logout" {
+                assert_eq!(response.headers()["x-traceloom-session"], session);
+            }
+            let result: Value = response.json().await?;
             if path == QUERY {
                 assert_eq!(result["data"]["issues"], 0);
             }
         }
         refusal(get(PRODUCTS), Unauthorized).await?;
+        refusal(get(OVERVIEW), Unauthorized).await?;
     }
+    server.shutdown().await
+}
+
+#[tokio::test]
+async fn overview_query_session_and_exact_hourly_window() -> Test {
+    let keys = [("id/root", signing_key()?)];
+    let server = Server::start(true, vec![], &keys).await?;
+    let root = login(&server, keys[0].0, &keys[0].1, false).await?;
+    let get = |path: &str| server.get(path).header(header::COOKIE, &root);
+    refusal(server.get(OVERVIEW), CoreError::Unauthorized).await?;
+    refusal(server.get("/v1/ui/overview?env="), CoreError::Unauthorized).await?;
+    refusal(
+        get(OVERVIEW).header("x-traceloom-key", "probe"),
+        CoreError::Unauthorized,
+    )
+    .await?;
+    for query in [
+        "env=",
+        "env",
+        "env=prod&env=prod",
+        "env=%20",
+        "env=Prod",
+        "env=prod&",
+        "env=prod&x=y",
+        "project_id=prod-a",
+        "env=bad%2Fenv",
+        "env=123456789012345678901234567890123",
+    ] {
+        refusal(get(&format!("{OVERVIEW}?{query}")), CoreError::InvalidQuery).await?;
+    }
+    let store = server.state.store();
+    store.create_product("prod-a", "Alpha", 1).await?;
+    let scope = traceloom_core::AuthorizedProductScope::from_verified_rbac("prod-a")?;
+    let start = NOW - 24 * HOUR;
+    let times = [
+        (start - 1).to_string(),
+        start.to_string(),
+        (start + HOUR - 1).to_string(),
+        format!("{:020}", start + HOUR),
+        (NOW - 1).to_string(),
+        NOW.to_string(),
+        (NOW + 1).to_string(),
+        "1x".to_owned(),
+        "18446744073709551616".to_owned(),
+        format!("{start}x"),
+        format!("+{start}"),
+        String::new(),
+    ];
+    let db = rusqlite::Connection::open(config(&server.dir)?.data_dir.join("traceloom.db"))?;
+    for env in ["prod", "staging"] {
+        let key = store.create_ingest_key(&scope, env, "ingest", 1).await?;
+        let count = if env == "prod" { times.len() } else { 1 };
+        for (i, text) in times.iter().take(count).enumerate() {
+            let event_id = format!("event-{i}");
+            let event = json!({
+                "schema":"traceloom-envelope/v1", "event_id":event_id, "timestamp_ns":NOW,
+                "service":"gateway", "level":"error", "error_type":"Timeout", "message":"failure",
+                "release_sha":format!("build{i}")
+            });
+            checked(
+                server
+                    .post("/v1/ingest/envelope")
+                    .header("x-traceloom-key", key.plaintext_key.as_str())
+                    .json(&event),
+                202,
+            )
+            .await?;
+            if env == "prod" {
+                // Inject retained pre-existing text without normalizing it at ingest.
+                assert_eq!(db.execute("UPDATE events SET timestamp_ns=?1 WHERE product_id='prod-a' AND env='prod' AND event_id=?2", [text,&event_id])?,1);
+            }
+        }
+    }
+    let read = |env: &str| get(&format!("{OVERVIEW}?env={env}"));
+    let result = checked(read("pr%6Fd"), 200).await?.json::<Value>().await?;
+    assert_eq!(result["env"], "prod");
+    assert_eq!(result["generated_at_ns"], NOW);
+    assert_eq!(result["window_hours"], 24);
+    assert_eq!(result["total_authorized"], 1);
+    assert_eq!(result["truncated"], false);
+    let product = &result["products"][0];
+    let mut buckets = [0_u64; 24];
+    buckets[0] = 2;
+    buckets[1] = 1;
+    buckets[23] = 2;
+    assert_eq!(product["hourly_24h"], json!(buckets));
+    assert_eq!(product["events_24h"], buckets.iter().sum::<u64>());
+    assert_eq!(product["last_event_at"], "1970-01-03T00:00:00Z");
+    assert_eq!(product["latest_release_sha"], "build11");
+    assert_eq!(product["total_issues"], 1);
+    assert_eq!(product["top_issue"]["occurrence_count"], times.len());
+    assert_eq!(product["top_issue"]["env"], "prod");
+    assert_eq!(product["top_issue"]["service"], "gateway");
+    assert_eq!(product["top_issue"]["error_type"], "Timeout");
+    assert_eq!(product["top_issue"]["state"], "open");
+    assert_eq!(product["top_issue"]["last_release_sha"], "build11");
+    let all = checked(get(OVERVIEW), 200).await?.json::<Value>().await?;
+    assert_eq!(
+        all["fleet_totals"],
+        json!({"authorized_products":1,"attention_count":1,"regressed_issues":0,"open_issues":2,"events_24h":6})
+    );
+    let quiet = checked(read("other"), 200).await?.json::<Value>().await?;
+    assert_eq!(quiet["total_authorized"], 1);
+    assert_eq!(quiet["products"][0]["events_24h"], 0);
+    assert_eq!(quiet["products"][0]["top_issue"], Value::Null);
+    assert_eq!(quiet["products"][0]["latest_release_sha"], Value::Null);
+    db.execute("UPDATE events SET release_sha='' WHERE env='prod'", [])?;
+    let fallback = checked(read("prod"), 200).await?.json::<Value>().await?;
+    assert_eq!(fallback["products"][0]["latest_release_sha"], "build11");
+    drop(db);
+    server.shutdown().await
+}
+
+#[tokio::test]
+async fn overview_ranks_before_truncation_and_counts_the_omitted_product() -> Test {
+    let keys = [("id/root", signing_key()?)];
+    let server = Server::start(true, vec![], &keys).await?;
+    let root = login(&server, keys[0].0, &keys[0].1, false).await?;
+    for i in 0..257 {
+        server
+            .state
+            .store()
+            .create_product(&format!("p{i:03}"), "Example", 1)
+            .await?;
+    }
+    let db = rusqlite::Connection::open(config(&server.dir)?.data_dir.join("traceloom.db"))?;
+    db.execute_batch(
+        "INSERT INTO issues(product_id,issue_id,env,fingerprint,service,error_type,message,
+          state,issue_version,transition_gen,first_seq,last_seq,occurrence_count)
+         SELECT product_id,'i','prod','f','api','Timeout','failure',
+          CASE product_id WHEN 'p256' THEN 'regressed' ELSE 'open' END,1,1,1,1,1 FROM products;",
+    )?;
+    drop(db);
+    let response = checked(server.get(OVERVIEW).header(header::COOKIE, root), 200).await?;
+    let result = response.json::<Value>().await?;
+    assert_eq!(result["total_authorized"], 257);
+    assert_eq!(result["truncated"], true);
+    assert_eq!(
+        result["fleet_totals"],
+        json!({
+            "authorized_products":257,"attention_count":257,"regressed_issues":1,"open_issues":256,"events_24h":0
+        })
+    );
+    let products = result["products"].as_array().ok_or("missing products")?;
+    assert_eq!(products.len(), 256);
+    assert_eq!(products[0]["product_id"], "p256");
+    assert_eq!(products[0]["top_issue"]["state"], "regressed");
+    for (i, p) in products.iter().skip(1).enumerate() {
+        assert_eq!(p["product_id"], format!("p{i:03}"));
+    }
+    server.shutdown().await
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn overview_saturation_is_immediate_and_after_authentication_and_validation() -> Test {
+    use std::sync::{Arc, Mutex, mpsc};
+    let keys = [("id/root", signing_key()?)];
+    let entered = Arc::new(tokio::sync::Notify::new());
+    let signal = entered.clone();
+    let (release, wait) = mpsc::channel();
+    let wait = Mutex::new(wait);
+    let server = Server::with_clock(true, vec![], &keys, move || {
+        signal.notify_one();
+        tokio::task::block_in_place(|| {
+            if let Ok(receiver) = wait.lock() {
+                let _ = receiver.recv_timeout(Duration::from_secs(5));
+            }
+        });
+        NOW
+    })
+    .await?;
+    let root = login(&server, keys[0].0, &keys[0].1, false).await?;
+    let get = |path: &str| server.get(path).header(header::COOKIE, &root);
+    server
+        .state
+        .store()
+        .create_product("prod-a", "Alpha", 1)
+        .await?;
+    let first = tokio::spawn(get(OVERVIEW).send());
+    tokio::time::timeout(Duration::from_secs(3), entered.notified()).await?;
+    refusal(server.get(OVERVIEW), CoreError::Unauthorized).await?;
+    refusal(get("/v1/ui/overview?unknown=x"), CoreError::InvalidQuery).await?;
+    let busy = checked(get(OVERVIEW), 503).await?;
+    assert_eq!(busy.headers()[header::RETRY_AFTER], "1");
+    assert!(busy.headers().contains_key("x-traceloom-session"));
+    assert_eq!(busy.json::<Value>().await?["code"], "OVERLOADED");
+    checked(get(PRODUCTS), 200).await?;
+    // The admitted request has authenticated but has not yet asked the
+    // registry about prod-a. A registry failure cannot become an empty fleet.
+    let file = config(&server.dir)?
+        .data_dir
+        .join("seallink-auth/state.json");
+    let offline = file.with_extension("offline");
+    fs::rename(&file, &offline)?;
+    release.send(())?;
+    drop(release);
+    let failed = first.await??;
+    assert_eq!(failed.status(), StatusCode::SERVICE_UNAVAILABLE);
+    assert_eq!(failed.json::<Value>().await?["code"], "OVERLOADED");
+    for path in [OVERVIEW, PRODUCTS] {
+        let unavailable = checked(get(path), 503).await?;
+        assert_eq!(unavailable.json::<Value>().await?["code"], "OVERLOADED");
+    }
+    fs::rename(offline, file)?;
+    let recovered = checked(get(OVERVIEW), 200).await?.json::<Value>().await?;
+    assert_eq!(recovered["total_authorized"], 1);
     server.shutdown().await
 }

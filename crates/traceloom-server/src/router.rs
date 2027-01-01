@@ -1,7 +1,7 @@
-use std::{sync::Arc, time::Duration};
+use std::time::Duration;
 
 use axum::{
-    Extension, Json, Router,
+    Extension, Json, RequestExt, Router,
     body::Body,
     extract::{DefaultBodyLimit, Request, State},
     middleware::{self, Next},
@@ -18,7 +18,7 @@ use serde_json::json;
 use tokio::time::timeout;
 use traceloom_core::{CoreError, envelope::validate_transport_headers};
 
-use crate::{AppState, admission::Admission, api, ingest, webui};
+use crate::{AppState, api, ingest, webui};
 
 #[derive(Clone, Copy)]
 pub(crate) enum Route {
@@ -37,6 +37,7 @@ pub(crate) enum Route {
     CreateProduct,
     ListProducts,
     UiProducts,
+    UiOverview,
     Archive,
 }
 
@@ -46,7 +47,7 @@ pub fn router(state: AppState) -> Router {
         .merge(admin_router())
         .layer(middleware::map_response(normalize_error_response))
         .layer(middleware::from_fn_with_state(
-            Arc::clone(&state.admission),
+            state.clone(),
             admit_sdk_body,
         ))
         .with_state(state.sso.clone());
@@ -55,6 +56,7 @@ pub fn router(state: AppState) -> Router {
     Router::new()
         .merge(webui::assets())
         .route("/v1/ui/products", read(UiProducts))
+        .route("/v1/ui/overview", read(UiOverview))
         .route("/healthz", get(|| async { Json(json!({"status": "ok"})) }))
         .route(
             "/v1/ingest/envelope",
@@ -100,9 +102,9 @@ pub fn router(state: AppState) -> Router {
 }
 
 async fn admit_sdk_body(
-    State(admission): State<Arc<Admission>>,
+    State(state): State<AppState>,
     ctx: RequestContext,
-    request: Request,
+    mut request: Request,
     next: Next,
 ) -> Response {
     let encoding = single(
@@ -128,7 +130,7 @@ async fn admit_sdk_body(
         MAX_JSON_BODY
     };
     let limit = body_reservation(request.headers(), cap);
-    let _permit = match limit.and_then(|limit| admission.reserve(limit)) {
+    let _permit = match limit.and_then(|limit| state.admission.reserve(limit)) {
         Ok(permit) => permit,
         Err(error) => {
             let mut response = problem(&ctx, error);
@@ -136,7 +138,31 @@ async fn admit_sdk_body(
             return response;
         }
     };
-    next.run(request).await
+    // The SDK only defines GET and DELETE on individual preset paths.
+    // Check the break-glass gate before dispatch (including POST on a slug).
+    let path = request.uri().path();
+    let preset = path == "/v1/roles"
+        || path.starts_with("/v1/roles/")
+        || path == "/auth/admin/presets"
+        || path.starts_with("/auth/admin/presets/");
+    let identity_admin = path.starts_with("/v1/sso/") || path.starts_with("/auth/admin/");
+    if preset
+        && matches!(*request.method(), Method::POST | Method::DELETE)
+        && let Err(error) = request
+            .extract_parts_with_state::<seallink_sdk::SuperadminCaller, _>(&state)
+            .await
+    {
+        let mut response = problem(&ctx, api::auth_error(error));
+        if !Input::new(request).drain().await {
+            close(&mut response);
+        }
+        return response;
+    }
+    let response = next.run(request).await;
+    if identity_admin && response.status() == http::StatusCode::FORBIDDEN {
+        return problem(&ctx, CoreError::Forbidden);
+    }
+    response
 }
 
 async fn check_host(
@@ -186,10 +212,14 @@ async fn handle(
     let mut input = Input::new(request);
     let result = match route {
         Route::Envelope | Route::Spans => ingest::receive(&state, route, &mut input).await,
-        Route::UiProducts => webui::products(&state, &mut input.parts).await,
         _ => api::execute(&state, route, &mut input).await,
     };
     let mut response = result.unwrap_or_else(|e| problem(&ctx, e));
+    if let Some(session) = input.session_id.take() {
+        response
+            .headers_mut()
+            .insert("x-traceloom-session", session);
+    }
     if !input.consumed && (input.failed || !input.drain().await) {
         close(&mut response);
     }
@@ -198,6 +228,7 @@ async fn handle(
 
 pub(crate) struct Input {
     pub parts: Parts,
+    pub session_id: Option<HeaderValue>,
     body: Body,
     consumed: bool,
     failed: bool,
@@ -241,6 +272,7 @@ impl Input {
         let (parts, body) = request.into_parts();
         Self {
             parts,
+            session_id: None,
             body,
             consumed: false,
             failed: false,

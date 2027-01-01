@@ -4,21 +4,25 @@ use std::net::{IpAddr, Ipv6Addr};
 
 use axum::{
     Json, Router,
-    extract::{FromRequestParts, Request},
+    extract::{Query, Request},
     response::{Html, IntoResponse, Response},
     routing::get,
 };
 use http::{HeaderValue, Method, header, request::Parts, uri::Authority};
 use seallink_sdk::AuthenticatedCaller;
 use serde_json::json;
-use traceloom_core::{CoreError, CoreError::Forbidden, rbac::CAP_ISSUES_READ};
+use traceloom_core::{
+    AuthorizedProductScope, CoreError, CoreError::Forbidden, rbac::CAP_ISSUES_READ,
+    scope::validate_env,
+};
 
-use crate::{AppState, ingest::KEY_HEADER, rbac::authorize_visible, router::single};
+use crate::{AppState, rbac::authorize_visible_checked, router::single};
 
 pub const CSP_VALUE: &str = "default-src 'self'; script-src 'self'; style-src 'self'; object-src 'none'; frame-ancestors 'none'; base-uri 'none'";
 
 const INDEX: &str = include_str!("../../../webui/index.html");
 const JS: &str = include_str!("../../../webui/app.js");
+const TOKENS: &str = include_str!("../../../webui/tokens.css");
 const CSS: &str = include_str!("../../../webui/styles.css");
 
 pub(crate) fn assets() -> Router<AppState> {
@@ -35,6 +39,10 @@ pub(crate) fn assets() -> Router<AppState> {
                     JS,
                 )
             }),
+        )
+        .route(
+            "/assets/tokens.css",
+            get(|| async { ([(header::CONTENT_TYPE, "text/css; charset=utf-8")], TOKENS) }),
         )
         .route(
             "/assets/styles.css",
@@ -62,31 +70,75 @@ pub(crate) async fn secure_response(mut response: Response) -> Response {
     response
 }
 
-pub(crate) async fn products(state: &AppState, parts: &mut Parts) -> Result<Response, CoreError> {
-    if parts.headers.contains_key(KEY_HEADER) {
-        return Err(CoreError::Unauthorized);
+fn readable(
+    state: &AppState,
+    caller: &AuthenticatedCaller,
+    id: &str,
+) -> Result<Option<AuthorizedProductScope>, CoreError> {
+    match authorize_visible_checked(state, caller, id, CAP_ISSUES_READ) {
+        Ok(scope) => Ok(Some(scope)),
+        Err(Forbidden) => Ok(None),
+        Err(err) => Err(err),
     }
-    let caller = AuthenticatedCaller::from_request_parts(parts, state)
-        .await
-        .map_err(|error| {
-            if error.http_status().is_server_error() {
-                CoreError::Overloaded
-            } else {
-                CoreError::Unauthorized
-            }
-        })?;
-    let products: Vec<_> = state
-        .store
-        .list_products()
-        .await?
-        .into_iter()
-        .filter(|row| {
-            !row.archived
-                && authorize_visible(state, &caller, &row.product_id, CAP_ISSUES_READ).is_ok()
-        })
-        .map(|row| json!({"product_id": row.product_id, "display_name": row.display_name}))
-        .collect();
+}
+
+pub(crate) async fn products(
+    state: &AppState,
+    parts: &Parts,
+    caller: &AuthenticatedCaller,
+) -> Result<Response, CoreError> {
+    if parts.uri.query().is_some() {
+        return Err(CoreError::InvalidQuery);
+    }
+    let mut products = Vec::new();
+    for row in state.store.list_products().await? {
+        if !row.archived
+            && let Some(scope) = readable(state, caller, &row.product_id)?
+        {
+            products
+                .push(json!({"product_id": scope.product_id(), "display_name": row.display_name}));
+        }
+    }
     Ok(Json(json!({ "products": products })).into_response())
+}
+
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Environment {
+    env: String,
+}
+
+fn overview_env(parts: &Parts) -> Result<Option<String>, CoreError> {
+    let Some(raw) = parts.uri.query() else {
+        return Ok(None);
+    };
+    if raw.is_empty() || raw.contains('&') {
+        return Err(CoreError::InvalidQuery);
+    }
+    let Query(Environment { env }) =
+        Query::try_from_uri(&parts.uri).map_err(|_| CoreError::InvalidQuery)?;
+    validate_env(&env).map_err(|_| CoreError::InvalidQuery)?;
+    Ok(Some(env))
+}
+
+pub(crate) async fn overview(
+    state: &AppState,
+    parts: &Parts,
+    caller: AuthenticatedCaller,
+) -> Result<Response, CoreError> {
+    let env = overview_env(parts)?;
+    let permit = state
+        .overview_permits
+        .clone()
+        .try_acquire_owned()
+        .map_err(|_| CoreError::Overloaded)?;
+    let now_ns = (state.now_ns)();
+    let auth = state.clone();
+    let data = state
+        .store
+        .read_overview(env, now_ns, permit, move |id| readable(&auth, &caller, id))
+        .await?;
+    Ok(Json(data).into_response())
 }
 
 // Authority::port_u16 alone cannot distinguish an absent port from an invalid one.

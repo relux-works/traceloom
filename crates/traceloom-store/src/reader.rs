@@ -1,6 +1,12 @@
 use crate::{CoreError::*, DbResult, Store, types::*};
 use rusqlite::{Connection, Error, OptionalExtension, Params, Row, params};
-use std::sync::atomic::Ordering::Relaxed;
+use std::{
+    cmp::{Ordering, Reverse},
+    collections::BinaryHeap,
+    sync::atomic::Ordering::Relaxed,
+    time::{Duration, Instant},
+};
+use tokio::sync::OwnedSemaphorePermit;
 use traceloom_core::{
     AuthorizedProductScope, CoreError,
     fsm::{IssueRecord, IssueState},
@@ -210,28 +216,98 @@ fn query(db: &Connection, p: &str, q: ReadQuery) -> DbResult<QueryResponseData> 
     })
 }
 
+fn read_transaction<T>(
+    db: &mut Connection,
+    op: impl FnOnce(&Connection) -> DbResult<T>,
+) -> DbResult<T> {
+    let tx = db.transaction_with_behavior(rusqlite::TransactionBehavior::Deferred)?;
+    let value = op(&tx)?;
+    tx.commit()?;
+    Ok(value)
+}
+
+struct ProgressGuard<'a>(&'a mut Connection);
+
+impl<'a> ProgressGuard<'a> {
+    fn install(db: &'a mut Connection, deadline: Instant) -> rusqlite::Result<Self> {
+        db.progress_handler(4096, Some(move || Instant::now() >= deadline))?;
+        Ok(Self(db))
+    }
+}
+
+impl Drop for ProgressGuard<'_> {
+    fn drop(&mut self) {
+        if self.0.progress_handler(0, None::<fn() -> bool>).is_err() {
+            tracing::error!("failed to remove SQLite overview progress handler");
+        }
+    }
+}
+
+fn check_deadline(deadline: Instant) -> DbResult<()> {
+    if Instant::now() >= deadline {
+        return Err(Overloaded.into());
+    }
+    Ok(())
+}
+
 impl Store {
     async fn read<T: Send + 'static>(
         &self,
         op: impl FnOnce(&Connection) -> DbResult<T> + Send + 'static,
     ) -> Result<T, CoreError> {
+        self.with_reader(None, move |db| read_transaction(db, op))
+            .await
+    }
+
+    async fn with_reader<T: Send + 'static>(
+        &self,
+        permit: Option<OwnedSemaphorePermit>,
+        op: impl FnOnce(&mut Connection) -> DbResult<T> + Send + 'static,
+    ) -> Result<T, CoreError> {
         let pool = self.readers.clone();
         let slot = self.next.fetch_add(1, Relaxed) % 2;
         let counters = self.counters.clone();
         tokio::task::spawn_blocking(move || {
+            // Cancellation of the awaiting HTTP task cannot release admission
+            // while the worker still owns a pooled connection or snapshot.
+            let _permit = permit;
             let guard = pool.read().map_err(|_| Overloaded)?;
-            let db = guard.as_ref().ok_or(Overloaded)?[slot]
+            let mut db = guard.as_ref().ok_or(Overloaded)?[slot]
                 .lock()
                 .map_err(|_| Overloaded)?;
-            let tx = db
-                .unchecked_transaction()
-                .map_err(|e| counters.error(e.into()))?;
-            let value = op(&tx).map_err(|e| counters.error(e))?;
-            tx.commit().map_err(|e| counters.error(e.into()))?;
-            Ok(value)
+            op(&mut db).map_err(|e| counters.error(e))
         })
         .await
         .map_err(|_| Overloaded)?
+    }
+
+    /// Authorize and aggregate active products in one read-only WAL snapshot.
+    pub async fn read_overview(
+        &self,
+        env: Option<String>,
+        now_ns: u64,
+        permit: OwnedSemaphorePermit,
+        authorize: impl FnMut(&str) -> Result<Option<AuthorizedProductScope>, CoreError>
+        + Send
+        + 'static,
+    ) -> Result<OverviewResponse, CoreError> {
+        if let Some(env) = env.as_deref() {
+            validate_env(env).map_err(|_| InvalidQuery)?;
+        }
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let worker = self.with_reader(Some(permit), move |db| {
+            check_deadline(deadline)?;
+            let guard = ProgressGuard::install(db, deadline)?;
+            let result =
+                read_transaction(guard.0, |tx| overview(tx, env, now_ns, deadline, authorize))?;
+            check_deadline(deadline)?;
+            Ok(result)
+        });
+        // Bound the response even if the worker is still waiting for the
+        // reader mutex or inside a synchronous registry call.
+        tokio::time::timeout_at(deadline.into(), worker)
+            .await
+            .map_err(|_| Overloaded)?
     }
 
     /// Restricted to pre-authentication secret verification.
@@ -343,5 +419,243 @@ impl Store {
                     timestamp_ns: r.get::<_, String>(10)?.parse().map_err(|_| Error::InvalidQuery)?,
                 }))
         }).await
+    }
+}
+
+const HOUR_NS: u64 = 3_600_000_000_000;
+
+fn timestamp_ns(text: &str) -> Option<u64> {
+    if text.is_empty() || !text.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    text.parse::<u64>().ok()
+}
+
+// Shift the Unix epoch to March 1 of year 0. March-based Gregorian eras
+// put the leap day at the end of the year. u64 nanoseconds span 1970..2554.
+fn utc_seconds(ns: u64) -> String {
+    let seconds = ns / 1_000_000_000;
+    let days = seconds / 86_400 + 719_468;
+    let era = days / 146_097;
+    let day_of_era = days % 146_097;
+    let year_of_era =
+        (day_of_era - day_of_era / 1460 + day_of_era / 36524 - day_of_era / 146_096) / 365;
+    let day_of_year = day_of_era - (365 * year_of_era + year_of_era / 4 - year_of_era / 100);
+    let march_month = (5 * day_of_year + 2) / 153;
+    let day = day_of_year - (153 * march_month + 2) / 5 + 1;
+    let month = if march_month < 10 {
+        march_month + 3
+    } else {
+        march_month - 9
+    };
+    let year = era * 400 + year_of_era + u64::from(month <= 2);
+    format!(
+        "{year:04}-{month:02}-{day:02}T{:02}:{:02}:{:02}Z",
+        seconds / 3600 % 24,
+        seconds / 60 % 60,
+        seconds % 60
+    )
+}
+
+// Lower values sort first. The max heap exposes the least urgent retained
+// product at its root. Keep nanosecond precision until after ranking.
+struct Ranked {
+    product: OverviewProduct,
+    last_ns: Option<u64>,
+}
+
+impl Ranked {
+    fn rank(&self) -> (Reverse<u64>, Reverse<u64>, Reverse<Option<u64>>, &str) {
+        (
+            Reverse(self.product.regressed_count),
+            Reverse(self.product.open_count),
+            Reverse(self.last_ns),
+            &self.product.product_id,
+        )
+    }
+}
+
+impl PartialEq for Ranked {
+    fn eq(&self, other: &Self) -> bool {
+        self.rank() == other.rank()
+    }
+}
+impl Eq for Ranked {}
+impl Ord for Ranked {
+    fn cmp(&self, other: &Self) -> Ordering {
+        self.rank().cmp(&other.rank())
+    }
+}
+impl PartialOrd for Ranked {
+    fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+fn overview(
+    db: &Connection,
+    env: Option<String>,
+    now_ns: u64,
+    deadline: Instant,
+    mut authorize: impl FnMut(&str) -> Result<Option<AuthorizedProductScope>, CoreError>,
+) -> DbResult<OverviewResponse> {
+    let mut active = db.prepare_cached(
+        "SELECT product_id, display_name FROM products WHERE archived = 0 ORDER BY product_id ASC",
+    )?;
+    let mut rows = active.query([])?;
+    let mut ranked = BinaryHeap::with_capacity(MAX_OVERVIEW_PRODUCTS);
+    let mut totals = FleetTotals::default();
+    while let Some(row) = rows.next()? {
+        check_deadline(deadline)?;
+        let id: String = row.get(0)?;
+        let Some(scope) = authorize(&id)? else {
+            continue;
+        };
+        if scope.product_id() != id {
+            return Err(Forbidden.into());
+        }
+        check_deadline(deadline)?;
+        let item = summarize(db, &scope, row.get(1)?, env.as_deref(), now_ns)?;
+        let p = &item.product;
+        totals.authorized_products += 1;
+        totals.attention_count += u64::from(p.regressed_count > 0 || p.open_count > 0);
+        totals.regressed_issues += p.regressed_count;
+        totals.open_issues += p.open_count;
+        totals.events_24h += p.events_24h;
+        if ranked.len() < MAX_OVERVIEW_PRODUCTS {
+            ranked.push(item);
+        } else if let Some(mut worst) = ranked.peek_mut()
+            && item < *worst
+        {
+            *worst = item;
+        }
+    }
+    Ok(OverviewResponse {
+        window_hours: 24,
+        generated_at_ns: now_ns,
+        env,
+        total_authorized: totals.authorized_products,
+        truncated: totals.authorized_products > MAX_OVERVIEW_PRODUCTS as u64,
+        fleet_totals: totals,
+        products: ranked
+            .into_sorted_vec()
+            .into_iter()
+            .map(|item| item.product)
+            .collect(),
+    })
+}
+
+fn summarize(
+    db: &Connection,
+    scope: &AuthorizedProductScope,
+    display_name: String,
+    env: Option<&str>,
+    now_ns: u64,
+) -> DbResult<Ranked> {
+    let product_id = scope.product_id();
+    let args = params![product_id, env];
+    let (open_count, regressed_count, triaged_count, total_issues) = db.prepare_cached(
+        "SELECT count(*) FILTER (WHERE state='open'), count(*) FILTER (WHERE state='regressed'),
+                count(*) FILTER (WHERE state='triaged'), count(*)
+         FROM issues WHERE product_id=?1 AND (?2 IS NULL OR env=?2)",
+    )?.query_row(args, |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))?;
+    let top_issue = db.prepare_cached(
+        "SELECT issue_id, state, env, error_type, service, occurrence_count, last_release_sha
+         FROM issues WHERE product_id=?1 AND (?2 IS NULL OR env=?2) AND state IN ('regressed','open')
+         ORDER BY CASE state WHEN 'regressed' THEN 0 ELSE 1 END ASC, last_seq DESC LIMIT 1",
+    )?.query_row(args, |r| Ok(OverviewIssue {
+        issue_id: r.get(0)?,
+        state: r.get::<_, String>(1)?.parse().map_err(|_| Error::InvalidQuery)?,
+        env: r.get(2)?,
+        error_type: r.get(3)?,
+        service: r.get(4)?,
+        occurrence_count: r.get(5)?,
+        last_release_sha: r.get(6)?,
+    })).optional()?;
+
+    let start = now_ns.saturating_sub(24 * HOUR_NS);
+    let mut hourly_24h = [0_u64; 24];
+    let mut last_ns = None;
+    let mut latest_release_sha = None;
+    let mut events = db.prepare_cached(
+        "SELECT timestamp_ns, release_sha FROM events
+         WHERE product_id=?1 AND (?2 IS NULL OR env=?2) ORDER BY server_seq DESC",
+    )?;
+    let mut rows = events.query(args)?;
+    while let Some(row) = rows.next()? {
+        if latest_release_sha.is_none() {
+            latest_release_sha = row.get::<_, Option<String>>(1)?.filter(|s| !s.is_empty());
+        }
+        let Some(ts) = row
+            .get_ref(0)?
+            .as_str()
+            .ok()
+            .and_then(timestamp_ns)
+            .filter(|&ts| ts <= now_ns)
+        else {
+            continue;
+        };
+        last_ns = last_ns.max(Some(ts));
+        if ts >= start {
+            hourly_24h[((ts - start) / HOUR_NS).min(23) as usize] += 1;
+        }
+    }
+    if latest_release_sha.is_none() {
+        latest_release_sha = db.prepare_cached(
+            "SELECT last_release_sha FROM issues WHERE product_id=?1 AND (?2 IS NULL OR env=?2)
+             AND last_release_sha IS NOT NULL AND last_release_sha <> '' ORDER BY last_seq DESC LIMIT 1",
+        )?.query_row(args, |r| r.get(0)).optional()?;
+    }
+    Ok(Ranked {
+        last_ns,
+        product: OverviewProduct {
+            product_id: product_id.to_owned(),
+            display_name,
+            open_count,
+            regressed_count,
+            triaged_count,
+            total_issues,
+            events_24h: hourly_24h.iter().sum(),
+            hourly_24h,
+            last_event_at: last_ns.map(utc_seconds),
+            latest_release_sha,
+            top_issue,
+        },
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn expired_progress_hook_interrupts_sql_and_is_removed_before_reuse() -> rusqlite::Result<()> {
+        const SCAN: &str = "WITH RECURSIVE seq(i) AS (
+            VALUES(1) UNION ALL SELECT i+1 FROM seq WHERE i<10000
+        ) SELECT max(i) FROM seq";
+        let mut db = Connection::open_in_memory()?;
+        let interrupted = {
+            let guard = ProgressGuard::install(&mut db, Instant::now())?;
+            read_transaction(guard.0, |tx| {
+                Ok(tx.query_row(SCAN, [], |row| row.get::<_, i64>(0))?)
+            })
+        };
+        assert!(matches!(&interrupted, Err(crate::Fault::Sql(err))
+            if err.sqlite_error_code() == Some(rusqlite::ErrorCode::OperationInterrupted)));
+        if let Err(fault) = interrupted {
+            assert_eq!(crate::Counters::default().error(fault), Overloaded);
+        }
+        assert!(db.is_autocommit());
+        assert_eq!(db.query_row(SCAN, [], |row| row.get::<_, i64>(0))?, 10000);
+        Ok(())
+    }
+
+    #[test]
+    fn utc_dates_cross_leap_days_and_centuries() {
+        assert_eq!(utc_seconds(951_782_400_000_000_000), "2000-02-29T00:00:00Z");
+        assert_eq!(
+            utc_seconds(4_107_542_400_000_000_000),
+            "2100-03-01T00:00:00Z"
+        );
     }
 }

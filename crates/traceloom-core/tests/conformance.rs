@@ -423,7 +423,15 @@ fn conf_003_keys() -> TestResult {
 fn conf_003_rbac() -> TestResult {
     let suite: Value = serde_json::from_str(AUTH)?;
     assert_eq!(preset_capabilities("superadmin"), &["*"]);
-    for case in cases(&suite, "rbac_cases", 10)? {
+    for (cap, status) in [
+        ("sso.approve", 200),
+        ("sso.invite", 200),
+        ("users.manage", 200),
+        ("roles.manage", 403),
+    ] {
+        assert_eq!(evaluate_product_rbac("admin", None, "", cap), status);
+    }
+    for case in cases(&suite, "rbac_cases", 16)? {
         let role = field(case, "role")?;
         let grant = case["grant_product"].as_str();
         let target = field(case, "target_product")?;
@@ -705,6 +713,7 @@ fn normalization_boundaries() {
 fn other_refusals() -> TestResult {
     for (error, status, code) in [
         (CoreError::Unauthorized, 401, "UNAUTHORIZED"),
+        (CoreError::ProductExists, 409, "PRODUCT_EXISTS"),
         (CoreError::InvalidTransition, 422, "INVALID_TRANSITION"),
         (CoreError::DedupQuotaExceeded, 429, "DEDUP_QUOTA_EXCEEDED"),
         (CoreError::RateLimited, 429, "RATE_LIMITED"),

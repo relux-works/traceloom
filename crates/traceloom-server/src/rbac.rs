@@ -1,4 +1,4 @@
-use seallink_sdk::{AuthenticatedCaller, CapabilityLevel, Catalog, RolePreset};
+use seallink_sdk::{AuthenticatedCaller, CapabilityLevel, Catalog, RolePreset, SdkError};
 use traceloom_core::{AuthorizedProductScope, CoreError, rbac::*, scope::validate_product_id};
 
 use crate::AppState;
@@ -19,7 +19,12 @@ pub fn traceloom_catalog() -> Catalog {
         ("admin", ROLE_PRODUCT_ADMIN),
     ];
     let mut capabilities = names(ATOMIC_CAPABILITIES);
-    for admin_cap in ["sso.approve", "sso.invite", "users.manage", "roles.manage"] {
+    for admin_cap in [
+        CAP_SSO_APPROVE,
+        CAP_SSO_INVITE,
+        CAP_USERS_MANAGE,
+        CAP_ROLES_MANAGE,
+    ] {
         capabilities.push(admin_cap.to_owned());
     }
     Catalog {
@@ -28,6 +33,7 @@ pub fn traceloom_catalog() -> Catalog {
             preset(ROLE_VIEWER, "project"),
             preset(ROLE_TRIAGER, "project"),
             preset(ROLE_PRODUCT_ADMIN, "project"),
+            preset(ROLE_ADMIN, "global"),
             preset(ROLE_SUPERADMIN, "global"),
             preset(ROLE_USER, "global"),
             preset(ROLE_GUEST, "global"),
@@ -51,11 +57,17 @@ pub fn traceloom_catalog() -> Catalog {
         .into(),
         break_glass_capabilities: vec![
             CAP_SUPERADMIN_MANAGE.into(),
-            "sso.approve".into(),
-            "sso.invite".into(),
-            "users.manage".into(),
-            "roles.manage".into(),
+            CAP_ROLES_MANAGE.into(),
+            CAP_PRODUCTS_ARCHIVE.into(),
         ],
+    }
+}
+
+pub(crate) fn authorization_error(err: SdkError) -> CoreError {
+    if err.http_status().is_server_error() {
+        CoreError::Overloaded
+    } else {
+        CoreError::Forbidden
     }
 }
 
@@ -65,8 +77,15 @@ pub(crate) async fn check_visibility(
     product_id: &str,
 ) -> Result<(), CoreError> {
     validate_product_id(product_id).map_err(|_| CoreError::NotFound)?;
-    let active = state.store.product_exists_active(product_id).await?;
-    if !active || state.roles.principal_caps(&caller.principal, product_id) == 0 {
+    if !state.store.product_exists_active(product_id).await? {
+        return Err(CoreError::NotFound);
+    }
+    // principal_caps alone silently returns zero on registry I/O failure.
+    let caps = state
+        .roles
+        .try_principal_capabilities(&caller.principal, product_id)
+        .map_err(authorization_error)?;
+    if state.roles.catalog().cap_mask(&caps) & state.product_domain_mask == 0 {
         return Err(CoreError::NotFound);
     }
     Ok(())
@@ -79,10 +98,10 @@ pub(crate) async fn authorize_product(
     required_cap: &str,
 ) -> Result<AuthorizedProductScope, CoreError> {
     check_visibility(state, caller, product_id).await?;
-    authorize_visible(state, caller, product_id, required_cap)
+    authorize_visible_checked(state, caller, product_id, required_cap)
 }
 
-pub(crate) fn authorize_visible(
+pub(crate) fn authorize_visible_checked(
     state: &AppState,
     caller: &AuthenticatedCaller,
     product_id: &str,
@@ -91,6 +110,6 @@ pub(crate) fn authorize_visible(
     state
         .roles
         .authorize_project_access(&caller.principal, product_id, required_cap, "")
-        .map_err(|_| CoreError::Forbidden)?;
+        .map_err(authorization_error)?;
     AuthorizedProductScope::from_verified_rbac(product_id)
 }

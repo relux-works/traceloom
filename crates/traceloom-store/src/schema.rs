@@ -11,7 +11,8 @@ use std::path::Path;
 const SCHEMA: &str = "
 CREATE TABLE IF NOT EXISTS products(
  product_id TEXT PRIMARY KEY, display_name TEXT NOT NULL, created_at INTEGER NOT NULL,
- archived INTEGER NOT NULL DEFAULT 0);
+ archived INTEGER NOT NULL DEFAULT 0, created_by_sub TEXT,
+ creator_grant_pending INTEGER NOT NULL DEFAULT 0);
 CREATE TABLE IF NOT EXISTS product_webhooks(
  product_id TEXT PRIMARY KEY REFERENCES products, enabled INTEGER NOT NULL, url TEXT NOT NULL,
  cooldown_secs INTEGER NOT NULL, max_per_hour INTEGER NOT NULL, next_eligible_at INTEGER NOT NULL,
@@ -278,6 +279,22 @@ pub fn open(config: &StoreConfig) -> DbResult<(Connection, [Connection; 2], DirL
     }
     let tx = db.transaction()?;
     tx.execute_batch(SCHEMA)?;
+    for (column, definition) in [
+        ("created_by_sub", "TEXT"),
+        ("creator_grant_pending", "INTEGER NOT NULL DEFAULT 0"),
+    ] {
+        let missing: bool = tx.query_row(
+            "SELECT NOT EXISTS(SELECT 1 FROM pragma_table_info('products') WHERE name=?1)",
+            [column],
+            |row| row.get(0),
+        )?;
+        if missing {
+            tx.execute(
+                &format!("ALTER TABLE products ADD COLUMN {column} {definition}"),
+                [],
+            )?;
+        }
+    }
     usage_schema(&tx)?;
     let needs_claim_column: bool = tx.query_row(
         "SELECT NOT EXISTS(SELECT 1 FROM pragma_table_info('notification_outbox')
@@ -335,7 +352,7 @@ mod tests {
         )?;
         db.execute_batch(SCHEMA)?;
         db.execute_batch(
-            "INSERT INTO products VALUES('p','Example',0,0);
+            "INSERT INTO products(product_id,display_name,created_at,archived) VALUES('p','Example',0,0);
              INSERT INTO issues VALUES('p','i','e','f','s','t','é','open',1,1,1,1,1,NULL,NULL,NULL,NULL,NULL);",
         )?;
         usage_schema(&db)?;

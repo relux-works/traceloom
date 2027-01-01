@@ -14,6 +14,54 @@ pub struct ProductRecord {
     pub archived: bool,
 }
 
+pub const MAX_OVERVIEW_PRODUCTS: usize = 256;
+
+#[derive(Debug, Serialize)]
+pub struct OverviewResponse {
+    pub window_hours: u8,
+    pub generated_at_ns: u64,
+    pub env: Option<String>,
+    pub total_authorized: u64,
+    pub truncated: bool,
+    pub fleet_totals: FleetTotals,
+    pub products: Vec<OverviewProduct>,
+}
+
+#[derive(Debug, Default, Serialize)]
+pub struct FleetTotals {
+    pub authorized_products: u64,
+    pub attention_count: u64,
+    pub regressed_issues: u64,
+    pub open_issues: u64,
+    pub events_24h: u64,
+}
+
+#[derive(Debug, Serialize)]
+pub struct OverviewProduct {
+    pub product_id: String,
+    pub display_name: String,
+    pub open_count: u64,
+    pub regressed_count: u64,
+    pub triaged_count: u64,
+    pub total_issues: u64,
+    pub events_24h: u64,
+    pub hourly_24h: [u64; 24],
+    pub last_event_at: Option<String>,
+    pub latest_release_sha: Option<String>,
+    pub top_issue: Option<OverviewIssue>,
+}
+
+#[derive(Debug, Serialize)]
+pub struct OverviewIssue {
+    pub issue_id: String,
+    pub state: IssueState,
+    pub env: String,
+    pub error_type: String,
+    pub service: String,
+    pub occurrence_count: u64,
+    pub last_release_sha: Option<String>,
+}
+
 /// Only for the ingest verifier. Deliberately neither Debug nor Serialize.
 pub struct StoredIngestKey {
     pub product_id: String,

@@ -3,8 +3,10 @@ use axum::{
     extract::{FromRequestParts, Path},
     response::{IntoResponse, Response},
 };
-use http::StatusCode;
-use seallink_sdk::{AuthenticatedCaller, SdkError, SuperadminCaller};
+use http::{HeaderValue, StatusCode};
+use seallink_sdk::{
+    AdminCaller, AuthenticatedCaller, ProjectScope, SdkError, SuperadminCaller, model::upsert_scope,
+};
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use serde_json::{Value, json};
 use traceloom_core::{
@@ -19,8 +21,9 @@ use traceloom_store::ProductRecord;
 use crate::{
     AppState,
     ingest::KEY_HEADER,
-    rbac::{authorize_product, authorize_visible, check_visibility},
+    rbac::{authorization_error, authorize_product, authorize_visible_checked, check_visibility},
     router::{Input, Route},
+    webui,
 };
 
 #[derive(Deserialize)]
@@ -81,7 +84,7 @@ async fn body<T: DeserializeOwned>(state: &AppState, input: &mut Input) -> Resul
     })
 }
 
-fn auth_error(e: SdkError) -> CoreError {
+pub(crate) fn auth_error(e: SdkError) -> CoreError {
     match e.http_status() {
         StatusCode::FORBIDDEN => CoreError::Forbidden,
         StatusCode::UNSUPPORTED_MEDIA_TYPE => CoreError::UnsupportedMediaType,
@@ -106,20 +109,108 @@ fn product(row: ProductRecord) -> Value {
     })
 }
 
+const CREATOR_GRANTS: &str = "traceloom_creator_grants_v1";
+
+async fn create_product(
+    state: &AppState,
+    caller: &AuthenticatedCaller,
+    req: Product,
+) -> Result<ProductRecord, CoreError> {
+    let id = req.product_id.as_str();
+    let display = req.display_name.as_deref().unwrap_or(id);
+    let actor = &caller.principal.actor_id;
+    let now = state.sso.sdk.now();
+    if caller.principal.is_superadmin() {
+        return state
+            .store
+            .create_product_with_creator(id, display, now, Some(actor), false)
+            .await;
+    }
+
+    let row = state
+        .store
+        .begin_admin_product_create(id, display, now, actor)
+        .await?;
+    // A retry may arrive after the identity write committed but before SQLite
+    // cleared pending. Only the receipt, never the current grant, records success.
+    state
+        .sso_store
+        .mutate(|st| {
+            let denied = || SdkError::forbidden("creator is no longer an active admin");
+            let record = st.records.get_mut(actor).ok_or_else(denied)?;
+            let principal = state.sso.sdk.principal(record);
+            if !principal.verified
+                || principal.disabled
+                || principal.global_role != ROLE_ADMIN
+                || principal.actor_id != *actor
+                || !st
+                    .sessions
+                    .get(&caller.session.token_hash)
+                    .is_some_and(|session| {
+                        !session.revoked
+                            && session.sub == *actor
+                            && session.session_id == caller.session.session_id
+                            && session.expires_at > state.sso.sdk.now()
+                    })
+            {
+                return Err(denied());
+            }
+            let receipts = st
+                .system_state
+                .entry(CREATOR_GRANTS.to_owned())
+                .or_insert_with(|| json!({}))
+                .as_object_mut()
+                .ok_or_else(|| SdkError::storage("invalid creator grant journal"))?;
+            match receipts.get(id) {
+                Some(Value::Bool(true)) => return Ok(()),
+                Some(_) => return Err(SdkError::storage("invalid creator grant receipt")),
+                None => {}
+            }
+            record.scopes = upsert_scope(
+                &record.scopes,
+                ProjectScope {
+                    project_id: id.to_owned(),
+                    level: "admin".into(),
+                    preset: ROLE_PRODUCT_ADMIN.into(),
+                    dimensions: None,
+                },
+                false,
+            );
+            receipts.insert(id.to_owned(), Value::Bool(true));
+            Ok(())
+        })
+        .await
+        .map_err(|err| {
+            if err.http_status() == StatusCode::FORBIDDEN {
+                CoreError::Forbidden
+            } else {
+                CoreError::Overloaded
+            }
+        })?;
+    state.store.complete_creator_grant(id).await?;
+    Ok(row)
+}
+
 async fn admin(
     state: &AppState,
     route: Route,
     input: &mut Input,
-    _caller: SuperadminCaller,
+    caller: &AuthenticatedCaller,
 ) -> Result<Response, CoreError> {
+    let cap = match route {
+        Route::ListProducts => CAP_PRODUCTS_READ,
+        Route::CreateProduct => CAP_PRODUCTS_CREATE,
+        Route::Archive => CAP_PRODUCTS_ARCHIVE,
+        _ => return Err(CoreError::NotFound),
+    };
+    state
+        .roles
+        .authorize_operation(&caller.principal, cap, "", "")
+        .map_err(authorization_error)?;
     match route {
         Route::CreateProduct => {
             let req: Product = body(state, input).await?;
-            let display = req.display_name.as_deref().unwrap_or(&req.product_id);
-            let row = state
-                .store
-                .create_product(&req.product_id, display, state.sso.sdk.now())
-                .await?;
+            let row = create_product(state, caller, req).await?;
             Ok((StatusCode::CREATED, Json(product(row))).into_response())
         }
         Route::ListProducts => {
@@ -175,7 +266,7 @@ async fn query(
         | ReadQuery::Regressions { .. }
         | ReadQuery::Stats { .. } => CAP_ISSUES_READ,
     };
-    let scope = authorize_visible(state, caller, id, cap)?;
+    let scope = authorize_visible_checked(state, caller, id, cap)?;
     let data = state.store.execute_read_query(&scope, &q).await?;
     Ok(Json(ReadResult {
         op: q.op(),
@@ -183,6 +274,10 @@ async fn query(
         data,
     })
     .into_response())
+}
+
+fn session_header(caller: &AuthenticatedCaller) -> Result<HeaderValue, CoreError> {
+    HeaderValue::from_str(&caller.session.session_id).map_err(|_| CoreError::Overloaded)
 }
 
 pub(crate) async fn execute(
@@ -193,18 +288,52 @@ pub(crate) async fn execute(
     if input.parts.headers.contains_key(KEY_HEADER) {
         return Err(CoreError::Unauthorized);
     }
-    if matches!(
-        route,
-        Route::CreateProduct | Route::ListProducts | Route::Archive
-    ) {
-        let caller = SuperadminCaller::from_request_parts(&mut input.parts, state)
+    let authenticated = match route {
+        Route::ListProducts | Route::CreateProduct => {
+            AdminCaller::from_request_parts(&mut input.parts, state)
+                .await
+                .map(AdminCaller::into_inner)
+        }
+        Route::Archive => SuperadminCaller::from_request_parts(&mut input.parts, state)
             .await
-            .map_err(auth_error)?;
-        return admin(state, route, input, caller).await;
+            .map(SuperadminCaller::into_inner),
+        _ => AuthenticatedCaller::from_request_parts(&mut input.parts, state).await,
+    };
+    let caller = match authenticated {
+        Ok(caller) => caller,
+        Err(err) if matches!(route, Route::UiProducts | Route::UiOverview) => {
+            return Err(if err.http_status().is_server_error() {
+                CoreError::Overloaded
+            } else {
+                CoreError::Unauthorized
+            });
+        }
+        // The SDK role extractors discard the authenticated session on denial.
+        // Recover only the binding for the refusal, never proceed to the operation.
+        Err(err)
+            if err.http_status() == StatusCode::FORBIDDEN
+                && matches!(
+                    route,
+                    Route::ListProducts | Route::CreateProduct | Route::Archive
+                ) =>
+        {
+            let caller = AuthenticatedCaller::from_request_parts(&mut input.parts, state)
+                .await
+                .map_err(auth_error)?;
+            input.session_id = Some(session_header(&caller)?);
+            return Err(CoreError::Forbidden);
+        }
+        Err(err) => return Err(auth_error(err)),
+    };
+    input.session_id = Some(session_header(&caller)?);
+    match route {
+        Route::CreateProduct | Route::ListProducts | Route::Archive => {
+            return admin(state, route, input, &caller).await;
+        }
+        Route::UiProducts => return webui::products(state, &input.parts, &caller).await,
+        Route::UiOverview => return webui::overview(state, &input.parts, caller).await,
+        _ => {}
     }
-    let caller = AuthenticatedCaller::from_request_parts(&mut input.parts, state)
-        .await
-        .map_err(auth_error)?;
     let Target { product_id, key_id } = target(state, input).await?;
     let cap = match route {
         Route::Query => return query(state, input, &caller, &product_id).await,
