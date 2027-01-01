@@ -65,7 +65,8 @@ function collectorOrigin(endpoint: string, allowLoopback: boolean): string {
 export function createTraceLoomClient(config: NodeClientConfig): TraceLoomClient {
   const origin = collectorOrigin(config.endpoint, config.allowInsecureHttpLoopback === true);
   const key = config.ingestKey;
-  if (typeof key !== "string" || key.length !== 64 || !/^tlk_[0-9a-f]{16}\.[A-Za-z0-9_-]{43}$/.test(key)) {
+  // A 32-byte secret leaves two zero bits in the final base64url character.
+  if (typeof key !== "string" || key.length !== 64 || !/^tlk_[0-9a-f]{16}\.[A-Za-z0-9_-]{42}[AEIMQUYcgkosw048]$/.test(key)) {
     throw new TypeError("Invalid TraceLoom ingest key");
   }
   const options: ClientOptions = {

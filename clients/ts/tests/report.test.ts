@@ -88,6 +88,13 @@ test("active configs require a valid key, service and explicit loopback opt-in",
   }
 });
 
+test("non-canonical base64url padding bits are refused even for a 64-character key", () => {
+  const nonCanonical = key.slice(0, -1) + "B";
+  assert.throws(() => createReporterFromConfig({ ...config, key: nonCanonical }), {
+    name: "TypeError", message: "Invalid TraceLoom ingest key",
+  });
+});
+
 async function checkCapacity(reporter: TraceLoomReporter, capacity: number) {
   // All admissions happen before the queue's first drain microtask.
   for (let i = 0; i < capacity; i++) assert.equal(reporter.tryError(event), true);
@@ -126,7 +133,7 @@ test("Node keeps the configured service and honors a zero retry budget", async (
   assert.equal(reporter.stats().droppedTransportFailed, 1);
 });
 
-test("Node delivers a scrubbed error and 129 spans in two ordered batches over HTTP", async t => {
+test("Node delivers a scrubbed error and 129 same-service spans in two ordered batches over HTTP", async t => {
   const { posts, url } = await loopback(t);
   let exposures = 0;
   const active = Object.freeze({
@@ -141,7 +148,9 @@ test("Node delivers a scrubbed error and 129 spans in two ordered batches over H
     type: "about:blank", title: "Invalid input", status: 400, detail: "Try again",
     code: event.code, trace_id, request_id: "req-1",
   };
-  const extended = { ...problem, field_errors: [{ field: "form", code: "BAD", message: "private" }] };
+  const extended = {
+    ...problem, type: "/problems/bad-input", field_errors: [{ field: "form", code: "BAD", message: "private" }],
+  };
   const tags = Object.freeze({ OBS_KEY: "private", OBS_KEY_FILE: "private", ingestKey: "private", region: "west" });
   const bearer = ["Bearer", randomBytes(16).toString("hex")].join(" ");
   const input = Object.freeze({
@@ -152,7 +161,7 @@ test("Node delivers a scrubbed error and 129 spans in two ordered batches over H
   assert.equal(reporter.tryError(input), true);
   const spans = Array.from({ length: 129 }, (_, i) => ({
     ...span, span_id: (i + 1).toString(16).padStart(16, "0"), parent_span_id: span_id,
-    service: i === 0 ? "" : i === 1 ? "worker" : i === 2 ? "later" : undefined,
+    service: i === 0 ? "" : i === 1 ? "fallback" : undefined,
     attributes: { OBS_KEY_FILE: "private", contact: "ops@example.test", region: "west" },
   }));
   assert.equal(reporter.trySpans(spans), true);
@@ -185,12 +194,65 @@ test("Node delivers a scrubbed error and 129 spans in two ordered batches over H
     fingerprint_hint: ["a", "b", "c", "d"],
   });
   assert.deepEqual([batch.schema, tail.schema], [SPANS_SCHEMA, SPANS_SCHEMA]);
-  assert.deepEqual([batch.service, tail.service], ["worker", "fallback"]);
+  assert.deepEqual([batch.service, tail.service], ["fallback", "fallback"]);
   assert.deepEqual([batch.spans.length, tail.spans.length], [128, 1]);
   assert.deepEqual([...batch.spans, ...tail.spans], spans.map(s => ({
     trace_id, span_id: s.span_id, parent_span_id: span_id, name: "query", status: "ok", start_ns: 10, end_ns: 15,
     attributes: { OBS_KEY_FILE: REDACTED_MARKER, contact: REDACTED_MARKER, region: "west" },
   })));
+});
+
+test("trySpans preserves service boundaries and order within a single call", async () => {
+  const batches: { service: string; spans: { name: string }[] }[] = [];
+  const reporter = createReporterFromConfig(config, {
+    fetch: (_input, init) => {
+      batches.push(JSON.parse(String(init?.body)));
+      return Promise.resolve(new Response(null, { status: 202 }));
+    },
+  });
+  assert.ok(reporter);
+  assert.equal(reporter.trySpans([
+    span, { ...span, service: "billing", operation: "charge" }, { ...span, service: "orders", operation: "fulfill" },
+  ]), true);
+  assert.equal(await reporter.shutdown(1000), true);
+  assert.deepEqual(batches.map(b => [b.service, b.spans.map(s => s.name)]), [
+    ["api", ["query"]], ["billing", ["charge"]], ["orders", ["fulfill"]],
+  ]);
+});
+
+test("native captureEnvelope normalizes registered problems and scrubs controls, tokens and URLs", async () => {
+  let body = "";
+  const client = createTraceLoomClient({
+    endpoint: config.url, service: "api", ingestKey: key,
+    fetch: (_input, init) => {
+      body = String(init?.body);
+      return Promise.resolve(new Response(null, { status: 202 }));
+    },
+  });
+  const problem = {
+    type: "https://errors.example.test/problems/rate-limited", title: "Too Many Requests", status: 429,
+    detail: "Retry after 30 seconds.", code: "RATE_LIMITED", trace_id, request_id: "req-1",
+    get field_errors(): never { throw new Error("extension must not be read"); },
+  };
+  const structured = "app_" + randomBytes(8).toString("hex") + "." + "z".repeat(19) + "-";
+  const nonCanonical = key.slice(0, -1) + "B";
+  assert.equal(client.captureEnvelope({
+    error_type: problem.code, problem,
+    message: "connect https://user:private@db.example.test:5432/app?token=private&ok=1&api_key=private#frag",
+    tags: {
+      note: "\x1b]0;private\x07\x1b[31ma\x1b[0m\u202eb\u200bc\x1b(B",
+      sample: "(" + structured + ") prefix" + nonCanonical + "suffix",
+    },
+  }), true);
+  assert.equal(await client.shutdown(1000), true);
+  const envelope = JSON.parse(body);
+  assert.deepEqual(envelope.problem, {
+    type: "about:blank", title: problem.title, status: 429, detail: problem.detail,
+    code: problem.code, trace_id, request_id: "req-1",
+  });
+  assert.equal(envelope.message,
+    "connect https://[REDACTED]@db.example.test:5432/app?token=[REDACTED]&ok=1&api_key=[REDACTED]#frag");
+  assert.deepEqual(envelope.tags, { note: "abc", sample: "([REDACTED]) prefix[REDACTED]suffix" });
 });
 
 test("adapting an existing client projects only wire fields and respects request ID tag limits", async t => {
@@ -201,7 +263,7 @@ test("adapting an existing client projects only wire fields and respects request
   const reporter = createTraceLoomReporter(client);
   assert.equal(reporter.client, client);
   const problem = {
-    type: "about:blank", title: "Invalid input", status: 400, detail: "Try again",
+    type: "/problems/bad-input", title: "Invalid input", status: 400, detail: "Try again",
     code: event.code, trace_id, request_id: "req-1",
     get field_errors(): never { throw new Error("extension must not be read"); },
   };
@@ -212,12 +274,66 @@ test("adapting an existing client projects only wire fields and respects request
   const [first, second] = capture.mock.calls.map(call => call.arguments[0]);
   assert.deepEqual([first.service, first.release_sha, first.error_type], ["worker", "v2", "INTERNAL_ERROR"]);
   assert.equal(Object.keys(first.problem ?? {}).length, 7);
+  assert.equal(first.problem?.type, "about:blank");
   assert.notEqual(first.tags, tags);
-  assert.deepEqual(first.tags, tags);
+  assert.ok(first.tags && Object.getPrototypeOf(first.tags) === null);
+  assert.deepEqual({ ...first.tags }, tags);
   assert.deepEqual([second.service, second.release_sha], ["app", "v1"]);
-  assert.deepEqual(second.tags, full);
+  assert.deepEqual({ ...second.tags }, full);
   assert.equal(await reporter.shutdown(1000), true);
   assert.equal(client.stats().sent, 2);
+});
+
+test("oversized tags and span attributes are refused before any value getter runs", async () => {
+  const reporter = createReporterFromConfig(config, { fetch: accept });
+  assert.ok(reporter);
+  let reads = 0;
+  const labels: Record<string, string> = {};
+  for (let i = 0; i < 64; i++) {
+    Object.defineProperty(labels, "tag-" + i, {
+      enumerable: true, get() { reads++; return "value"; },
+    });
+  }
+  assert.equal(reporter.tryError({ ...event, tags: labels }), false);
+  assert.equal(reads, 0);
+  assert.equal(reporter.trySpans([{ ...span, attributes: labels }]), false);
+  assert.equal(reads, 0);
+  assert.equal(reporter.stats().enqueued, 0);
+  assert.equal(await reporter.shutdown(1000), true);
+});
+
+test("tryError trims at most four hints from the first 64 entries", async t => {
+  const reporter = createReporterFromConfig(config, { fetch: accept });
+  assert.ok(reporter);
+  const capture = t.mock.method(reporter.client, "captureEnvelope");
+  const hints = Array<string>(64).fill(" ");
+  hints[63] = " last ";
+  Object.defineProperty(hints, 64, { get() { throw new Error("scan exceeded 64"); } });
+  assert.equal(reporter.tryError({ ...event, fingerprint_hint: hints }), true);
+  const four = [" a ", "b", "c", " d "];
+  Object.defineProperty(four, 4, { get() { throw new Error("already collected four"); } });
+  assert.equal(reporter.tryError({ ...event, fingerprint_hint: four }), true);
+  assert.deepEqual(capture.mock.calls.map(call => call.arguments[0].fingerprint_hint), [
+    ["last"], ["a", "b", "c", "d"],
+  ]);
+  assert.equal(await reporter.shutdown(1000), true);
+});
+
+test("trySpans contains a throwing length getter and a revoked array proxy", async () => {
+  const reporter = createReporterFromConfig(config, { fetch: accept });
+  assert.ok(reporter);
+  const throwing = new Proxy([span], {
+    get(target, name) {
+      if (name === "length") throw new Error("length unavailable");
+      return Reflect.get(target, name);
+    },
+  });
+  assert.equal(reporter.trySpans(throwing), false);
+  const { proxy, revoke } = Proxy.revocable([span], {});
+  revoke();
+  assert.equal(reporter.trySpans(proxy), false);
+  assert.equal(reporter.stats().enqueued, 0);
+  assert.equal(await reporter.shutdown(1000), true);
 });
 
 test("malformed input declines admission and one refused chunk does not suppress later chunks", async () => {

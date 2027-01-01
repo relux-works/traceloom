@@ -77,16 +77,47 @@ export interface TraceLoomReporter extends Reporter {
 
 function projectProblem(problem: ProblemDetails): ProblemDetails {
   // Only the seven wire fields cross the boundary, even on structural extensions.
-  const { type, title, status, detail, code, trace_id, request_id } = problem;
-  return { type, title, status, detail, code, trace_id, request_id };
+  const { title, status, detail, code, trace_id, request_id } = problem;
+  return { type: "about:blank", title, status, detail, code, trace_id, request_id };
 }
 
-function projectSpan(span: SafeSpanLike): SpanRecord {
-  const { trace_id, span_id, parent_span_id, operation, start_ns, end_ns, status, attributes } = span;
-  return { trace_id, span_id, parent_span_id, name: operation, start_ns, end_ns, status, attributes: { ...attributes } };
+function copyBoundedLabels(input: Readonly<Record<string, string>>, maxEntries: number): Record<string, string> | null {
+  // Reject oversized maps before invoking any value getters.
+  const keys: string[] = [];
+  for (const key in input) {
+    if (!Object.hasOwn(input, key)) continue;
+    if (keys.length === maxEntries) return null;
+    keys.push(key);
+  }
+  const labels: Record<string, string> = Object.create(null);
+  for (const key of keys) labels[key] = input[key];
+  return labels;
+}
+
+function projectSpan(span: SafeSpanLike): SpanRecord | null {
+  const attributes = copyBoundedLabels(span.attributes, 32);
+  if (attributes === null) return null;
+  const { trace_id, span_id, parent_span_id, operation, start_ns, end_ns, status } = span;
+  return { trace_id, span_id, parent_span_id, name: operation, start_ns, end_ns, status, attributes };
 }
 
 const SPANS_PER_BATCH = 128;
+
+function captureBatch(client: TraceLoomClient, service: string | undefined, batch: readonly SafeSpanLike[]): boolean {
+  if (service === undefined) return false;
+  try {
+    const spans: SpanRecord[] = [];
+    for (const span of batch) {
+      const record = projectSpan(span);
+      if (record === null) return false;
+      spans.push(record);
+    }
+    return client.captureSpans({ schema: SPANS_SCHEMA, service, spans });
+  } catch {
+    // A failed projection or capture must not suppress later batches.
+    return false;
+  }
+}
 
 /** Synchronous admission only. The client scrubs and encodes before enqueueing. */
 export function adaptClientToReporter(client: TraceLoomClient): TraceLoomReporter {
@@ -103,14 +134,18 @@ export function adaptClientToReporter(client: TraceLoomClient): TraceLoomReporte
       try {
         const { frames, problem, request_id } = event;
         if (frames.length > 64) return false;
-        const tags = { ...event.tags };
+        const tags = copyBoundedLabels(event.tags, 32);
+        if (tags === null) return false;
         if (request_id !== undefined && !Object.hasOwn(tags, "request_id") && Object.keys(tags).length < 32) {
           tags.request_id = request_id;
         }
         const hints: string[] = [];
-        for (const hint of event.fingerprint_hint) {
-          if (typeof hint === "string" && hint.trim()) hints.push(hint);
-          if (hints.length === 4) break;
+        const source = event.fingerprint_hint;
+        const scanLimit = Math.min(source.length, 64);
+        for (let i = 0; i < scanLimit && hints.length < 4; i++) {
+          const hint = source[i];
+          const trimmed = typeof hint === "string" ? hint.trim() : "";
+          if (trimmed) hints.push(trimmed);
         }
         return client.captureEnvelope({
           service: event.service ?? metadata[CLIENT_SERVICE],
@@ -134,22 +169,31 @@ export function adaptClientToReporter(client: TraceLoomClient): TraceLoomReporte
       }
     },
     trySpans(spans) {
-      if (!Array.isArray(spans) || spans.length === 0) return false;
-      let accepted = true;
-      // Each chunk is admitted independently. A failed chunk must not skip later ones.
-      const count = spans.length;
-      for (let i = 0; i < count; i += SPANS_PER_BATCH) {
-        try {
-          const chunk: readonly SafeSpanLike[] = spans.slice(i, i + SPANS_PER_BATCH);
-          const service = chunk.find(span => span.service)?.service ?? metadata[CLIENT_SERVICE];
-          if (service === undefined || !client.captureSpans({
-            schema: SPANS_SCHEMA, service, spans: chunk.map(projectSpan),
-          })) accepted = false;
-        } catch {
-          accepted = false;
+      try {
+        if (!Array.isArray(spans)) return false;
+        const count = spans.length;
+        if (!Number.isInteger(count) || count <= 0 || count > 0xffffffff) return false;
+        const defaultService = metadata[CLIENT_SERVICE];
+        let accepted = true;
+        let service: string | undefined;
+        const batch: SafeSpanLike[] = [];
+        const submitBatch = () => {
+          if (!captureBatch(client, service, batch)) accepted = false;
+          batch.length = 0;
+        };
+        for (let i = 0; i < count; i++) {
+          const span: SafeSpanLike = spans[i];
+          const effectiveService = span.service || defaultService;
+          if (batch.length && effectiveService !== service) submitBatch();
+          service = effectiveService;
+          batch.push(span);
+          if (batch.length === SPANS_PER_BATCH) submitBatch();
         }
+        if (batch.length) submitBatch();
+        return accepted;
+      } catch {
+        return false;
       }
-      return accepted;
     },
   };
 }
