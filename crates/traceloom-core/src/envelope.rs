@@ -553,7 +553,7 @@ impl SanitizedSpanBatch {
                 return Err(ValidationFailed);
             }
             span.name = label(&span.name, 256)?;
-            span.status = span.status.map(|s| sanitize_text(&s, 65_536, true));
+            span.status = span.status.take().map(|s| sanitize_text(&s, 65_536, true));
         }
         Ok(Self {
             schema: b.schema,

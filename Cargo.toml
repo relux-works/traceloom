@@ -53,9 +53,6 @@ zeroize = { version = "1", features = ["serde"] }
 [profile.dev.package.fips205]
 opt-level = 3
 
-[profile.dev.package.fips204]
-opt-level = 3
-
 [profile.dev.package.sha2]
 opt-level = 3
 
