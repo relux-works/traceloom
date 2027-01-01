@@ -1,3 +1,45 @@
 #![forbid(unsafe_code)]
+#![deny(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
-fn main() {}
+use std::process::ExitCode;
+
+use clap::Parser;
+use tokio::{
+    net::TcpListener,
+    signal::unix::{SignalKind, signal},
+};
+use traceloom_server::{AppState, ServerConfig, router};
+
+async fn run(config: ServerConfig) -> Result<(), Box<dyn std::error::Error>> {
+    let mut interrupt = signal(SignalKind::interrupt())?;
+    let mut terminate = signal(SignalKind::terminate())?;
+    let state = AppState::open(&config).await?;
+    let store = state.store().clone();
+    let result = async {
+        let listener = TcpListener::bind(config.listen).await?;
+        eprintln!("TraceLoom listening on {}", listener.local_addr()?);
+        axum::serve(listener, router(state))
+            .with_graceful_shutdown(async move {
+                tokio::select! {
+                    _ = interrupt.recv() => {}
+                    _ = terminate.recv() => {}
+                }
+            })
+            .await
+    }
+    .await;
+    store.shutdown().await?;
+    result?;
+    Ok(())
+}
+
+#[tokio::main]
+async fn main() -> ExitCode {
+    match run(ServerConfig::parse()).await {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(error) => {
+            eprintln!("traceloom-server: {error}");
+            ExitCode::FAILURE
+        }
+    }
+}

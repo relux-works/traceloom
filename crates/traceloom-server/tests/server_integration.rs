@@ -1,0 +1,720 @@
+#![forbid(unsafe_code)]
+#![deny(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+
+use std::{fs, os::unix::fs::PermissionsExt, sync::Arc, time::Duration};
+
+use axum::extract::FromRef;
+use http::{StatusCode, header};
+use obs_kit_rs::{problem::ProblemDetails, trace::TraceId};
+use reqwest::{Client, RequestBuilder};
+use seallink_sdk::{
+    SdkError, SigAlg, SigningKey, SsoState,
+    model::ApproveInput,
+    seallink_wire::schema::{AuthChallengePayload, ChallengeResponse},
+    sso::sign_auth_challenge,
+};
+use serde_json::{Value, json};
+use tempfile::TempDir;
+use tokio::{net::TcpListener, sync::oneshot, task::JoinHandle};
+use traceloom_core::{
+    CoreError,
+    envelope::{MAX_ENVELOPE_BYTES, MAX_SPANS_BYTES},
+};
+use traceloom_server::{AppState, ServerConfig, StartupError, rbac::traceloom_catalog, router};
+
+type Test<T = ()> = Result<T, Box<dyn std::error::Error>>;
+const TRACE: &str = "0123456789abcdef0123456789abcdef";
+const INGEST: &str = "/v1/ingest/envelope";
+const SPANS: &str = "/v1/ingest/spans";
+const PRODUCTS: &str = "/v1/admin/products";
+const KEYS: &str = "/v1/products/prod-a/keys";
+const QUERY: &str = "/v1/products/prod-a/query";
+const MUTATE: &str = "/v1/products/prod-a/mutate";
+const GREP: &str = "/v1/products/prod-a/grep";
+
+fn event(id: &str) -> Value {
+    json!({
+        "schema":"traceloom-envelope/v1", "event_id":id, "timestamp_ns":100,
+        "service":"gateway", "error_type":"Timeout", "level":"error",
+        "message":"connection pool deadline", "trace_id":TRACE,
+    })
+}
+
+fn string<'a>(value: &'a Value, field: &str) -> Test<&'a str> {
+    value[field]
+        .as_str()
+        .ok_or_else(|| "expected string field".into())
+}
+
+async fn response(req: RequestBuilder, code: u16) -> Test<Value> {
+    let response = req.send().await?;
+    assert_eq!(response.status().as_u16(), code);
+    assert_eq!(response.headers()[header::CACHE_CONTROL], "no-store");
+    assert_eq!(
+        response.headers()[header::X_CONTENT_TYPE_OPTIONS],
+        "nosniff"
+    );
+    let trace = response.headers()["x-trace-id"].to_str()?.to_owned();
+    TraceId::parse(&trace)?;
+    assert_ne!(trace, TRACE);
+    Ok(response.json().await?)
+}
+
+async fn refusal(req: RequestBuilder, error: CoreError) -> Test {
+    let response = req.send().await?;
+    assert_eq!(response.status().as_u16(), error.http_status());
+    let headers = response.headers();
+    assert_eq!(headers[header::CONTENT_TYPE], "application/problem+json");
+    assert_eq!(headers[header::CACHE_CONTROL], "no-store");
+    if matches!(error.http_status(), 429 | 503) {
+        assert_eq!(headers[header::RETRY_AFTER], "1");
+    }
+    let trace = headers["x-trace-id"].to_str()?.to_owned();
+    let request = headers["x-request-id"].to_str()?.to_owned();
+    let bytes = response.bytes().await?;
+    let problem = ProblemDetails::from_json_bytes(&bytes)?;
+    assert_eq!(problem.code().as_str(), error.error_code());
+    let detail = if error.http_status() >= 500 {
+        obs_kit_rs::problem::MASKED_5XX_DETAIL
+    } else {
+        error.safe_message()
+    };
+    assert_eq!(
+        serde_json::from_slice::<Value>(&bytes)?,
+        json!({
+            "type": "about:blank", "title": StatusCode::from_u16(error.http_status())?.canonical_reason(),
+            "status": error.http_status(), "code": error.error_code(), "detail": detail,
+            "trace_id": trace, "request_id": request,
+        })
+    );
+    Ok(())
+}
+
+struct Server {
+    state: AppState,
+    base: String,
+    http: Client,
+    root: String,
+    stop: oneshot::Sender<()>,
+    task: JoinHandle<std::io::Result<()>>,
+    dir: TempDir,
+}
+
+fn config(dir: &TempDir) -> Test<ServerConfig> {
+    let root = dir.path().canonicalize()?;
+    Ok(ServerConfig {
+        listen: "127.0.0.1:0".parse()?,
+        data_dir: root.join("collector"),
+        seallink_service_id: "traceloom".into(),
+        seallink_network: "seallink-mainnet".into(),
+        seallink_genesis: "ab".repeat(32),
+        seallink_registry_url: None,
+        bootstrap_admin: vec!["id/root".into()],
+        loopback_static_identities_file: Some(root.join("identities.json")),
+        allow_insecure_cookies: false,
+        rate_events_per_sec: 2000,
+        rate_bytes_per_sec: 32 * 1024 * 1024,
+        max_event_rows: 100,
+        min_free_disk_mb: 0,
+    })
+}
+
+impl Server {
+    async fn start(events: u64, bytes: u64) -> Test<(Self, String, String)> {
+        let dir = tempfile::tempdir()?;
+        let mut cfg = config(&dir)?;
+        cfg.rate_events_per_sec = events;
+        cfg.rate_bytes_per_sec = bytes;
+        let mut identities = Vec::new();
+        let mut keys = Vec::new();
+        for name in ["id/root", "id/triage", "id/view"] {
+            let key = SigningKey::generate(SigAlg::Ed25519).map_err(SdkError::from)?;
+            identities
+                .push(json!({"name":name, "alg":"ed25519", "public_key_hex":key.public_key_hex()}));
+            keys.push((name, key));
+        }
+        fs::write(
+            cfg.loopback_static_identities_file
+                .as_ref()
+                .ok_or("identity path")?,
+            serde_json::to_vec(&json!({"identities":identities}))?,
+        )?;
+        let state = AppState::open(&cfg).await?;
+        let auth = cfg.data_dir.join("seallink-auth");
+        for (path, mode) in [(&auth, 0o700), (&auth.join("state.json"), 0o600)] {
+            assert_eq!(fs::metadata(path)?.permissions().mode() & 0o7777, mode);
+        }
+        let listener = TcpListener::bind(cfg.listen).await?;
+        let base = format!("http://{}", listener.local_addr()?);
+        let app = router(state.clone());
+        let (stop, shutdown) = oneshot::channel();
+        let task = tokio::spawn(async move {
+            axum::serve(listener, app)
+                .with_graceful_shutdown(async move {
+                    let _ = shutdown.await;
+                })
+                .await
+        });
+        let mut server = Self {
+            state,
+            base,
+            http: Client::builder()
+                .no_proxy()
+                .redirect(reqwest::redirect::Policy::none())
+                .timeout(Duration::from_secs(10))
+                .build()?,
+            root: String::new(),
+            stop,
+            task,
+            dir,
+        };
+        let mut sessions = Vec::new();
+        for (name, key) in keys {
+            let draft: ChallengeResponse = serde_json::from_value(
+                response(
+                    server
+                        .post("/auth/challenge")
+                        .json(&json!({"audience":"traceloom"})),
+                    200,
+                )
+                .await?,
+            )?;
+            assert_eq!(draft.network, "main");
+            assert_eq!(draft.genesis, cfg.seallink_genesis);
+            assert_eq!(draft.service_id, cfg.seallink_service_id);
+            assert_eq!(draft.audience.as_deref(), Some("traceloom"));
+            let signed = sign_auth_challenge(
+                &key,
+                AuthChallengePayload {
+                    type_: String::new(),
+                    network: draft.network,
+                    genesis: draft.genesis,
+                    service_id: draft.service_id,
+                    audience: draft.audience,
+                    channel_binding: draft.channel_binding,
+                    name: Some(name.into()),
+                    nonce: draft.nonce,
+                    issued_at: draft.issued_at.try_into()?,
+                    expires_at: draft.expires_at.try_into()?,
+                    auth_alg: key.alg().as_str().into(),
+                    auth_pubkey: key.public_key_hex(),
+                },
+            )?;
+            let login = response(
+                server
+                    .post("/auth/verify")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(signed),
+                200,
+            )
+            .await?;
+            sessions.push(string(&login, "token")?.to_owned());
+        }
+        let viewer = sessions.pop().ok_or("viewer session")?;
+        let triager = sessions.pop().ok_or("triager session")?;
+        server.root = sessions.pop().ok_or("root session")?;
+        for id in ["prod-a", "prod-b"] {
+            let created = response(
+                server.as_root(PRODUCTS).json(&json!({"product_id":id})),
+                201,
+            )
+            .await?;
+            assert_eq!(created["display_name"], id);
+            assert_eq!(created["status"], "active");
+        }
+        Ok((server, triager, viewer))
+    }
+
+    fn post(&self, path: &str) -> RequestBuilder {
+        self.http.post(format!("{}{path}", self.base))
+    }
+
+    fn get(&self, path: &str) -> RequestBuilder {
+        self.http.get(format!("{}{path}", self.base))
+    }
+
+    fn as_root(&self, path: &str) -> RequestBuilder {
+        self.post(path).bearer_auth(&self.root)
+    }
+
+    async fn key(&self) -> Test<Value> {
+        response(self.as_root(KEYS).json(&json!({"env":"prod"})), 201).await
+    }
+
+    async fn grant(&self, name: &str, role: &str) -> Test {
+        let sso = SsoState::from_ref(&self.state);
+        let admin = sso.admin;
+        let roles = admin.roles();
+        assert!(Arc::ptr_eq(
+            roles,
+            sso.sdk.role_registry().ok_or("missing roles")?
+        ));
+        let caller = admin.principal(&self.root).await?;
+        assert!(roles.is_superadmin(&caller));
+        let input = ApproveInput {
+            name: name.into(),
+            project_id: "prod-a".into(),
+            level: role.into(),
+            ..ApproveInput::default()
+        };
+        let result = self.as_root("/v1/sso/approve").json(&input).send().await?;
+        assert_eq!(result.status(), StatusCode::OK);
+        let record = admin.sdk().get_record_by_name(name).await?;
+        assert!(
+            record
+                .scopes
+                .iter()
+                .any(|grant| grant.project_id == "prod-a" && grant.preset == role)
+        );
+        assert_eq!(roles.catalog().capabilities.len(), 13);
+        Ok(())
+    }
+
+    async fn shutdown(self) -> Test {
+        self.stop.send(()).map_err(|_| "server stopped early")?;
+        self.task.await??;
+        self.state.store().shutdown().await?;
+        self.dir.close()?;
+        Ok(())
+    }
+}
+
+#[tokio::test]
+async fn real_sessions_live_grants_isolation_and_regression() -> Test {
+    use CoreError::*;
+    let (s, triager, viewer) = Server::start(2000, 32 << 20).await?;
+    assert_eq!(
+        response(s.get("/healthz"), 200).await?,
+        json!({"status":"ok"})
+    );
+    let listed = response(s.get(PRODUCTS).bearer_auth(&s.root), 200).await?;
+    assert_eq!(listed["products"][0]["product_id"], "prod-a");
+    assert_eq!(listed["products"][1]["product_id"], "prod-b");
+    let issues = json!({"dsl":"issues() take 20"});
+    refusal(s.post(QUERY).bearer_auth(&viewer).json(&issues), NotFound).await?;
+    s.grant("id/triage", "triager").await?;
+    s.grant("id/view", "viewer").await?;
+    let created = s.key().await?;
+    let key = string(&created, "plaintext_key")?;
+    let first = response(s.post(INGEST).bearer_auth(key).json(&event("first")), 202).await?;
+    let id = string(&first, "issue_id")?;
+    assert_eq!(
+        first,
+        json!({
+            "status":"accepted","deduplicated":false,"server_seq":1,
+            "issue_id":id,"issue_state":"open","issue_version":1
+        })
+    );
+    for token in [&triager, &viewer] {
+        let q = response(s.post(QUERY).bearer_auth(token).json(&issues), 200).await?;
+        assert_eq!(q["data"][0]["issue_id"], id);
+        let grep = response(
+            s.post(GREP)
+                .bearer_auth(token)
+                .json(&json!({"query":"connection pool","take":10,"env":"prod"})),
+            200,
+        )
+        .await?;
+        assert_eq!(grep["match_expr"], r#""connection" "pool""#);
+        assert_eq!(grep["items"][0]["event_id"], "first");
+        for product in ["prod-b", "prod-z", "INVALID"] {
+            for route in ["query", "mutate", "grep", "keys"] {
+                let path = format!("/v1/products/{product}/{route}");
+                refusal(
+                    s.post(&path)
+                        .bearer_auth(token)
+                        .json(&json!({"dsl":"bad("})),
+                    NotFound,
+                )
+                .await?;
+            }
+        }
+    }
+    let change = |op: &str, version: u64| {
+        json!({
+            "dsl":format!("{op}(issue_id={id}, expected_version={version})")
+        })
+    };
+    refusal(
+        s.post(MUTATE)
+            .bearer_auth(&viewer)
+            .json(&change("resolve", 1)),
+        Forbidden,
+    )
+    .await?;
+    refusal(s.get(KEYS).bearer_auth(&viewer), Forbidden).await?;
+    refusal(
+        s.post(KEYS)
+            .bearer_auth(&viewer)
+            .json(&json!({"env":"prod"})),
+        Forbidden,
+    )
+    .await?;
+    refusal(s.get(PRODUCTS).bearer_auth(&triager), Forbidden).await?;
+    refusal(
+        s.post(QUERY)
+            .bearer_auth(&viewer)
+            .json(&change("resolve", 1)),
+        InvalidQuery,
+    )
+    .await?;
+    refusal(
+        s.post(GREP)
+            .bearer_auth(&viewer)
+            .json(&json!({"query":"pool OR *"})),
+        InvalidQuery,
+    )
+    .await?;
+    let triaged = response(
+        s.post(MUTATE)
+            .bearer_auth(&triager)
+            .json(&change("triage", 1)),
+        200,
+    )
+    .await?;
+    assert_eq!(triaged["issue"]["state"], "triaged");
+    let resolve = || {
+        s.post(MUTATE)
+            .bearer_auth(&triager)
+            .json(&change("resolve", 2))
+    };
+    let resolved = response(resolve(), 200).await?;
+    assert_eq!(resolved["issue"]["resolved_watermark_seq"], 1);
+    let duplicate = response(s.post(INGEST).bearer_auth(key).json(&event("first")), 202).await?;
+    assert_eq!(duplicate["deduplicated"], true);
+    assert_eq!(duplicate["issue_state"], "resolved");
+    let next = response(
+        s.post(INGEST)
+            .header("x-traceloom-key", key)
+            .json(&event("second")),
+        202,
+    )
+    .await?;
+    assert_eq!(next["issue_state"], "regressed");
+    assert_eq!(next["server_seq"], 2);
+    refusal(resolve(), VersionConflict).await?;
+    let history = response(
+        s.post(QUERY)
+            .bearer_auth(&viewer)
+            .json(&json!({"dsl":format!("events(issue_id={id})")})),
+        200,
+    )
+    .await?;
+    assert_eq!(history["data"][0]["payload"]["trace_id"], TRACE);
+    let spans = json!({
+        "schema":"traceloom-spans/v1", "service":"gateway",
+        "spans":[{"trace_id":TRACE,"span_id":"0123456789abcdef","start_ns":1,"end_ns":2,"name":"lookup"}]
+    });
+    for accepted in [1, 0] {
+        let receipt = response(s.post(SPANS).bearer_auth(key).json(&spans), 202).await?;
+        assert_eq!(
+            receipt,
+            json!({"status":"accepted","accepted":accepted,"deduplicated":1-accepted})
+        );
+    }
+    let trace = response(
+        s.post(QUERY)
+            .bearer_auth(&viewer)
+            .json(&json!({"dsl":format!(r#"trace(trace_id="{TRACE}")"#)})),
+        200,
+    )
+    .await?;
+    assert_eq!(trace["data"][0]["name"], "lookup");
+    let archived = response(
+        s.as_root("/v1/admin/products/prod-a/archive")
+            .json(&json!({})),
+        200,
+    )
+    .await?;
+    assert_eq!(archived["status"], "archived");
+    refusal(s.post(QUERY).bearer_auth(&viewer).json(&issues), NotFound).await?;
+    refusal(
+        s.post(INGEST).bearer_auth(key).json(&event("third")),
+        IngestUnauthorized,
+    )
+    .await?;
+    s.shutdown().await
+}
+
+#[tokio::test]
+async fn separate_credentials_rotation_and_transport_refusals() -> Test {
+    use CoreError::*;
+    let (s, _, _) = Server::start(2000, 32 << 20).await?;
+    let created = s.key().await?;
+    let key = string(&created, "plaintext_key")?;
+    let id = string(&created, "key_id")?;
+    let listed = response(s.get(KEYS).bearer_auth(&s.root), 200).await?;
+    assert_eq!(listed["keys"][0]["key_id"], id);
+    assert!(!listed.to_string().contains(key));
+    for route in [QUERY, MUTATE, GREP, KEYS, PRODUCTS] {
+        refusal(
+            s.post(route).bearer_auth(key).json(&json!({})),
+            Unauthorized,
+        )
+        .await?;
+    }
+    refusal(s.get(KEYS).header("x-traceloom-key", key), Unauthorized).await?;
+    let unknown = traceloom_core::keys::generate_ingest_key()?.into_plaintext();
+    for auth in [
+        s.post(INGEST),
+        s.post(INGEST).bearer_auth(&s.root),
+        s.post(INGEST)
+            .header(header::COOKIE, format!("session={}", s.root)),
+        s.post(INGEST).bearer_auth("tlk_malformed"),
+        s.post(INGEST).bearer_auth(unknown.as_str()),
+        s.post(INGEST)
+            .bearer_auth(key)
+            .header("x-traceloom-key", key),
+    ] {
+        refusal(
+            auth.header(header::CONTENT_ENCODING, "gzip")
+                .body("invalid"),
+            IngestUnauthorized,
+        )
+        .await?;
+    }
+    let send = || s.post(INGEST).bearer_auth(key);
+    refusal(
+        send()
+            .header(header::CONTENT_ENCODING, "gzip")
+            .json(&event("gzip")),
+        UnsupportedContentEncoding,
+    )
+    .await?;
+    refusal(
+        send()
+            .header(header::CONTENT_TYPE, "text/plain")
+            .body("body"),
+        UnsupportedMediaType,
+    )
+    .await?;
+    let mut bad = event("bad");
+    bad["private_field"] = json!("untrusted-content");
+    refusal(send().json(&bad), UnknownField).await?;
+    refusal(
+        send()
+            .header(header::CONTENT_TYPE, "application/json")
+            .body("{"),
+        InvalidJson,
+    )
+    .await?;
+    refusal(send().json(&json!({})), ValidationFailed).await?;
+    for (path, cap) in [(INGEST, MAX_ENVELOPE_BYTES), (SPANS, MAX_SPANS_BYTES)] {
+        refusal(
+            s.post(path)
+                .bearer_auth(key)
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(vec![b' '; cap + 1]),
+            PayloadTooLarge,
+        )
+        .await?;
+    }
+    // A streamed body with no size hint must hit the frame-by-frame cap.
+    let stream =
+        http_body_util::BodyStream::new(http_body_util::Full::new(bytes::Bytes::from(vec![
+            b' ';
+            MAX_ENVELOPE_BYTES
+                + 1
+        ])));
+    refusal(
+        send()
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(reqwest::Body::wrap(http_body_util::StreamBody::new(stream))),
+        PayloadTooLarge,
+    )
+    .await?;
+    let mut exact = serde_json::to_vec(&event("exact"))?;
+    exact.resize(MAX_ENVELOPE_BYTES, b' ');
+    response(
+        send()
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(exact),
+        202,
+    )
+    .await?;
+    let rotate = || {
+        s.as_root(&format!("{KEYS}/{id}/rotate"))
+            .json(&json!({"drain_secs":0}))
+    };
+    let rotated = response(rotate(), 200).await?;
+    assert_eq!(rotated["old_state"], "draining");
+    assert_eq!(rotated["new_state"], "active");
+    refusal(rotate(), KeyStateConflict).await?;
+    refusal(send().json(&event("expired")), IngestUnauthorized).await?;
+    let fresh = string(&rotated, "plaintext_key")?;
+    let new_id = string(&rotated, "new_key_id")?;
+    response(s.post(INGEST).bearer_auth(fresh).json(&event("fresh")), 202).await?;
+    let revoked = response(
+        s.as_root(&format!("{KEYS}/{new_id}/revoke"))
+            .json(&json!({})),
+        200,
+    )
+    .await?;
+    assert_eq!(revoked["state"], "revoked");
+    assert!(revoked["revoked_at"].is_i64());
+    refusal(
+        s.post(INGEST).bearer_auth(fresh).json(&event("fresh")),
+        IngestUnauthorized,
+    )
+    .await?;
+    s.shutdown().await
+}
+
+#[tokio::test]
+async fn pending_spans_exhaust_the_shared_ingest_budget() -> Test {
+    use std::{
+        io::{Read, Write},
+        net::TcpStream,
+    };
+
+    let (s, _, _) = Server::start(2000, 32 << 20).await?;
+    let created = s.key().await?;
+    let key = string(&created, "plaintext_key")?.to_owned();
+    let address = s
+        .base
+        .strip_prefix("http://")
+        .ok_or("loopback URL")?
+        .parse()?;
+    let request = format!(
+        "POST {SPANS} HTTP/1.1\r\nHost: {address}\r\nAuthorization: Bearer {key}\r\nContent-Type: application/json\r\nContent-Length: {MAX_SPANS_BYTES}\r\nExpect: 100-continue\r\n\r\n"
+    );
+    // Hyper sends Continue only after the handler has reserved the body and
+    // polled its first frame. No timing sleeps or test-only server hooks.
+    let held = tokio::task::spawn_blocking(move || -> std::io::Result<Vec<TcpStream>> {
+        let mut held = Vec::new();
+        let deadline = Duration::from_secs(2);
+        for _ in 0..8 {
+            let mut stream = TcpStream::connect_timeout(&address, deadline)?;
+            stream.set_read_timeout(Some(deadline))?;
+            stream.set_write_timeout(Some(deadline))?;
+            stream.write_all(request.as_bytes())?;
+            let expected = b"HTTP/1.1 100 Continue\r\n\r\n";
+            let mut reply = [0; 25];
+            stream.read_exact(&mut reply)?;
+            assert_eq!(&reply, expected);
+            held.push(stream);
+        }
+        Ok(held)
+    })
+    .await??;
+    refusal(
+        s.post(INGEST).bearer_auth(&key).json(&event("overload")),
+        CoreError::Overloaded,
+    )
+    .await?;
+    drop(held);
+    s.shutdown().await
+}
+
+#[tokio::test]
+async fn product_rate_and_storage_guards() -> Test {
+    for (events, bytes) in [(1, 1 << 20), (1000, 1)] {
+        let (s, _, _) = Server::start(events, bytes).await?;
+        let created = s.key().await?;
+        let key = string(&created, "plaintext_key")?;
+        if events == 1 {
+            for id in ["one", "two"] {
+                response(s.post(INGEST).bearer_auth(key).json(&event(id)), 202).await?;
+            }
+        }
+        refusal(
+            s.post(INGEST).bearer_auth(key).json(&event("limited")),
+            CoreError::RateLimited,
+        )
+        .await?;
+        if events == 1 {
+            let b = response(
+                s.as_root("/v1/products/prod-b/keys")
+                    .json(&json!({"env":"prod"})),
+                201,
+            )
+            .await?;
+            response(
+                s.post(INGEST)
+                    .bearer_auth(string(&b, "plaintext_key")?)
+                    .json(&event("other")),
+                202,
+            )
+            .await?;
+        }
+        s.state.store().shutdown().await?;
+        refusal(
+            s.post(INGEST).bearer_auth(key).json(&event("closed")),
+            CoreError::Overloaded,
+        )
+        .await?;
+        s.shutdown().await?;
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn loopback_guards_precede_storage() -> Test {
+    let dir = tempfile::tempdir()?;
+    let mut cfg = config(&dir)?;
+    cfg.listen = "0.0.0.0:8080".parse()?;
+    assert!(matches!(
+        AppState::open(&cfg).await,
+        Err(StartupError::LoopbackOnly)
+    ));
+    cfg.loopback_static_identities_file = None;
+    assert!(matches!(
+        AppState::open(&cfg).await,
+        Err(StartupError::RegistryRequired)
+    ));
+    cfg.seallink_registry_url = Some("https://registry.example.test".into());
+    cfg.allow_insecure_cookies = true;
+    assert!(matches!(
+        AppState::open(&cfg).await,
+        Err(StartupError::LoopbackOnly)
+    ));
+    assert!(!cfg.data_dir.exists());
+    Ok(())
+}
+
+#[test]
+fn exact_catalog() -> Test {
+    let catalog = traceloom_catalog();
+    catalog.validate()?;
+    assert_eq!(
+        catalog.capabilities,
+        [
+            "issues.read",
+            "events.read",
+            "traces.read",
+            "search.read",
+            "issues.triage",
+            "keys.manage",
+            "retention.manage",
+            "webhook.manage",
+            "superadmin.manage",
+            "sso.approve",
+            "sso.invite",
+            "users.manage",
+            "roles.manage",
+        ]
+    );
+    assert_eq!(catalog.builtins.len(), 6);
+    assert_eq!(catalog.builtins[3].capabilities, ["*"]);
+    assert_eq!(
+        catalog.break_glass_capabilities,
+        [
+            "superadmin.manage",
+            "sso.approve",
+            "sso.invite",
+            "users.manage",
+            "roles.manage",
+        ]
+    );
+    assert_eq!(
+        catalog
+            .capability_level_order
+            .iter()
+            .map(|v| v.level.as_str())
+            .collect::<Vec<_>>(),
+        [
+            "admin", "admin", "admin", "write", "read", "read", "read", "read"
+        ]
+    );
+    Ok(())
+}

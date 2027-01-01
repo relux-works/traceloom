@@ -1,2 +1,67 @@
-//! Dual-auth TraceLoom collector HTTP server library.
+//! TraceLoom collector with independent SealLink and write-only ingest perimeters.
 #![forbid(unsafe_code)]
+#![deny(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+
+mod admission;
+mod api;
+pub mod config;
+mod ingest;
+pub mod rbac;
+mod router;
+
+use std::sync::Arc;
+
+use axum::extract::FromRef;
+use seallink_sdk::{AuthSdk, RbacAdmin, RoleRegistry, SsoState, SystemClock};
+use traceloom_store::Store;
+
+use admission::Admission;
+pub use config::{ServerConfig, StartupError};
+pub use router::router;
+
+#[derive(Clone)]
+pub struct AppState {
+    store: Store,
+    sso: SsoState,
+    roles: Arc<RoleRegistry>,
+    admission: Arc<Admission>,
+    loopback: bool,
+}
+
+impl FromRef<AppState> for SsoState {
+    fn from_ref(state: &AppState) -> Self {
+        state.sso.clone()
+    }
+}
+
+impl AppState {
+    pub async fn open(config: &ServerConfig) -> Result<Self, StartupError> {
+        let (cfg, resolver) = config.identity_provider()?;
+        let store_config = config.store_config()?;
+        let admission = Arc::new(Admission::new(
+            config.rate_events_per_sec,
+            config.rate_bytes_per_sec,
+        )?);
+        let sso_store = Arc::new(config.auth_store(&store_config.data_dir).await?);
+        let roles = Arc::new(
+            RoleRegistry::new_with_store(rbac::traceloom_catalog(), Arc::clone(&sso_store)).await?,
+        );
+        let sdk = Arc::new(
+            AuthSdk::new(cfg, resolver, sso_store, Arc::new(SystemClock))?
+                .with_role_registry(Arc::clone(&roles)),
+        );
+        let admin = Arc::new(RbacAdmin::new(Arc::clone(&sdk), Arc::clone(&roles)));
+        Ok(Self {
+            store: Store::open(store_config).await?,
+            sso: SsoState::new(sdk, admin),
+            roles,
+            admission,
+            loopback: config.listen.ip().is_loopback(),
+        })
+    }
+
+    #[must_use]
+    pub fn store(&self) -> &Store {
+        &self.store
+    }
+}
