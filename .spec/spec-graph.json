@@ -1,5 +1,5 @@
 {
-  "board_seq": 194,
+  "board_seq": 196,
   "edges": [
     {
       "kind": "supports",
@@ -80,6 +80,11 @@
       "kind": "supports",
       "source": "SPEC-007",
       "target": "CONF-007"
+    },
+    {
+      "kind": "supports",
+      "source": "SPEC-008",
+      "target": "CONF-008"
     }
   ],
   "nodes": [
@@ -274,6 +279,18 @@
       "support_state": "supported",
       "title": "CONF-007: Webhook Outbox Idempotency, SSRF Refusal & Minimal Payload Conformance Suite",
       "type": "conformance"
+    },
+    {
+      "depth": 3,
+      "entity_id": "ent_2qplk5sgngxhfrcx6s47dwhuxu",
+      "file": "specs/CONF-008.md",
+      "key": "CONF-008",
+      "rev_id": "rev_siqcwzrkrtfogw6afuybib5a5a",
+      "rev_no": 1,
+      "state": "accepted",
+      "support_state": "supported",
+      "title": "CONF-008: CLI Identity Administration, Native Keystore Login & Curator Attachment Provider Conformance Suite",
+      "type": "conformance"
     }
   ],
   "project_name": "TraceLoom",
@@ -281,14 +298,14 @@
   "schema": "spec-graph/v2",
   "stats": {
     "by_state": {
-      "accepted": 16
+      "accepted": 17
     },
     "by_type": {
       "axiom": 1,
-      "conformance": 7,
+      "conformance": 8,
       "spec": 8
     },
-    "support_edges": 16,
-    "total_nodes": 16
+    "support_edges": 17,
+    "total_nodes": 17
   }
 }

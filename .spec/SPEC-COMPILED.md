@@ -1,7 +1,7 @@
 # TraceLoom — Unified Compiled Specification
 
-- **Board Sequence (`board_seq`):** `194`
-- **Published Nodes:** `16` (`16` support edges)
+- **Board Sequence (`board_seq`):** `196`
+- **Published Nodes:** `17` (`17` support edges)
 
 ## Table of Contents
 
@@ -24,6 +24,7 @@
   - [`CONF-005` — CONF-005: Thin Client Retry Classification, Backoff & Ring Drop Conformance Suite](./specs/CONF-005.md) (`accepted`)
   - [`CONF-006` — CONF-006: WebUI Read-Only CSP, Overview Board, Origin/Host & DOM Hygiene Conformance Suite](./specs/CONF-006.md) (`accepted`)
   - [`CONF-007` — CONF-007: Webhook Outbox Idempotency, SSRF Refusal & Minimal Payload Conformance Suite](./specs/CONF-007.md) (`accepted`)
+  - [`CONF-008` — CONF-008: CLI Identity Administration, Native Keystore Login & Curator Attachment Provider Conformance Suite](./specs/CONF-008.md) (`accepted`)
 
 ---
 
@@ -547,6 +548,7 @@ Outbox row FSM:
 
 - **Key:** `SPEC-008` · **Type:** `spec` · **State:** `accepted` · **Support:** `supported` · **Depth:** `2` · **Revision:** `r1` (`rev_7ddaebhoc2pnqxag75vslc7lra`)
 - **Grounded On:** `AXIOM-001`, `SPEC-003`
+- **Supports:** `CONF-008`
 
 # SPEC-008: CLI Identity Administration, Native Local Keystore Login & Curator Telemetry Attachment Provider
 
@@ -705,6 +707,17 @@ Covers SSRF against RFC 1918, loopback, link-local cloud metadata (`169.254.169.
 | `ssrf_url_cases` | 8 | `traceloom-core::webhook` |
 | `ssrf_ip_cases` | 14 | `traceloom-core::webhook` & `traceloom-server::webhook` |
 | `retry_and_payload_cases` | 6 | `traceloom-core::webhook` & `traceloom-store` |
+
+---
+
+### CONF-008: CLI Identity Administration, Native Keystore Login & Curator Attachment Provider Conformance Suite
+
+- **Key:** `CONF-008` · **Type:** `conformance` · **State:** `accepted` · **Support:** `supported` · **Depth:** `3` · **Revision:** `r1` (`rev_siqcwzrkrtfogw6afuybib5a5a`)
+- **Grounded On:** `SPEC-008`
+
+# CONF-008: CLI Identity Administration, Native Keystore Login & Curator Attachment Provider Conformance Suite
+
+Executable conformance suite at `vectors/conf-008-cli-attach-provider.json` covering `SPEC-008` r1: `attachment-provider/v1` (`slot=telemetry`) closed request/response validation, secret-marker refusal, 65535/65536/65537-byte framing, `<100ms` bounded `/healthz` probe, `traceloom admin sso` command & scrubbing matrix, and single-descriptor `~/.seallink-sso/keys/<hex>.json` custody/selection tests.
 
 ---
 

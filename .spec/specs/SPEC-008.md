@@ -2,6 +2,7 @@
 
 > **Key:** `SPEC-008` · **Type:** `spec` · **State:** `accepted` · **Support:** `supported` · **Revision:** `r1` (`rev_7ddaebhoc2pnqxag75vslc7lra`)
 > **Grounded On:** [AXIOM-001](./AXIOM-001.md), [SPEC-003](./SPEC-003.md)
+> **Supports:** [CONF-008](./CONF-008.md)
 
 # SPEC-008: CLI Identity Administration, Native Local Keystore Login & Curator Telemetry Attachment Provider
 

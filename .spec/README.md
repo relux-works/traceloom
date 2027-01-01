@@ -3,8 +3,8 @@
 > Generated specification snapshot from published knowledge nodes (accepted, superseded, deprecated, retired). Do not hand-edit; regenerate from the source knowledge board.
 
 - **Project:** `TraceLoom`
-- **Board Sequence (`board_seq`):** `194`
-- **Published Nodes:** `16` (`16` epistemic edges)
+- **Board Sequence (`board_seq`):** `196`
+- **Published Nodes:** `17` (`17` epistemic edges)
 - **Artifacts:** [SPEC-COMPILED.md](./SPEC-COMPILED.md) · [spec-graph.json](./spec-graph.json) · `./specs/<KEY>.md`
 
 ## Table of Contents & Status
@@ -27,3 +27,4 @@
 | [CONF-005](./specs/CONF-005.md) | `conformance` | `accepted` | `supported` | r1 (`rev_6dh4e4xcbtrzctzmjpyxghwsau`) | CONF-005: Thin Client Retry Classification, Backoff & Ring Drop Conformance Suite |
 | [CONF-006](./specs/CONF-006.md) | `conformance` | `accepted` | `supported` | r2 (`rev_xbtxtuyrc3i4wnkdn2p7xuo3vq`) | CONF-006: WebUI Read-Only CSP, Overview Board, Origin/Host & DOM Hygiene Conformance Suite |
 | [CONF-007](./specs/CONF-007.md) | `conformance` | `accepted` | `supported` | r2 (`rev_4u6kope3uisrjc6625ft6nwss4`) | CONF-007: Webhook Outbox Idempotency, SSRF Refusal & Minimal Payload Conformance Suite |
+| [CONF-008](./specs/CONF-008.md) | `conformance` | `accepted` | `supported` | r1 (`rev_siqcwzrkrtfogw6afuybib5a5a`) | CONF-008: CLI Identity Administration, Native Keystore Login & Curator Attachment Provider Conformance Suite |
