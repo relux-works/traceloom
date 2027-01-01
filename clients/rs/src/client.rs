@@ -10,6 +10,7 @@ use std::{
     time::{Duration, Instant},
 };
 
+use obs_kit_rs::report::ReportConfig;
 use reqwest::{Client, Response, header};
 use serde::Deserialize;
 use thiserror::Error;
@@ -54,15 +55,20 @@ pub enum ClientError {
     InvalidQueueCapacity,
     #[error("service and optional release must be 1 to 64 bytes")]
     InvalidServiceMetadata,
-    #[error("ingest key cannot be represented as a bearer header")]
+    #[error("unsupported reporting driver")]
+    UnsupportedDriver,
+    #[error("TraceLoom reporting requires an ingest key")]
+    MissingIngestKey,
+    #[error("invalid TraceLoom ingest key")]
     InvalidIngestKey,
     #[error("could not start the TraceLoom exporter")]
     ExporterStartup,
 }
 
-enum Item {
-    Envelope(Box<Envelope>),
-    Spans(SpanBatch),
+// The ring and retry loop only ever hold scrubbed JSON.
+struct Item {
+    kind: ReceiptKind,
+    body: Vec<u8>,
 }
 
 #[derive(Clone, Copy)]
@@ -98,8 +104,20 @@ pub struct TraceLoomClient {
 }
 
 impl TraceLoomClient {
-    pub fn new(config: ClientConfig) -> Result<Arc<Self>, ClientError> {
-        config.validate()?;
+    /// Disabled reporting creates neither a queue nor an exporter thread.
+    pub fn from_report_config(
+        cfg: Option<&ReportConfig>,
+        default_service: &str,
+    ) -> Result<Option<Arc<Self>>, ClientError> {
+        let Some(cfg) = cfg else {
+            return Ok(None);
+        };
+        ClientConfig::from_report_config(cfg, default_service)?
+            .map(Self::new)
+            .transpose()
+    }
+
+    fn with_queue(config: &ClientConfig) -> (Arc<Self>, Receiver<Option<Item>>) {
         let (ring, receiver) = BoundedRing::new(config.queue_capacity);
         let shared = Arc::new(Shared {
             ring,
@@ -114,13 +132,20 @@ impl TraceLoomClient {
         });
         let seed = u128::from_str_radix(&generate_event_id(), 16).unwrap_or_default();
         let client = Arc::new(Self {
-            shared: Arc::clone(&shared),
+            shared,
             service: config.service.clone(),
             release_sha: config.release_sha.clone(),
             id_prefix: (seed >> 64) as u64 ^ seed as u64,
             // Capture needs only an atomic counter after the client is initialized.
             next_id: AtomicU64::new(0),
         });
+        (client, receiver)
+    }
+
+    pub fn new(config: ClientConfig) -> Result<Arc<Self>, ClientError> {
+        config.validate()?;
+        let (client, receiver) = Self::with_queue(&config);
+        let shared = Arc::clone(&client.shared);
         let (ready, started) = mpsc::sync_channel(1);
         let _worker = thread::Builder::new()
             .name("traceloom-export".to_owned())
@@ -163,16 +188,22 @@ impl TraceLoomClient {
         if env.event_id.is_empty() {
             env.event_id = self.event_id();
         }
-        self.shared
-            .ring
-            .try_push(Some(Item::Envelope(Box::new(env))))
+        self.enqueue(ReceiptKind::Envelope, env.into_json())
     }
 
     pub fn capture_spans(&self, batch: SpanBatch) -> bool {
         if self.shared.closing.load(Ordering::Acquire) || !batch.fits_queue() {
             return false;
         }
-        self.shared.ring.try_push(Some(Item::Spans(batch)))
+        self.enqueue(ReceiptKind::Spans, batch.into_json())
+    }
+
+    fn enqueue(&self, kind: ReceiptKind, encoded: serde_json::Result<Vec<u8>>) -> bool {
+        encoded.is_ok_and(|body| self.shared.ring.try_push(Some(Item { kind, body })))
+    }
+
+    pub(crate) fn service(&self) -> &str {
+        &self.service
     }
 
     #[must_use]
@@ -340,19 +371,10 @@ impl Exporter {
     }
 
     async fn send(&self, shared: &Shared, item: Item) {
-        let (url, body, kind) = match item {
-            Item::Envelope(envelope) => (
-                &self.envelope_url,
-                envelope.into_json(),
-                ReceiptKind::Envelope,
-            ),
-            Item::Spans(batch) => (&self.spans_url, batch.into_json(), ReceiptKind::Spans),
-        };
-        let Ok(body) = body else {
-            shared
-                .dropped_transport_failed
-                .fetch_add(1, Ordering::Relaxed);
-            return;
+        let Item { kind, body } = item;
+        let url = match kind {
+            ReceiptKind::Envelope => &self.envelope_url,
+            ReceiptKind::Spans => &self.spans_url,
         };
         for attempt in 0..=self.max_retries {
             let mut retry_after = None;
@@ -442,8 +464,50 @@ async fn deduplicated(mut response: Response, kind: ReceiptKind) -> u64 {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::TraceLoomLayer;
+    use crate::{SpanLayerConfig, SpanRecord, TraceLoomLayer, TraceLoomSpanLayer};
+    use obs_kit_rs::report::{Reporter, SafeError, SafeSpan};
     use tracing_subscriber::prelude::*;
+
+    #[test]
+    fn ring_contains_only_redacted_bytes_without_an_exporter()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let config = ClientConfig::new(
+            Url::parse("https://collector.example.test")?,
+            Zeroizing::new("unused".to_owned()).into(),
+            "test",
+        );
+        let (client, mut queue) = TraceLoomClient::with_queue(&config);
+        let key = format!("tlk_{:016x}.{}", 17, "A".repeat(43));
+        let mut env = Envelope::new("test", "Example", format!("{key} user@example.test"));
+        env.tags
+            .insert("OBS_KEY_FILE".into(), "private-path".into());
+        assert!(client.capture_envelope(env));
+        let span = SpanRecord {
+            trace_id: format!("{:032x}", 1),
+            span_id: format!("{:016x}", 2),
+            parent_span_id: None,
+            name: key.clone(),
+            start_ns: 1,
+            end_ns: 2,
+            status: "ok".into(),
+            attributes: [("ingestKey".into(), "private-value".into())].into(),
+        };
+        assert!(client.capture_spans(SpanBatch::new("test", vec![span])));
+        for _ in 0..2 {
+            let item = queue.try_recv()?.ok_or("unexpected wake")?;
+            let raw = std::str::from_utf8(&item.body)?;
+            assert!(!raw.contains(&key) && !raw.contains("user@example.test"));
+            assert!(!raw.contains("private-"));
+            let body: serde_json::Value = serde_json::from_slice(&item.body)?;
+            match item.kind {
+                ReceiptKind::Envelope => assert_eq!(body["tags"]["OBS_KEY_FILE"], "[REDACTED]"),
+                ReceiptKind::Spans => {
+                    assert_eq!(body["spans"][0]["attributes"]["ingestKey"], "[REDACTED]")
+                }
+            }
+        }
+        Ok(())
+    }
 
     #[test]
     fn tracing_layer_skips_exporter_errors() -> Result<(), Box<dyn std::error::Error>> {
@@ -453,15 +517,25 @@ mod tests {
             "test",
         );
         let client = TraceLoomClient::new(config)?;
-        let subscriber =
-            tracing_subscriber::registry().with(TraceLoomLayer::new(Arc::clone(&client)));
+        let subscriber = tracing_subscriber::registry()
+            .with(TraceLoomLayer::new(Arc::clone(&client)))
+            .with(TraceLoomSpanLayer::from_client(
+                Arc::clone(&client),
+                SpanLayerConfig::default().with_ok_sample_rate(1.0),
+            ));
+        let span =
+            SafeSpan::try_from_ids(&format!("{:032x}", 1), &format!("{:016x}", 2), "send", 1, 2)?;
         tracing::subscriber::with_default(subscriber, || {
             let _guard = ExportGuard::enter();
             assert!(is_in_export());
+            assert!(!client.try_error(SafeError::new("Error", "export")));
+            assert!(!client.try_spans(&[span]));
+            let _span = tracing::info_span!("export").entered();
             tracing::error!("simulated error while exporting");
         });
         assert!(!is_in_export());
         assert_eq!(client.stats().enqueued, 0);
+        assert_eq!(client.stats().dropped_reentrant, 2);
         assert!(client.shutdown(Duration::from_secs(1)));
         Ok(())
     }

@@ -1,8 +1,10 @@
 //! Native JSON ingest payloads.
 
 use std::{
+    borrow::Cow,
     collections::BTreeMap,
     io,
+    sync::LazyLock,
     sync::atomic::{AtomicU64, Ordering},
     time::{SystemTime, UNIX_EPOCH},
 };
@@ -10,9 +12,12 @@ use std::{
 use obs_kit_rs::{
     problem::ProblemDetails,
     redact::{REDACTED_MARKER, is_sensitive_key, scrub_string},
+    report::{SafeError, SafeFrame},
     trace::{SpanId, TraceId},
 };
 use serde::Serialize;
+
+use crate::config::ingest_key_shape;
 
 pub const ENVELOPE_SCHEMA: &str = "traceloom-envelope/v1";
 pub const SPANS_SCHEMA: &str = "traceloom-spans/v1";
@@ -20,6 +25,7 @@ pub(crate) const MESSAGE_LIMIT: usize = 2048;
 const ENVELOPE_LIMIT: usize = 256 * 1024;
 const DEBUG_META_LIMIT: usize = 4096;
 const SPANS_LIMIT: usize = 512 * 1024;
+pub(crate) const MAX_SPANS: usize = 128;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize)]
 #[serde(rename_all = "lowercase")]
@@ -41,6 +47,19 @@ pub struct Frame {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub col: Option<u32>,
     pub in_app: bool,
+}
+
+impl From<&SafeFrame> for Frame {
+    fn from(frame: &SafeFrame) -> Self {
+        Self {
+            module: frame.module().to_owned(),
+            function: frame.function().to_owned(),
+            path: frame.path().to_owned(),
+            line: frame.line(),
+            col: frame.col(),
+            in_app: frame.in_app(),
+        }
+    }
 }
 
 #[derive(Clone, Debug, Serialize)]
@@ -116,7 +135,6 @@ impl Envelope {
                 || map.iter().any(|(k, v)| {
                     k.len() > DEBUG_META_LIMIT || v.len() > DEBUG_META_LIMIT || k.trim().is_empty()
                 })
-                || encode(map, DEBUG_META_LIMIT).is_err()
             {
                 return false;
             }
@@ -169,16 +187,32 @@ impl Envelope {
     }
 
     pub(crate) fn into_json(mut self) -> serde_json::Result<Vec<u8>> {
+        if let Some(map) = &self.debug_meta {
+            encode(map, DEBUG_META_LIMIT)?;
+        }
         scrub(&mut self.service, 64, true);
         scrub(&mut self.error_type, 128, true);
         scrub(&mut self.message, MESSAGE_LIMIT, false);
         if let Some(release) = &mut self.release_sha {
             scrub(release, 64, true);
         }
+        if let Some(problem) = self.problem.take() {
+            // Apply the same request-ID and nested field scrub as the reporting port.
+            self.problem = SafeError::new(&self.error_type, "")
+                .with_problem(problem)
+                .problem()
+                .cloned();
+        }
         for frame in &mut self.frames {
-            scrub(&mut frame.module, 256, true);
-            scrub(&mut frame.function, 256, true);
-            scrub(&mut frame.path, 2048, true);
+            // SafeFrame also reduces Unix and Windows home prefixes before truncation.
+            *frame = Frame::from(&SafeFrame::new(
+                scrub_ingest_keys(&frame.module),
+                scrub_ingest_keys(&frame.function),
+                scrub_ingest_keys(&frame.path),
+                frame.line,
+                frame.col,
+                frame.in_app,
+            ));
         }
         for crumb in &mut self.breadcrumbs {
             scrub(&mut crumb.category, 256, true);
@@ -197,7 +231,13 @@ impl Envelope {
             // Redaction can expand values. Check the actual wire representation too.
             encode(map, DEBUG_META_LIMIT)?;
         }
-        encode(&self, ENVELOPE_LIMIT)
+        let body = encode(&self, ENVELOPE_LIMIT)?;
+        // ProblemDetails has private fields. Refuse a credential embedded in
+        // an identifier or text the generic reporting scrubber didn't recognize.
+        if self.problem.is_some() && body.windows(64).any(ingest_key_shape) {
+            return Err(serde::ser::Error::custom("invalid problem metadata"));
+        }
+        Ok(body)
     }
 }
 
@@ -234,7 +274,7 @@ impl SpanBatch {
 
     pub(crate) fn fits_queue(&self) -> bool {
         self.schema == SPANS_SCHEMA
-            && (1..=128).contains(&self.spans.len())
+            && (1..=MAX_SPANS).contains(&self.spans.len())
             && self.spans.iter().all(|span| {
                 span.attributes.len() <= 32
                     && span.start_ns <= span.end_ns
@@ -293,12 +333,13 @@ fn map_bytes(map: &BTreeMap<String, String>) -> usize {
 
 fn safe_event_id(id: &str) -> bool {
     id.len() <= 64
+        && !ingest_key_shape(id.as_bytes())
         && id
             .bytes()
             .all(|b| b.is_ascii_alphanumeric() || b"._-".contains(&b))
 }
 
-fn timestamp_ns() -> u64 {
+pub(crate) fn timestamp_ns() -> u64 {
     let nanos = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .unwrap_or_default()
@@ -320,13 +361,13 @@ pub fn generate_event_id() -> String {
     )
 }
 
-fn scrub(value: &mut String, limit: usize, single_line: bool) {
+fn scrub_ingest_keys(value: &str) -> Cow<'_, str> {
     if value.len() > 65_536 {
-        *value = scrub_string(value, limit, single_line);
-        return;
+        // Leave oversized input to obs-kit's constant-time refusal.
+        return Cow::Borrowed(value);
     }
     let mut clean = String::new();
-    let mut rest = value.as_str();
+    let mut rest = value;
     for (idx, _) in value.match_indices("tlk_") {
         let prefix = value.len() - rest.len();
         if idx < prefix {
@@ -336,38 +377,34 @@ fn scrub(value: &mut String, limit: usize, single_line: bool) {
         let Some(token) = tail.as_bytes().get(..64) else {
             break;
         };
-        let id = &token[4..20];
-        let secret = &token[21..];
-        if token[20] == b'.'
-            && id
-                .iter()
-                .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(b))
-            && secret
-                .iter()
-                .all(|b| b.is_ascii_alphanumeric() || b"_-".contains(b))
-        {
+        if ingest_key_shape(token) {
             clean.push_str(&value[prefix..idx]);
             clean.push_str(REDACTED_MARKER);
             rest = &tail[64..];
         }
     }
-    let input = if clean.is_empty() {
-        value.as_str()
-    } else {
-        clean.push_str(rest);
-        &clean
-    };
-    *value = scrub_string(input, limit, single_line);
+    if clean.is_empty() {
+        return Cow::Borrowed(value);
+    }
+    clean.push_str(rest);
+    Cow::Owned(clean)
+}
+
+fn scrub(value: &mut String, limit: usize, single_line: bool) {
+    *value = scrub_string(&scrub_ingest_keys(value), limit, single_line);
 }
 
 fn scrub_map(map: &mut BTreeMap<String, String>, limit: usize) {
+    static EXTRA_KEYS: LazyLock<[String; 3]> =
+        LazyLock::new(|| ["OBS_KEY", "OBS_KEY_FILE", "ingestKey"].map(str::to_owned));
     for (mut key, mut value) in std::mem::take(map) {
-        if is_sensitive_key(&key, &[]) {
+        let sensitive = key.len() > 65_536 || is_sensitive_key(&key, EXTRA_KEYS.as_slice());
+        scrub(&mut key, 256, true);
+        if sensitive || is_sensitive_key(&key, EXTRA_KEYS.as_slice()) {
             value = REDACTED_MARKER.to_owned();
         } else {
             scrub(&mut value, limit, true);
         }
-        scrub(&mut key, 256, true);
         map.insert(key, value);
     }
 }
