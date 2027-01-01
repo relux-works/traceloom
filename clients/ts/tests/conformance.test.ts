@@ -128,6 +128,48 @@ test("CONF-005 default capacity bounds both adapters before the first drain", as
   }
 });
 
+test("both adapters read service, release and queue limits from prototype getters", async t => {
+  const { config, requests } = await loopback(t);
+  class Options {
+    get service() { return service; }
+    get releaseSha() { return "v3"; }
+    get queueCapacity() { return 16; }
+  }
+  class NodeConfig extends Options {
+    get endpoint() { return config.endpoint; }
+    get ingestKey() { return ingestKey; }
+    get allowInsecureHttpLoopback() { return true; }
+  }
+  class RelayConfig extends Options {
+    get origin() { return config.endpoint; }
+    get relayUrl() { return "/telemetry"; }
+    get headers() { return { "X-Client": "relay" }; }
+  }
+  for (const client of [createTraceLoomClient(new NodeConfig()), createBrowserRelayClient(new RelayConfig())]) {
+    const start = requests.length;
+    for (let i = 0; i < 17; i++) {
+      assert.equal(client.captureError("Queue", String(i)) !== null, i < 16);
+    }
+    assert.equal(client.stats().enqueued, 16);
+    assert.equal(client.stats().droppedQueueFull, 1);
+    assert.equal(await client.shutdown(5000), true);
+    assert.equal(requests.length - start, 16);
+    for (const [i, request] of requests.slice(start).entries()) {
+      if ("relayUrl" in client) {
+        assert.equal(request.url, "/telemetry");
+        assert.equal(request.headers["x-client"], "relay");
+        assert.ok(!request.headers.authorization);
+      } else {
+        checkPost(request, "envelope");
+      }
+      const envelope = JSON.parse(request.body);
+      assert.equal(envelope.service, service);
+      assert.equal(envelope.release_sha, "v3");
+      assert.equal(envelope.message, String(i));
+    }
+  }
+});
+
 for (const c of vectors.retry_cases) {
   test(c.id, () => {
     assert.equal(classifyHttpStatus(c.status), c.expected_action);
@@ -188,7 +230,7 @@ for (const c of vectors.ring_cases) {
       }
       case "rg003-reentrant-panic-guard-skips-nested-capture": {
         const client = createTraceLoomClient({ service, ingestKey, endpoint: "https://collector.example.test" });
-        const uninstall = installUncaughtExceptionMonitor(client);
+        const uninstall = installUncaughtExceptionMonitor(client, { detachedHandoff: false });
         t.after(uninstall);
         let calls = 0;
         t.mock.method(globalThis, "fetch", async () => {
@@ -302,12 +344,11 @@ test("collector URL and key validation, private credentials and redirect refusal
 
 test("monitor is opt-in, fatal, non-suppressing and removable", async t => {
   const { config, requests } = await loopback(t);
-  // Forward to the real collector while isolating the in-process queue path.
-  t.mock.method(globalThis, "fetch");
   const client = createTraceLoomClient(config);
+  const capture = t.mock.method(client, "captureError");
   const before = process.listenerCount("uncaughtException");
   const monitors = process.listenerCount("uncaughtExceptionMonitor");
-  const uninstall = installUncaughtExceptionMonitor(client);
+  const uninstall = installUncaughtExceptionMonitor(client, { detachedHandoff: false });
   t.after(uninstall);
   assert.equal(process.listenerCount("uncaughtException"), before);
   assert.equal(process.listenerCount("uncaughtExceptionMonitor"), monitors + 1);
@@ -318,6 +359,7 @@ test("monitor is opt-in, fatal, non-suppressing and removable", async t => {
   );
   uninstall();
   assert.equal(process.listenerCount("uncaughtExceptionMonitor"), monitors);
+  assert.deepEqual(capture.mock.calls[0].arguments[2], { level: "fatal" });
   assert.equal(client.stats().enqueued, 1);
   assert.equal(await client.shutdown(5000), true);
   assert.equal(requests.length, 1);
@@ -326,12 +368,17 @@ test("monitor is opt-in, fatal, non-suppressing and removable", async t => {
   assert.match(requests[0].body, /"timestamp_ns":\d{19},/);
 });
 
-test("uncaught exception exits 1 and hands the same fatal event to a detached sender", { timeout: 10000 }, async t => {
+async function checkFatalHandoff(t: TestContext, wrapFetch: boolean) {
   const { config, firstRequest } = await loopback(t);
   const sdk = new URL("../src/index.js", import.meta.url).href;
+  const message = wrapFetch ? "fatal_wrapped_fetch_canary" : "fatal_subprocess_canary";
   const source = `
     import { writeSync } from "node:fs";
     import { createTraceLoomClient, installUncaughtExceptionMonitor } from ${JSON.stringify(sdk)};
+    if (${wrapFetch}) {
+      const orig = globalThis.fetch;
+      globalThis.fetch = (input, init) => orig(input, init);
+    }
     const client = createTraceLoomClient({
       endpoint: process.env.COLLECTOR_URL, ingestKey: process.env.INGEST_KEY,
       service: "crash-test", allowInsecureHttpLoopback: true,
@@ -343,7 +390,7 @@ test("uncaught exception exits 1 and hands the same fatal event to a detached se
       return id;
     };
     installUncaughtExceptionMonitor(client);
-    throw new Error("fatal_subprocess_canary");
+    throw new Error(${JSON.stringify(message)});
   `;
   const child = spawn(process.execPath, ["--input-type=module", "-e", source], {
     env: { COLLECTOR_URL: config.endpoint, INGEST_KEY: ingestKey },
@@ -362,9 +409,14 @@ test("uncaught exception exits 1 and hands the same fatal event to a detached se
   const env = JSON.parse(request.body);
   assert.equal(env.event_id, capturedId);
   assert.equal(env.level, "fatal");
-  assert.equal(env.message, "fatal_subprocess_canary");
+  assert.equal(env.message, message);
   assert.equal(env.service, "crash-test");
-});
+}
+
+test("uncaught exception exits 1 and hands the same fatal event to a detached sender",
+  { timeout: 10000 }, t => checkFatalHandoff(t, false));
+test("wrapping global fetch after import preserves fatal handoff and exit code 1",
+  { timeout: 10000 }, t => checkFatalHandoff(t, true));
 
 test("u64, structural and encoded byte limits apply before enqueue", async t => {
   const { config, requests } = await loopback(t);

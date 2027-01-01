@@ -144,22 +144,15 @@ export function createQueuedClient(
   let closed = false;
   let capturing = false;
   let inExport = false;
-  let inFlightExports = 0;
 
-  // Keep the named await frame for engines with async stacks but no async storage.
-  async function traceloomExportTransport(item: Item): Promise<Response> {
-    inFlightExports++;
+  // Limit the synchronous guard to the call itself. Host async context
+  // handles later callbacks without blocking unrelated captures.
+  function startPost(item: Item): Promise<Response> {
+    inExport = true;
     try {
-      let pending: Promise<Response>;
-      inExport = true;
-      try {
-        pending = post(item.kind, item.body, AbortSignal.timeout(timeout));
-      } finally {
-        inExport = false;
-      }
-      return await pending;
+      return post(item.kind, item.body, AbortSignal.timeout(timeout));
     } finally {
-      inFlightExports--;
+      inExport = false;
     }
   }
 
@@ -167,7 +160,7 @@ export function createQueuedClient(
     for (let attempt = 0; ; attempt++) {
       let retryAfter: number | null = null;
       try {
-        const response = await traceloomExportTransport(item);
+        const response = await startPost(item);
         const action = classifyHttpStatus(response.status);
         if (action === "success") {
           counters.deduplicated += await deduplicated(response, item.kind);
@@ -212,18 +205,21 @@ export function createQueuedClient(
   }
 
   function enqueue(build: () => Item): boolean {
-    if (capturing || inExport || Boolean(inExportContext?.())
-      || (inFlightExports > 0 && Boolean(new Error().stack?.includes("traceloomExportTransport")))) {
+    if (capturing || inExport) {
       counters.droppedReentrant++;
-      return false;
-    }
-    if (closed) return false;
-    if (size === capacity) {
-      counters.droppedQueueFull++;
       return false;
     }
     capturing = true;
     try {
+      if (inExportContext?.()) {
+        counters.droppedReentrant++;
+        return false;
+      }
+      if (closed) return false;
+      if (size === capacity) {
+        counters.droppedQueueFull++;
+        return false;
+      }
       const item = build();
       if (closed) return false;
       ring[(head + size) % capacity] = item;

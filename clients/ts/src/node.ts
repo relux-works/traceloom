@@ -7,7 +7,6 @@ import { prepareEnvelope } from "./wire.js";
 
 export type { ClientStats, TraceLoomClient } from "./retry.js";
 
-const ORIGINAL_FETCH = globalThis.fetch;
 const FATAL_HANDOFF = Symbol("traceloom.fatalHandoff");
 const FATAL_HANDOFF_SENT = Symbol.for("traceloom.fatalHandoffSent");
 const MAX_CRASH_BYTES = 32 * 1024;
@@ -41,6 +40,8 @@ export interface NodeClientConfig extends ClientOptions {
   endpoint: string;
   ingestKey: string;
   allowInsecureHttpLoopback?: boolean;
+  /** In-process transport. Defaults to the global fetch at each attempt. */
+  fetch?: typeof globalThis.fetch;
 }
 
 function collectorOrigin(endpoint: string, allowLoopback: boolean): string {
@@ -62,15 +63,25 @@ function collectorOrigin(endpoint: string, allowLoopback: boolean): string {
 }
 
 export function createTraceLoomClient(config: NodeClientConfig): TraceLoomClient {
-  const { endpoint, ingestKey: key, allowInsecureHttpLoopback, ...options } = config;
-  const origin = collectorOrigin(endpoint, allowInsecureHttpLoopback === true);
+  const origin = collectorOrigin(config.endpoint, config.allowInsecureHttpLoopback === true);
+  const key = config.ingestKey;
   if (typeof key !== "string" || key.length !== 64 || !/^tlk_[0-9a-f]{16}\.[A-Za-z0-9_-]{43}$/.test(key)) {
     throw new TypeError("Invalid TraceLoom ingest key");
   }
+  const options: ClientOptions = {
+    service: config.service,
+    releaseSha: config.releaseSha,
+    queueCapacity: config.queueCapacity,
+    maxRetries: config.maxRetries,
+    baseBackoffMs: config.baseBackoffMs,
+    maxBackoffMs: config.maxBackoffMs,
+    requestTimeoutMs: config.requestTimeoutMs,
+  };
+  const transportFetch = config.fetch;
   // Async instrumentation of this fetch inherits the guard after its first await.
   const exporting = new AsyncLocalStorage<boolean>();
   const client = createQueuedClient(options, (kind, body, signal) => exporting.run(true, () =>
-    fetch(origin + "/v1/ingest/" + kind, {
+    (transportFetch ?? globalThis.fetch)(origin + "/v1/ingest/" + kind, {
       method: "POST",
       headers: { "Authorization": "Bearer " + key, "Content-Type": "application/json" },
       body,
@@ -84,7 +95,7 @@ export function createTraceLoomClient(config: NodeClientConfig): TraceLoomClient
     const eventId = client.captureError(errorType, message, fatal);
     // Only the main thread owns process termination. Share the latch across
     // clients and independently loaded copies of the SDK, even if spawn fails.
-    if (!eventId || globalThis.fetch !== ORIGINAL_FETCH || !isMainThread || Object.hasOwn(process, FATAL_HANDOFF_SENT)) {
+    if (!eventId || !isMainThread || Object.hasOwn(process, FATAL_HANDOFF_SENT)) {
       return;
     }
     Object.defineProperty(process, FATAL_HANDOFF_SENT, { value: true });
@@ -114,15 +125,24 @@ export function createTraceLoomClient(config: NodeClientConfig): TraceLoomClient
   return client;
 }
 
+export interface UncaughtExceptionMonitorOptions {
+  /** Defaults to true. Set to false for queue-only capture of simulated crashes. */
+  detachedHandoff?: boolean;
+}
+
 /**
  * Observe fatal exceptions without handling them or changing Node's exit code.
- * The queue may not drain before exit. With the original fetch, the first
- * admitted main-thread crash per process also gets one detached POST of at
- * most 32 KiB, with no retries or redirects and a timeout capped at 2 seconds.
+ * The queue may not drain before exit. By default the first admitted main-thread
+ * crash per process also gets one detached POST, independent of fetch wrappers
+ * or a custom client transport. Set detachedHandoff to false to use only the queue.
+ * The sender allows at most 32 KiB and 2 seconds, with no retries or redirects.
  * Delivery is best effort. A surviving process may export the same event ID
  * from its queue. Client stats and flush only track the in-process queue.
  */
-export function installUncaughtExceptionMonitor(client: Pick<TraceLoomClient, "captureError">): () => void {
+export function installUncaughtExceptionMonitor(
+  client: Pick<TraceLoomClient, "captureError">, options?: UncaughtExceptionMonitorOptions,
+): () => void {
+  const detachedHandoff = options?.detachedHandoff ?? true;
   let active = false;
   function monitor(error: Error): void {
     if (active) return;
@@ -130,7 +150,8 @@ export function installUncaughtExceptionMonitor(client: Pick<TraceLoomClient, "c
     try {
       const type = error?.name || "UncaughtException";
       const message = error?.message ?? String(error);
-      const handoff = (client as { [FATAL_HANDOFF]?: (type: string, message: string) => void })[FATAL_HANDOFF];
+      const handoff = detachedHandoff
+        && (client as { [FATAL_HANDOFF]?: (type: string, message: string) => void })[FATAL_HANDOFF];
       if (handoff) handoff(type, message);
       else client.captureError(type, message, { level: "fatal" });
     } catch {

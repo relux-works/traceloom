@@ -1,10 +1,14 @@
 import assert from "node:assert/strict";
+import { randomBytes } from "node:crypto";
 import { test } from "node:test";
-import { createBrowserRelayClient, installBrowserErrorHandlers } from "../src/browser.js";
+import {
+  TRACELOOM_INTERNAL_REQUEST, createBrowserRelayClient, installBrowserErrorHandlers, isTraceLoomRequest,
+} from "../src/browser.js";
+import { createTraceLoomClient } from "../src/index.js";
 import { createObsErrorBoundaryHandler } from "../src/react.js";
 import type { ObsErrorInfo } from "../src/react.js";
 import { CLIENT_RELEASE_SHA, CLIENT_SERVICE, createQueuedClient } from "../src/retry.js";
-import { ENVELOPE_SCHEMA } from "../src/wire.js";
+import { ENVELOPE_SCHEMA, SPANS_SCHEMA } from "../src/wire.js";
 import type { EnvelopeInput } from "../src/wire.js";
 
 const origin = "https://app.example.test";
@@ -13,33 +17,63 @@ const config = { origin, relayUrl, service: "web" };
 const traceId = "4bf92f3577b34da6a3ce929d0e0e4736";
 
 test("relative and absolute same-origin POST, credentials and immutable headers", async t => {
-  const calls: { url: string; init?: RequestInit }[] = [];
-  t.mock.method(globalThis, "fetch", async (url: unknown, init?: RequestInit) => {
-    calls.push({ url: String(url), init });
+  const calls: { url: string; init?: RequestInit; receiver: unknown }[] = [];
+  t.mock.method(globalThis, "fetch", async function (this: unknown, url: unknown, init?: RequestInit) {
+    calls.push({ url: String(url), init, receiver: this });
     return new Response(null, { status: 204 });
   });
   for (const url of [relayUrl, origin + relayUrl]) {
     const headers = new Headers({ "x-csrf-token": "app-csrf" });
     const client = createBrowserRelayClient({ ...config, relayUrl: url, headers });
+    assert.equal(client.relayUrl, origin + relayUrl);
+    assert.equal(Reflect.set(client, "relayUrl", "/other"), false);
     headers.set("Authorization", "Bearer tlk_forbidden");
     assert.ok(client.captureError("Render", "failed"));
     assert.equal(await client.shutdown(1000), true);
     assert.equal(client.stats().sent, 1);
   }
   assert.equal(calls.length, 2);
-  for (const { url, init } of calls) {
+  for (const { url, init, receiver } of calls) {
     assert.equal(url, origin + relayUrl);
-    assert.equal(init?.method, "POST");
-    assert.equal(init?.credentials, "same-origin");
-    assert.equal(init?.mode, "same-origin");
-    assert.equal(init?.redirect, "error");
-    assert.ok(init?.signal instanceof AbortSignal);
-    const headers = new Headers(init?.headers);
+    assert.ok(receiver === globalThis);
+    assert.ok(init);
+    assert.equal(isTraceLoomRequest(url, init), true);
+    assert.equal(Object.getOwnPropertyDescriptor(init, TRACELOOM_INTERNAL_REQUEST)?.enumerable, false);
+    assert.equal(isTraceLoomRequest(url, { ...init }), false);
+    assert.equal(init.method, "POST");
+    assert.equal(init.credentials, "same-origin");
+    assert.equal(init.mode, "same-origin");
+    assert.equal(init.redirect, "error");
+    assert.ok(init.signal instanceof AbortSignal);
+    const headers = new Headers(init.headers);
     assert.equal(headers.get("content-type"), "application/json");
     assert.equal(headers.get("x-csrf-token"), "app-csrf");
     assert.equal(headers.has("authorization"), false);
-    assert.equal(JSON.parse(String(init?.body)).schema, ENVELOPE_SCHEMA);
+    assert.equal(JSON.parse(String(init.body)).schema, ENVELOPE_SCHEMA);
   }
+});
+
+test("only an explicit internal request marker excludes fetch instrumentation", () => {
+  assert.equal(TRACELOOM_INTERNAL_REQUEST, Symbol.for("traceloom.internalRequest"));
+  const marked = { [TRACELOOM_INTERNAL_REQUEST]: true };
+  const throwing = { get [TRACELOOM_INTERNAL_REQUEST]() { throw new Error("unreadable"); } };
+  assert.equal(isTraceLoomRequest(origin + relayUrl, { method: "POST" }), false);
+  assert.equal(isTraceLoomRequest({ [TRACELOOM_INTERNAL_REQUEST]: 1 }), false);
+  assert.equal(isTraceLoomRequest(Object.create(marked)), false);
+  assert.equal(isTraceLoomRequest(null, throwing), false);
+  assert.equal(isTraceLoomRequest(marked, throwing), true);
+  assert.equal(isTraceLoomRequest(throwing, marked), true);
+});
+
+test("missing fetch settles as a transport failure without adopting a later wrapper", async t => {
+  const original = globalThis.fetch;
+  t.after(() => { globalThis.fetch = original; });
+  Reflect.set(globalThis, "fetch", undefined);
+  const client = createBrowserRelayClient({ ...config, maxRetries: 0 });
+  globalThis.fetch = async () => new Response(null, { status: 202 });
+  assert.ok(client.captureError("Error", "no transport"));
+  assert.equal(await client.shutdown(1000), true);
+  assert.equal(client.stats().droppedTransportFailed, 1);
 });
 
 test("cross-origin, non-HTTP, ambiguous and credential-bearing URLs are refused", () => {
@@ -67,8 +101,23 @@ test("refuse key properties, names and values anywhere in relay config", () => {
   }
 });
 
+test("relay credential checks cover inherited properties and tolerate cycles", () => {
+  class Relay {
+    get origin() { return origin; }
+    get relayUrl() { return relayUrl; }
+    get self() { return this; }
+  }
+  class WithKey extends Relay { get ingestKey() { return undefined; } }
+  class WithHeader extends Relay { get headers() { return { "X-TraceLoom-Key": "forbidden" }; } }
+  class WithValue extends Relay { get other() { return "tlk_forbidden"; } }
+  assert.doesNotThrow(() => createBrowserRelayClient(new Relay()));
+  for (const input of [new WithKey(), new WithHeader(), new WithValue()]) {
+    assert.throws(() => createBrowserRelayClient(input), /credentials are forbidden/);
+  }
+});
+
 test("relay retries are byte-stable, re-entrant capture is dropped and permanent errors settle", async t => {
-  const client = createBrowserRelayClient({ ...config, maxBackoffMs: 40, baseBackoffMs: 1 });
+  t.mock.method(process, "getBuiltinModule", () => undefined);
   const bodies: string[] = [];
   const times: number[] = [];
   t.mock.method(globalThis, "fetch", async (_url: unknown, init?: RequestInit) => {
@@ -81,6 +130,7 @@ test("relay retries are byte-stable, re-entrant capture is dropped and permanent
     if (bodies.length === 2) return new Response('{"deduplicated":true}', { status: 202 });
     return new Response(null, { status: 400 });
   });
+  const client = createBrowserRelayClient({ ...config, maxBackoffMs: 40, baseBackoffMs: 1 });
   const id = client.captureError("Error", "retry me");
   client.captureError("BadRequest", "permanent");
   assert.equal(await client.flush(2000), true);
@@ -95,51 +145,141 @@ test("relay retries are byte-stable, re-entrant capture is dropped and permanent
   assert.equal(await client.shutdown(0), true);
 });
 
-test("a relay fetch completion cannot enqueue its own error", async t => {
-  const client = createBrowserRelayClient(config);
-  let calls = 0;
-  t.mock.method(globalThis, "fetch", async () => {
-    await Promise.resolve();
-    if (++calls === 1) client.captureError("AsyncHook", "nested");
+test("host async storage drops a relay hook after await but admits unrelated captures", async t => {
+  let release!: () => void;
+  const pending = new Promise<void>(resolve => { release = resolve; });
+  const messages: string[] = [];
+  t.mock.method(globalThis, "fetch", async (_url: unknown, init?: RequestInit) => {
+    messages.push(JSON.parse(String(init?.body)).message);
+    if (messages.length === 1) {
+      await pending;
+      client.captureError("HookAfterAwait", "drop");
+    }
     return new Response(null, { status: 202 });
   });
+  const client = createBrowserRelayClient(config);
   assert.ok(client.captureError("Error", "first"));
+  await Promise.resolve();
+  assert.deepEqual(messages, ["first"]);
+  assert.ok(client.captureError("Unrelated", "ok"));
+  release();
   assert.equal(await client.flush(1000), true);
-  assert.equal(calls, 1);
-  assert.equal(client.stats().sent, 1);
+  assert.deepEqual(messages, ["first", "ok"]);
+  assert.equal(client.stats().sent, 2);
   assert.equal(client.stats().droppedReentrant, 1);
   assert.equal(await client.shutdown(1000), true);
 });
 
-for (const adapter of ["browser relay", "queue without async storage"]) {
-  test(adapter + " admits unrelated captures but drops the hook after await", async () => {
+for (const mode of ["client before wrapper", "explicit raw fetch", "marker check"]) {
+  test(mode + " excludes relay POSTs from promise and timer hooks without async storage", async t => {
+    t.mock.method(process, "getBuiltinModule", () => undefined);
+    const original = globalThis.fetch;
+    t.after(() => { globalThis.fetch = original; });
     let release!: () => void;
     const pending = new Promise<void>(resolve => { release = resolve; });
-    const messages: string[] = [];
-    async function hook(body: string): Promise<Response> {
-      messages.push(JSON.parse(body).message);
-      if (messages.length === 1) {
-        await pending;
-        client.captureError("HookAfterAwait", "drop");
+    const posts: string[] = [];
+    const observed: string[] = [];
+    const reports: Promise<string | null>[] = [];
+    let skipped = 0;
+    const rawFetch: typeof globalThis.fetch = async (input, init) => {
+      if (String(input) === origin + relayUrl) {
+        posts.push(JSON.parse(String(init?.body)).error_type);
+        if (posts.length === 1) await pending;
       }
       return new Response(null, { status: 202 });
-    }
-    const client = adapter === "browser relay"
-      ? createBrowserRelayClient({ ...config, fetch: (_url: unknown, init?: RequestInit) => hook(String(init?.body)) })
-      : createQueuedClient(config, (_kind, body) => hook(body));
-    assert.ok(client.captureError("Error", "first"));
-    await Promise.resolve(); // Let the queued drain enter fetch.
-    assert.deepEqual(messages, ["first"]);
-    assert.ok(client.captureError("Unrelated", "ok"));
-    assert.equal(client.stats().enqueued, 2);
+    };
+    const wrappedFetch: typeof globalThis.fetch = (input, init) => {
+      if (mode === "marker check" && isTraceLoomRequest(input, init)) {
+        skipped++;
+        return rawFetch(input, init);
+      }
+      observed.push(String(input));
+      const response = rawFetch(input, init);
+      reports.push(response.then(() => client.captureError("ThenHook", String(input))));
+      reports.push(new Promise(resolve => {
+        setTimeout(() => resolve(client.captureError("TimerHook", String(input))), 0);
+      }));
+      return response;
+    };
+    globalThis.fetch = mode === "client before wrapper" ? rawFetch : wrappedFetch;
+    const client = createBrowserRelayClient(mode === "explicit raw fetch" ? { ...config, fetch: rawFetch } : config);
+    globalThis.fetch = wrappedFetch;
+
+    assert.ok(client.captureError("Initial", "first"));
+    await Promise.resolve();
+    assert.deepEqual(posts, ["Initial"]);
+    assert.deepEqual(observed, []);
+    const appUrl = origin + "/app";
+    await globalThis.fetch(appUrl);
+    assert.equal(reports.length, 2);
+    assert.ok((await Promise.all(reports)).every(Boolean));
+    assert.equal(client.stats().enqueued, 3);
+    assert.deepEqual(posts, ["Initial"]);
     release();
-    assert.equal(await client.flush(1000), true);
-    assert.deepEqual(messages, ["first", "ok"]);
-    assert.equal(client.stats().droppedReentrant, 1);
-    assert.equal(client.stats().sent, 2);
     assert.equal(await client.shutdown(1000), true);
+    assert.deepEqual(observed, [appUrl]);
+    assert.deepEqual(posts, ["Initial", "ThenHook", "TimerHook"]);
+    assert.equal(skipped, mode === "marker check" ? 3 : 0);
+    assert.equal(client.stats().sent, 3);
+    assert.equal(client.stats().droppedReentrant, 0);
   });
 }
+
+test("throwing host context lookup cannot escape any capture method", async () => {
+  let broken = true;
+  const client = createQueuedClient(config, async () => new Response(null, { status: 202 }), () => {
+    if (broken) throw new Error("context unavailable");
+    return false;
+  });
+  assert.equal(client.captureError("Error", "first"), null);
+  assert.equal(client.captureEnvelope({ error_type: "Error", message: "second" }), false);
+  assert.equal(client.captureSpans({
+    schema: SPANS_SCHEMA, service: config.service,
+    spans: [{ trace_id: traceId, span_id: "00f067aa0ba902b7", name: "load", start_ns: 1, end_ns: 2, status: "ok" }],
+  }), false);
+  broken = false;
+  assert.ok(client.captureError("Error", "recovered"));
+  assert.equal(await client.shutdown(1000), true);
+  assert.equal(client.stats().sent, 1);
+});
+
+test("structured and throwing stack formatters cannot disrupt pending Node or browser exports", async t => {
+  t.mock.method(process, "getBuiltinModule", () => undefined);
+  const original = Error.prepareStackTrace;
+  t.after(() => { Error.prepareStackTrace = original; });
+  let release!: () => void;
+  const pending = new Promise<void>(resolve => { release = resolve; });
+  let calls = 0;
+  const transport = async () => {
+    calls++;
+    await pending;
+    return new Response(null, { status: 202 });
+  };
+  const clients = [
+    createBrowserRelayClient({ ...config, fetch: transport }),
+    createTraceLoomClient({
+      service: "node", endpoint: "https://collector.example.test", fetch: transport,
+      ingestKey: "tlk_" + randomBytes(8).toString("hex") + "." + randomBytes(32).toString("base64url"),
+    }),
+  ];
+  for (const client of clients) assert.ok(client.captureError("First", "pending"));
+  await Promise.resolve();
+  assert.equal(calls, 2);
+  try {
+    Error.prepareStackTrace = () => ({ structured: true });
+    for (const client of clients) assert.ok(client.captureError("Structured", "unrelated"));
+    Error.prepareStackTrace = () => { throw new Error("boom"); };
+    for (const client of clients) assert.ok(client.captureError("Throwing", "unrelated"));
+  } finally {
+    Error.prepareStackTrace = original;
+    release();
+  }
+  for (const client of clients) {
+    assert.equal(await client.shutdown(1000), true);
+    assert.equal(client.stats().sent, 3);
+    assert.equal(client.stats().droppedReentrant, 0);
+  }
+});
 
 test("flush and shutdown count in-flight work and honor independent deadlines", async t => {
   let release!: () => void;

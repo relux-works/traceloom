@@ -4,9 +4,44 @@ Use `traceloom-ts` for direct Node ingestion. In the browser, use
 `traceloom-ts/browser` with a same-origin application relay. Keep the ingest
 key on the server.
 
-Without host async storage, the relay detects awaited fetch hooks through
-the named `traceloomExportTransport` frame. This fallback requires async
-stack traces and a bundler that preserves the function name.
+## Browser fetch instrumentation
+
+Choose one of these ways to keep relay POSTs out of your fetch reports.
+
+- Call `createBrowserRelayClient(config)` before wrapping `window.fetch`.
+  The client keeps the fetch function it sees at creation.
+- Pass an unwrapped function as `config.fetch` if instrumentation is already installed.
+- In an existing wrapper, check `isTraceLoomRequest(input, init)` from
+  `traceloom-ts/browser` before cloning the arguments or scheduling any reports.
+
+```ts
+import { isTraceLoomRequest } from "traceloom-ts/browser";
+
+const rawFetch = window.fetch.bind(window);
+window.fetch = async (input, init) => {
+  if (isTraceLoomRequest(input, init)) return rawFetch(input, init);
+  const response = await rawFetch(input, init);
+  // Report the application request here.
+  return response;
+};
+```
+
+The helper checks for the non-enumerable `TRACELOOM_INTERNAL_REQUEST` symbol
+on either argument. An ordinary request to the same URL stays eligible for
+instrumentation. The resolved URL is available as `client.relayUrl`.
+
+The client drops synchronous re-entry and uses host async storage when
+available. Without async storage, a wrapper that observes a relay POST can
+cause a feedback loop by reporting it from a promise callback or timer.
+Unrelated captures remain eligible while a POST is pending.
+
+## Node fatal exceptions
+
+`installUncaughtExceptionMonitor(client)` enables a best-effort detached
+POST for the first admitted main-thread crash, even when global fetch is
+wrapped. The sender uses the queued event ID and its own transport. Pass
+`{ detachedHandoff: false }` as the second argument for queue-only capture
+when simulating a crash in a process that stays alive.
 
 ## Compatibility with obs-kit-ts@7b25d49
 
