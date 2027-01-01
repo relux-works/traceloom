@@ -298,6 +298,60 @@ async fn capacity_two_evicts_only_the_unclaimed_row() -> Test {
     Ok(())
 }
 
+#[cfg(unix)]
+#[tokio::test]
+async fn overlapping_open_preserves_live_claim_and_restart_recovers_abandoned_claim() -> Test {
+    let dir = tempfile::tempdir()?;
+    let mut cfg = config(&dir)?;
+    cfg.max_outbox_rows_per_product = 2;
+    let store1 = Store::open(cfg.clone()).await?;
+    let (p, s) = provision(&store1, "demo").await?;
+    store1.put_webhook(&p, hook(), 0).await?;
+    ingest(&store1, &s, "a", "First", 1).await?;
+    ingest(&store1, &s, "b", "Second", 2).await?;
+    let rows = store1.due_outbox(2, 10).await?;
+    assert_eq!(rows.len(), 2);
+    let (a, b) = (&rows[0], &rows[1]);
+    let gate = store1
+        .begin_outbox_delivery(a, 2)
+        .await?
+        .ok_or("missing claim for A")?;
+    assert!(matches!(
+        Store::open(cfg.clone()).await,
+        Err(CoreError::Overloaded)
+    ));
+
+    let third = ingest(&store1, &s, "c", "Third", 3).await?;
+    let due = store1.due_outbox(3, 10).await?;
+    assert_eq!(due.len(), 1);
+    let c = &due[0];
+    assert_eq!(
+        c.notification_id,
+        compute_notification_id_v1("demo", &third.issue_id, 1)
+    );
+    assert_eq!(store1.metrics().outbox_dropped_total, 1);
+    store1.finish_outbox(a.id, Delivered, 3).await?;
+    drop(gate);
+    assert_eq!(store1.metrics().outbox_delivered_total, 1);
+    assert!(store1.begin_outbox_delivery(b, 3).await?.is_none());
+
+    // Leave C claimed without settling it, then reopen while store1 is still in scope.
+    let abandoned = store1
+        .begin_outbox_delivery(c, 3)
+        .await?
+        .ok_or("missing claim for C")?;
+    drop(abandoned);
+    assert!(store1.due_outbox(3, 10).await?.is_empty());
+    store1.shutdown().await?;
+    let store2 = Store::open(cfg).await?;
+    let recovered = store2.due_outbox(4, 10).await?;
+    assert_eq!(recovered.len(), 1);
+    assert_eq!(recovered[0].id, c.id);
+    assert_eq!(recovered[0].notification_id, c.notification_id);
+    store2.shutdown().await?;
+    Ok(())
+}
+
 #[tokio::test]
 async fn full_claimed_capacity_drops_new_row_without_charging_budget() -> Test {
     let dir = tempfile::tempdir()?;

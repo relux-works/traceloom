@@ -59,6 +59,11 @@ struct Command {
 
 type WebhookGates = Arc<Mutex<HashMap<String, Weak<AsyncMutex<()>>>>>;
 
+struct WriterJoin {
+    handle: thread::JoinHandle<Status>,
+    stop: watch::Sender<Option<Status>>,
+}
+
 #[derive(Clone)]
 pub(crate) struct Writer {
     webhook_gates: WebhookGates,
@@ -67,6 +72,7 @@ pub(crate) struct Writer {
     cap: usize,
     counters: Arc<Counters>,
     thread: thread::Thread,
+    join: Arc<Mutex<Option<WriterJoin>>>,
     stopped: watch::Receiver<Option<Status>>,
 }
 
@@ -133,6 +139,15 @@ impl Writer {
     pub async fn shutdown(&self) -> Status {
         drop(self.sender.lock().map_err(|_| Overloaded)?.take());
         self.thread.unpark();
+        // Only one caller starts the join. It continues even if that caller is
+        // cancelled, and every clone observes the same result after thread exit.
+        let join = self.join.lock().map_err(|_| Overloaded)?.take();
+        if let Some(WriterJoin { handle, stop }) = join {
+            tokio::task::spawn_blocking(move || {
+                let result = handle.join().unwrap_or(Err(Overloaded));
+                let _ = stop.send(Some(result));
+            });
+        }
         let mut closed = self.stopped.clone();
         let result = *closed
             .wait_for(Option::is_some)
@@ -147,6 +162,7 @@ pub fn start(
     config: StoreConfig,
     readers: Readers,
     counters: Arc<Counters>,
+    lock: schema::DirLock,
 ) -> Result<Writer, CoreError> {
     counters.sizes(&db).map_err(|e| counters.error(e.into()))?;
     let (tx, mut rx) = mpsc::channel(config.max_queue_items);
@@ -165,7 +181,8 @@ pub fn start(
                     maintain(&db, &config, &stats, true).map_err(|e| stats.error(e))
                 });
             drop(db);
-            let _ = stop.send(Some(result));
+            drop(lock);
+            result
         })
         .map_err(|_| Overloaded)?;
     Ok(Writer {
@@ -175,6 +192,7 @@ pub fn start(
         cap,
         counters,
         thread: handle.thread().clone(),
+        join: Arc::new(Mutex::new(Some(WriterJoin { handle, stop }))),
         stopped,
     })
 }
@@ -290,7 +308,7 @@ fn maintain(db: &Connection, c: &StoreConfig, stats: &Counters, full: bool) -> D
         }
         wal_size(c, stats);
     }
-    schema::permissions(&c.data_dir, false)?;
+    schema::permissions(&c.data_dir)?;
     if full {
         stats.sizes(db)?;
     }
@@ -1305,6 +1323,7 @@ mod tests {
             cap,
             counters: Arc::default(),
             thread: thread::current(),
+            join: Arc::default(),
             stopped,
         };
         (writer, rx)
@@ -1376,7 +1395,7 @@ mod tests {
             wal_checkpoint_threshold_bytes: 1,
             ..StoreConfig::default()
         };
-        let (db, readers) = schema::open(&cfg).map_err(|_| "open")?;
+        let (db, readers, _lock) = schema::open(&cfg).map_err(|_| "open")?;
         let stats = Counters::default();
         db.busy_timeout(Duration::ZERO)?;
         readers[0].execute_batch("BEGIN; SELECT count(*) FROM products;")?;

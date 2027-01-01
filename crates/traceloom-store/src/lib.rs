@@ -67,9 +67,9 @@ impl Store {
         };
         tokio::task::spawn_blocking(move || {
             let counters = Arc::new(Counters::default());
-            let (db, pool) = schema::open(&config).map_err(|e| counters.error(e))?;
+            let (db, pool, lock) = schema::open(&config).map_err(|e| counters.error(e))?;
             let readers = Arc::new(RwLock::new(Some(pool.map(Mutex::new))));
-            let writer = writer::start(db, config, readers.clone(), counters.clone())?;
+            let writer = writer::start(db, config, readers.clone(), counters.clone(), lock)?;
             Ok(Self {
                 writer,
                 readers,
@@ -90,7 +90,7 @@ impl Store {
         self.writer.maintenance().await
     }
 
-    /// Stop admission across all clones and wait for queued commits and close.
+    /// Stop admission across all clones and join the writer after it releases the directory.
     pub async fn shutdown(&self) -> Result<(), CoreError> {
         self.writer.shutdown().await
     }

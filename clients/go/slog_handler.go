@@ -13,6 +13,7 @@ type SlogHandlerOptions struct {
 
 type captureKey struct{ client *Client }
 type forwardKey struct{ client *Client }
+type inForwardKey struct{}
 
 type slogHandler struct {
 	client *Client
@@ -38,18 +39,21 @@ func (h *slogHandler) Enabled(ctx context.Context, level slog.Level) bool {
 }
 
 func (h *slogHandler) Handle(ctx context.Context, r slog.Record) error {
+	if ctx == nil {
+		ctx = context.Background()
+	}
 	key := captureKey{h.client}
 	forward := forwardKey{h.client}
 	active := ctx.Value(forward) != nil
-	// A downstream LogValuer may log again with a fresh context, even
-	// below the capture threshold. Never forward it back into the handler.
+	// A distinct client can receive the forwarded context. A downstream
+	// callback that logs with a fresh context has lost all forwarding markers.
 	const downstream = "(*slogHandler).forward"
 	origin := callingFrame("resolveAttr", "(*Client).export", downstream)
-	if origin == downstream {
+	if origin == downstream && ctx.Value(inForwardKey{}) == nil {
 		active = true
 	}
 	if h.client != nil && r.Level >= h.level.Level() {
-		if active || ctx.Value(key) != nil || origin != "" {
+		if active || ctx.Value(key) != nil || origin == "resolveAttr" || origin == "(*Client).export" {
 			h.client.droppedReentrant.Add(1)
 		} else {
 			h.capture(r)
@@ -59,7 +63,9 @@ func (h *slogHandler) Handle(ctx context.Context, r slog.Record) error {
 		return nil
 	}
 	ctx = context.WithValue(ctx, key, true)
-	return h.forward(context.WithValue(ctx, forward, true), r)
+	ctx = context.WithValue(ctx, forward, true)
+	ctx = context.WithValue(ctx, inForwardKey{}, true)
+	return h.forward(ctx, r)
 }
 
 func (h *slogHandler) forward(ctx context.Context, r slog.Record) error {
