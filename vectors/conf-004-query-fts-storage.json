@@ -137,5 +137,49 @@
       "expect_ok": false,
       "expected_code": "INVALID_QUERY"
     }
+  ],
+  "quota_admission_cases": [
+    {
+      "id": "qa001-rate-limited-events",
+      "trigger": "event_rate_exhausted",
+      "expected_status": 429,
+      "expected_code": "RATE_LIMITED",
+      "requires_retry_after": true
+    },
+    {
+      "id": "qa002-rate-limited-bytes",
+      "trigger": "byte_rate_exhausted",
+      "expected_status": 429,
+      "expected_code": "RATE_LIMITED",
+      "requires_retry_after": true
+    },
+    {
+      "id": "qa003-dedup-quota-saturated",
+      "trigger": "event_dedup_quota_saturated",
+      "expected_status": 429,
+      "expected_code": "DEDUP_QUOTA_EXCEEDED",
+      "requires_retry_after": false
+    },
+    {
+      "id": "qa004-body-semaphore-saturated",
+      "trigger": "global_body_semaphore_full",
+      "expected_status": 503,
+      "expected_code": "OVERLOADED",
+      "requires_retry_after": true
+    },
+    {
+      "id": "qa005-writer-queue-saturated",
+      "trigger": "writer_queue_bytes_full",
+      "expected_status": 503,
+      "expected_code": "OVERLOADED",
+      "requires_retry_after": true
+    },
+    {
+      "id": "qa006-disk-reserve-breached",
+      "trigger": "disk_free_below_reserve",
+      "expected_status": 507,
+      "expected_code": "INSUFFICIENT_STORAGE",
+      "requires_retry_after": false
+    }
   ]
 }
