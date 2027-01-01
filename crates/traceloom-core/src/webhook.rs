@@ -63,8 +63,13 @@ pub fn is_ip_allowed(ip: IpAddr, allow_loopback: bool) -> bool {
                     && allowed_v4(Ipv4Addr::new(b[6], b[7], b[9], b[10]), allow_loopback)
             }
         }
-        [0xfc00..=0xfdff | 0xfe80..=0xfebf | 0xff00..=0xffff, ..]
-        | [0x2001, 0xdb8, ..]
+        // Translated, tunnel and special-use destinations stay blocked even
+        // when the operator has opted into direct loopback delivery.
+        [0, 0, 0, 0, 0xffff, 0, ..]
+        | [0x2002, ..]
+        | [0x2001, 0x0000..=0x01ff | 0xdb8, ..]
+        | [0xfec0..=0xfeff, ..]
+        | [0xfc00..=0xfdff | 0xfe80..=0xfebf | 0xff00..=0xffff, ..]
         | [0x100, 0, 0, 0, ..] => false,
         _ => true,
     }

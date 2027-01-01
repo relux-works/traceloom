@@ -12,6 +12,7 @@ type SlogHandlerOptions struct {
 }
 
 type captureKey struct{ client *Client }
+type forwardKey struct{ client *Client }
 
 type slogHandler struct {
 	client *Client
@@ -37,44 +38,59 @@ func (h *slogHandler) Enabled(ctx context.Context, level slog.Level) bool {
 }
 
 func (h *slogHandler) Handle(ctx context.Context, r slog.Record) error {
-	if h.client != nil {
-		key := captureKey{h.client}
-		if ctx.Value(key) != nil {
-			h.client.droppedReentrant.Add(1)
-			return nil
-		}
-		ctx = context.WithValue(ctx, key, true)
-	}
+	key := captureKey{h.client}
+	forward := forwardKey{h.client}
+	active := ctx.Value(forward) != nil
 	if h.client != nil && r.Level >= h.level.Level() {
-		fields := h.fields.clone()
-		r.Attrs(func(attr slog.Attr) bool {
-			fields.add(h.group, attr, 0)
-			return true
-		})
-		env := Envelope{
-			Level:     logLevel(r.Level),
-			Message:   r.Message,
-			ErrorType: fields.errorType,
-			TraceID:   fields.traceID,
-			SpanID:    fields.spanID,
-			Tags:      fields.tags,
+		// LogValuer and custom transports can log with a fresh context.
+		// A downstream handler may resolve the same LogValuer again.
+		const downstream = "(*slogHandler).forward"
+		origin := callingFrame("resolveAttr", "(*Client).export", downstream)
+		if origin == downstream && ctx == context.Background() {
+			active = true
 		}
-		if env.ErrorType == "" {
-			env.ErrorType = "SlogError"
+		if active || ctx.Value(key) != nil || (origin != "" && origin != downstream) {
+			h.client.droppedReentrant.Add(1)
+		} else {
+			h.capture(r)
 		}
-		if !r.Time.IsZero() {
-			env.TimestampNS = uint64(max(0, r.Time.UnixNano()))
-		}
-		if r.PC != 0 {
-			f, _ := runtime.CallersFrames([]uintptr{r.PC}).Next()
-			env.Frames = []Frame{sourceFrame(f)}
-		}
-		h.client.CaptureEnvelope(env)
 	}
-	if h.next != nil {
-		return h.next.Handle(ctx, r)
+	if h.next == nil || active {
+		return nil
 	}
-	return nil
+	ctx = context.WithValue(ctx, key, true)
+	return h.forward(context.WithValue(ctx, forward, true), r)
+}
+
+func (h *slogHandler) forward(ctx context.Context, r slog.Record) error {
+	return h.next.Handle(ctx, r)
+}
+
+func (h *slogHandler) capture(r slog.Record) {
+	fields := h.fields.clone()
+	r.Attrs(func(attr slog.Attr) bool {
+		fields.add(h.group, attr, 0)
+		return true
+	})
+	env := Envelope{
+		Level:     logLevel(r.Level),
+		Message:   r.Message,
+		ErrorType: fields.errorType,
+		TraceID:   fields.traceID,
+		SpanID:    fields.spanID,
+		Tags:      fields.tags,
+	}
+	if env.ErrorType == "" {
+		env.ErrorType = "SlogError"
+	}
+	if !r.Time.IsZero() {
+		env.TimestampNS = uint64(max(0, r.Time.UnixNano()))
+	}
+	if r.PC != 0 {
+		f, _ := runtime.CallersFrames([]uintptr{r.PC}).Next()
+		env.Frames = []Frame{sourceFrame(f)}
+	}
+	h.client.CaptureEnvelope(env)
 }
 
 func (h *slogHandler) WithAttrs(attrs []slog.Attr) slog.Handler {
@@ -137,11 +153,30 @@ func groupPrefix(prefix, key string) string {
 	return prefix + key + "."
 }
 
+func resolveAttr(attr slog.Attr, sensitive bool) (value slog.Value) {
+	if attr.Value.Kind() != slog.KindLogValuer && attr.Value.Kind() != slog.KindAny {
+		return attr.Value
+	}
+	value = slog.StringValue(redacted)
+	if callingFrame("resolveAttr") != "" {
+		return value
+	}
+	defer func() { _ = recover() }()
+	v := attr.Value.Resolve()
+	// KindAny.String may invoke an application Stringer as well.
+	if v.Kind() == slog.KindAny && !sensitive {
+		return slog.StringValue(v.String())
+	}
+	return v
+}
+
 func (f *logFields) add(prefix string, attr slog.Attr, depth int) {
 	if depth >= 16 || len(attr.Key) > 256 {
 		return
 	}
-	v := attr.Value.Resolve()
+	key := prefix + attr.Key
+	sensitive := sensitiveKey(key)
+	v := resolveAttr(attr, sensitive)
 	if v.Kind() == slog.KindGroup {
 		group := groupPrefix(prefix, attr.Key)
 		for _, nested := range v.Group() {
@@ -152,9 +187,8 @@ func (f *logFields) add(prefix string, attr slog.Attr, depth int) {
 	if attr.Key == "" || len(prefix)+len(attr.Key) > 256 {
 		return
 	}
-	key := prefix + attr.Key
 	value := redacted
-	if !sensitiveKey(key) {
+	if !sensitive {
 		value = v.String()
 		if len(value) > 4096 {
 			value = "[REDACTED_OVERSIZED]"

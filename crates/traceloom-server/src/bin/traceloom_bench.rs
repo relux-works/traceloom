@@ -31,7 +31,7 @@ use tokio::{
 };
 use traceloom_core::envelope::MAX_ENVELOPE_BYTES;
 use traceloom_rs::{ClientConfig, TraceLoomClient};
-use traceloom_server::{AppState, ServerConfig, router};
+use traceloom_server::{AppState, ServerConfig, guarded_listener, router};
 use traceloom_store::{Store, StoreMetrics};
 
 type Result<T> = std::result::Result<T, Box<dyn std::error::Error + Send + Sync>>;
@@ -84,7 +84,7 @@ impl Server {
         let store = state.store().clone();
         let (stop, shutdown) = oneshot::channel();
         let task = tokio::spawn(async move {
-            axum::serve(listener, router(state))
+            axum::serve(guarded_listener(listener), router(state))
                 .with_graceful_shutdown(async move {
                     let _ = shutdown.await;
                 })

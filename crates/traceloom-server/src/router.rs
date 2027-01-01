@@ -105,6 +105,17 @@ async fn admit_sdk_body(
     request: Request,
     next: Next,
 ) -> Response {
+    let encoding = single(
+        request.headers(),
+        "content-encoding",
+        CoreError::UnsupportedContentEncoding,
+    );
+    if !encoding.is_ok_and(|value| value.is_none_or(|s| s.eq_ignore_ascii_case("identity"))) {
+        let mut response = problem(&ctx, CoreError::UnsupportedContentEncoding);
+        close(&mut response);
+        Input::new(request).drain().await;
+        return response;
+    }
     if matches!(
         *request.method(),
         Method::GET | Method::HEAD | Method::OPTIONS
@@ -140,7 +151,14 @@ async fn check_host(
         Input::new(request).drain().await;
         return response;
     }
-    next.run(request).await
+    // The listener delegates transfer coding entirely to Hyper. Never reuse
+    // that connection for another request, including on SDK and asset routes.
+    let transfer_encoded = request.headers().contains_key(header::TRANSFER_ENCODING);
+    let mut response = next.run(request).await;
+    if transfer_encoded {
+        close(&mut response);
+    }
+    response
 }
 
 fn problem(ctx: &RequestContext, error: CoreError) -> Response {

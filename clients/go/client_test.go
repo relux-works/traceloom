@@ -264,6 +264,7 @@ func (v *panicValue) String() string {
 
 func TestRecoverAndRepanic(t *testing.T) {
 	checkPanic(t, false, 0)
+	checkPanic(t, true, 1)
 	var got any
 	func() {
 		defer func() { got = recover() }()
@@ -272,6 +273,57 @@ func TestRecoverAndRepanic(t *testing.T) {
 	}()
 	if got != "nil client" {
 		t.Fatal("nil client swallowed or replaced the panic")
+	}
+}
+
+type concurrentPanic struct {
+	entered chan<- struct{}
+	release <-chan struct{}
+}
+
+func (p *concurrentPanic) String() string {
+	p.entered <- struct{}{}
+	<-p.release
+	return "concurrent panic"
+}
+
+func TestConcurrentRecovery(t *testing.T) {
+	c, s := startClient(t, nil, nil)
+	entered := make(chan struct{}, 2)
+	release := make(chan struct{})
+	results := make(chan bool, 2)
+	for range 2 {
+		go func() {
+			value := &concurrentPanic{entered, release}
+			defer func() { results <- recover() == value }()
+			defer RecoverAndRepanic(c)
+			panic(value)
+		}()
+	}
+	// Neither formatter may finish until both recoveries are in progress.
+	deadline := time.After(testWait)
+	for range 2 {
+		select {
+		case <-entered:
+		case <-deadline:
+			close(release)
+			t.Fatal("concurrent panic capture blocked or dropped")
+		}
+	}
+	close(release)
+	for range 2 {
+		if !<-results {
+			t.Fatal("original panic did not propagate")
+		}
+	}
+	drain(t, c)
+	for _, req := range s.received(t, 2) {
+		if env := decodeEnvelope(t, req); env.ErrorType != "Panic" || env.Message != "concurrent panic" {
+			t.Fatal("lost panic details")
+		}
+	}
+	if stats := c.Stats(); stats != (Stats{Enqueued: 2, Sent: 2}) {
+		t.Fatalf("unexpected concurrent panic stats %+v", stats)
 	}
 }
 
@@ -548,6 +600,81 @@ func TestSlogReentrant(t *testing.T) {
 	s.received(t, 1)
 	if next.calls != 1 || c.Stats().DroppedReentrant != 1 {
 		t.Fatal("recursive logging did not stop at the capture guard")
+	}
+}
+
+func TestSlogExporterForwards(t *testing.T) {
+	c, s := startClient(t, nil, nil)
+	var out strings.Builder
+	logger := slog.New(NewSlogHandler(c, slog.NewTextHandler(&out, nil), nil))
+	ctx := context.WithValue(context.Background(), captureKey{c}, true)
+	logger.InfoContext(ctx, "below threshold")
+	if !strings.Contains(out.String(), "below threshold") || c.Stats().DroppedReentrant != 0 {
+		t.Fatal("exporter suppressed a downstream info log or counted a drop")
+	}
+	logger.ErrorContext(ctx, "export error")
+	drain(t, c)
+	s.received(t, 0)
+	if !strings.Contains(out.String(), "export error") || c.Stats().DroppedReentrant != 1 {
+		t.Fatal("exporter error must reach only the downstream handler")
+	}
+}
+
+type loggingValue struct{}
+
+func (v loggingValue) LogValue() slog.Value {
+	slog.Error("nested", "value", v)
+	return slog.StringValue("resolved")
+}
+
+func TestSlogRecursiveLogValuer(t *testing.T) {
+	c, s := startClient(t, nil, nil)
+	previous := slog.Default()
+	defer slog.SetDefault(previous)
+	slog.SetDefault(slog.New(NewSlogHandler(c, nil, nil)))
+	slog.Error("outer", "value", loggingValue{})
+	drain(t, c)
+	env := decodeEnvelope(t, s.received(t, 1)[0])
+	if env.Message != "outer" || env.Tags["value"] != "resolved" || c.Stats().DroppedReentrant != 1 {
+		t.Fatal("recursive LogValuer did not stop at the capture guard")
+	}
+}
+
+func TestSlogDownstreamResolvesLogValuer(t *testing.T) {
+	c, s := startClient(t, nil, nil)
+	var out strings.Builder
+	previous := slog.Default()
+	defer slog.SetDefault(previous)
+	slog.SetDefault(slog.New(NewSlogHandler(c, slog.NewTextHandler(&out, nil), nil)))
+	slog.Error("outer", "value", loggingValue{})
+	drain(t, c)
+	s.received(t, 1)
+	if strings.Count(out.String(), "msg=outer") != 1 || strings.Count(out.String(), "msg=nested") != 1 {
+		t.Fatal("downstream resolution lost a log or forwarded recursively")
+	}
+}
+
+type loggingTransport struct {
+	logger *slog.Logger
+	once   sync.Once
+}
+
+func (tr *loggingTransport) RoundTrip(r *http.Request) (*http.Response, error) {
+	tr.once.Do(func() { tr.logger.Error("transport error") })
+	return http.DefaultTransport.RoundTrip(r)
+}
+
+func TestSlogTransportWithoutRequestContext(t *testing.T) {
+	tr := new(loggingTransport)
+	c, s := startClient(t, nil, func(cfg *Config) {
+		cfg.HTTPClient = &http.Client{Transport: tr}
+	})
+	tr.logger = slog.New(NewSlogHandler(c, nil, nil))
+	tr.logger.Error("outer")
+	drain(t, c)
+	s.received(t, 1)
+	if c.Stats().DroppedReentrant != 1 {
+		t.Fatal("transport log using a fresh context bypassed the capture guard")
 	}
 }
 

@@ -5,6 +5,7 @@
 mod admission;
 mod api;
 pub mod config;
+pub mod http_guard;
 mod ingest;
 pub mod rbac;
 mod router;
@@ -19,6 +20,7 @@ use traceloom_store::Store;
 
 use admission::Admission;
 pub use config::{ServerConfig, StartupError};
+pub use http_guard::guarded_listener;
 pub use router::router;
 pub use webhook::WebhookWorker;
 

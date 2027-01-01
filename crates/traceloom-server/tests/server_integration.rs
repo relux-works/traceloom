@@ -29,7 +29,9 @@ use traceloom_core::{
     CoreError,
     envelope::{MAX_ENVELOPE_BYTES, MAX_SPANS_BYTES},
 };
-use traceloom_server::{AppState, ServerConfig, StartupError, rbac::traceloom_catalog, router};
+use traceloom_server::{
+    AppState, ServerConfig, StartupError, guarded_listener, rbac::traceloom_catalog, router,
+};
 
 type Test<T = ()> = Result<T, Box<dyn std::error::Error>>;
 const TRACE: &str = "0123456789abcdef0123456789abcdef";
@@ -185,7 +187,7 @@ impl Server {
         ));
         let (stop, shutdown) = oneshot::channel();
         let task = tokio::spawn(async move {
-            axum::serve(listener, app)
+            axum::serve(guarded_listener(listener), app)
                 .with_graceful_shutdown(async move {
                     let _ = shutdown.await;
                 })
@@ -665,6 +667,160 @@ async fn rich_rust_client_envelope_is_accepted() -> Test {
     assert_eq!(saved["tags"]["route"], "lookup");
     assert_eq!(saved["fingerprint_hint"][0], "pool");
     assert_eq!(saved["problem"]["code"], "VALIDATION_FAILED");
+    s.shutdown().await
+}
+
+#[tokio::test]
+async fn sdk_content_encoding_is_identity_only() -> Test {
+    let (s, _, _) = Server::start(2000, 32 << 20).await?;
+    let challenge = || {
+        s.post("/auth/challenge")
+            .json(&json!({"audience":"traceloom"}))
+    };
+    for request in [
+        challenge().header(header::CONTENT_ENCODING, "gzip"),
+        challenge().header(header::CONTENT_ENCODING, ""),
+        challenge()
+            .header(header::CONTENT_ENCODING, "identity")
+            .header(header::CONTENT_ENCODING, "identity"),
+    ] {
+        let response = request.send().await?;
+        let headers = response.headers().clone();
+        assert_eq!(headers[header::CONNECTION], "close");
+        check_refusal(
+            response.status(),
+            &headers,
+            &response.bytes().await?,
+            CoreError::UnsupportedContentEncoding,
+        )?;
+    }
+    response(challenge().header(header::CONTENT_ENCODING, "Identity"), 200).await?;
+    s.shutdown().await
+}
+
+#[tokio::test]
+async fn strict_framing_on_live_keep_alive_connections() -> Test {
+    use std::{
+        io::{self, BufRead, BufReader, Read, Write},
+        net::{SocketAddr, TcpStream},
+    };
+
+    fn read_success(reader: &mut BufReader<TcpStream>) -> io::Result<bool> {
+        let mut line = String::new();
+        reader.read_line(&mut line)?;
+        assert_eq!(line, "HTTP/1.1 200 OK\r\n");
+        let mut length = None;
+        let mut close = false;
+        loop {
+            line.clear();
+            reader.read_line(&mut line)?;
+            if line == "\r\n" {
+                break;
+            }
+            let (name, value) = line.split_once(':').ok_or(io::ErrorKind::InvalidData)?;
+            if name.eq_ignore_ascii_case("content-length") {
+                length = value.trim().parse::<u64>().ok();
+            }
+            if name.eq_ignore_ascii_case("connection") {
+                close = value.trim().eq_ignore_ascii_case("close");
+            }
+        }
+        let len = length.ok_or(io::ErrorKind::InvalidData)?;
+        assert_eq!(io::copy(&mut reader.take(len), &mut io::sink())?, len);
+        Ok(close)
+    }
+
+    fn read_refusal(reader: &mut BufReader<TcpStream>) -> io::Result<()> {
+        let body = r#"{"type":"about:blank","title":"Bad Request","status":400,"detail":"Invalid JSON request body.","code":"INVALID_JSON"}"#;
+        let expected = format!(
+            "HTTP/1.1 400 Bad Request\r\nContent-Type: application/problem+json\r\n\
+             Connection: close\r\nCache-Control: no-store\r\nX-Content-Type-Options: nosniff\r\n\
+             Content-Length: {}\r\n\r\n{body}",
+            body.len()
+        );
+        let mut raw = String::new();
+        reader.take(4096).read_to_string(&mut raw)?;
+        assert_eq!(raw, expected);
+        Ok(())
+    }
+
+    let (s, _, _) = Server::start(2000, 32 << 20).await?;
+    let addr: SocketAddr = s
+        .base
+        .strip_prefix("http://")
+        .ok_or("loopback URL")?
+        .parse()?;
+    let query = format!(
+        "POST {QUERY} HTTP/1.1\r\nHost: {addr}\r\nAuthorization: Bearer {}\r\n\
+         Content-Type: application/json\r\n",
+        s.root
+    );
+    tokio::task::spawn_blocking(move || -> io::Result<()> {
+        let connect = || -> io::Result<_> {
+            let timeout = Duration::from_secs(5);
+            let socket = TcpStream::connect_timeout(&addr, timeout)?;
+            socket.set_read_timeout(Some(timeout))?;
+            socket.set_write_timeout(Some(timeout))?;
+            Ok(BufReader::new(socket))
+        };
+        let health = format!("GET /healthz HTTP/1.1\r\nHost: {addr}\r\n\r\n");
+        let duplicate = format!("{query}Content-Length: 17\r\ncontent-length: 17\r\n\r\n");
+        let ambiguous = format!(
+            "POST {INGEST} HTTP/1.1\r\nHost: {addr}\r\n\
+             Transfer-Encoding: chunked\r\nContent-Length: 5\r\n\r\n0\r\n\r\n"
+        );
+        for invalid in [
+            ambiguous,
+            duplicate.clone(),
+            format!("{query}Content-Length: \r\n\r\n"),
+            format!("{query}Content-Length: +1\r\n\r\n"),
+            format!("{query}Content-Length: 18446744073709551616\r\n\r\n"),
+            "x".repeat(64 * 1024),
+        ] {
+            let mut socket = connect()?;
+            socket.get_mut().write_all(invalid.as_bytes())?;
+            read_refusal(&mut socket)?;
+        }
+
+        let mut socket = connect()?;
+        socket.get_mut().write_all(health.as_bytes())?;
+        assert!(!read_success(&mut socket)?);
+        socket.get_mut().write_all(duplicate.as_bytes())?;
+        read_refusal(&mut socket)?;
+
+        // Send both fixed bodies and the following bad head together. The
+        // listener must preserve read-ahead bytes and response order.
+        let body = r#"{"dsl":"issues()"}"#;
+        let fixed = format!("{query}Content-Length: {}\r\n\r\n{body}", body.len());
+        let mut socket = connect()?;
+        let pipeline = format!("{fixed}{fixed}{duplicate}");
+        socket.get_mut().write_all(pipeline.as_bytes())?;
+        assert!(!read_success(&mut socket)?);
+        assert!(!read_success(&mut socket)?);
+        read_refusal(&mut socket)?;
+
+        let mut socket = connect()?;
+        write!(
+            socket.get_mut(),
+            "{query}Content-Length: {}\r\nExpect: 100-continue\r\n\r\n",
+            body.len()
+        )?;
+        let mut interim = [0; 25];
+        socket.read_exact(&mut interim)?;
+        assert_eq!(&interim, b"HTTP/1.1 100 Continue\r\n\r\n");
+        socket.get_mut().write_all(body.as_bytes())?;
+        assert!(!read_success(&mut socket)?);
+
+        let chunked = format!(
+            "{query}Transfer-Encoding: chunked\r\n\r\n{:x}\r\n{body}\r\n0\r\n\r\n{health}",
+            body.len()
+        );
+        socket.get_mut().write_all(chunked.as_bytes())?;
+        assert!(read_success(&mut socket)?);
+        assert!(socket.fill_buf()?.is_empty());
+        Ok(())
+    })
+    .await??;
     s.shutdown().await
 }
 

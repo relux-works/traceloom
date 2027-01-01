@@ -8,7 +8,7 @@ use tokio::{
     net::TcpListener,
     signal::unix::{SignalKind, signal},
 };
-use traceloom_server::{AppState, ServerConfig, router};
+use traceloom_server::{AppState, ServerConfig, guarded_listener, router};
 
 async fn run(config: ServerConfig) -> Result<(), Box<dyn std::error::Error>> {
     let mut interrupt = signal(SignalKind::interrupt())?;
@@ -19,7 +19,7 @@ async fn run(config: ServerConfig) -> Result<(), Box<dyn std::error::Error>> {
         let listener = TcpListener::bind(config.listen).await?;
         eprintln!("TraceLoom listening on {}", listener.local_addr()?);
         let worker = state.start_webhook_worker();
-        let served = axum::serve(listener, router(state))
+        let served = axum::serve(guarded_listener(listener), router(state))
             .with_graceful_shutdown(async move {
                 tokio::select! {
                     _ = interrupt.recv() => {}

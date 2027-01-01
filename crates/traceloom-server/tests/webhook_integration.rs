@@ -30,7 +30,9 @@ use serde_json::{Value, json};
 use tempfile::TempDir;
 use tokio::{net::TcpListener, sync::mpsc, task::JoinHandle, time::timeout};
 use traceloom_core::{CoreError, webhook::compute_notification_id_v1};
-use traceloom_server::{AppState, ServerConfig, StartupError, WebhookWorker, router};
+use traceloom_server::{
+    AppState, ServerConfig, StartupError, WebhookWorker, guarded_listener, router,
+};
 
 type Test<T = ()> = Result<T, Box<dyn std::error::Error>>;
 const WEBHOOK: &str = "/v1/products/demo/webhook";
@@ -89,7 +91,7 @@ impl Fixture {
         let api = Api::new(listener.local_addr()?)?;
         let worker = state.start_webhook_worker();
         let app = router(state.clone());
-        let task = tokio::spawn(async move { axum::serve(listener, app).await });
+        let task = tokio::spawn(async move { axum::serve(guarded_listener(listener), app).await });
         Ok(Running {
             api,
             state,
@@ -391,7 +393,7 @@ impl Receiver {
                 }
             },
         );
-        let task = tokio::spawn(async move { axum::serve(listener, app).await });
+        let task = tokio::spawn(async move { axum::serve(guarded_listener(listener), app).await });
         Ok(Self {
             url,
             status,

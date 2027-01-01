@@ -745,9 +745,23 @@ fn closed_queries_and_output_bounds() -> TestResult {
         parse_read_dsl("events(issue_id=x) take 7")?,
         ReadQuery::Events { take: 7, .. }
     ));
-    for bad in ["AND", "not", "a ^b", "a \"b", "x\"y", "a:b", "a\0b"] {
+    for bad in [
+        "AND",
+        "not",
+        "a ^b",
+        "a \"b",
+        "x\"y",
+        "a:b",
+        "a\0b",
+        "\u{202e}",
+        "\u{202e}alpha",
+        "\u{2066}beta",
+        "x\u{200f}y",
+        "\"x\u{061c}\"",
+    ] {
         assert_eq!(FtsLiteralQuery::parse(bad), Err(CoreError::InvalidQuery));
     }
+    assert_eq!(FtsLiteralQuery::parse("مرحبا")?.match_expr(), "\"مرحبا\"");
     assert!(FtsLiteralQuery::parse(&"a".repeat(257)).is_err());
     assert_eq!(
         FtsLiteralQuery::parse("\"pool timeout\" retry")?.match_expr(),
@@ -852,6 +866,27 @@ fn conf_007_webhook() -> TestResult {
 fn webhook_destination_boundaries() -> TestResult {
     use traceloom_core::webhook::*;
 
+    for ip in [
+        "::ffff:0:127.0.0.1",
+        "::ffff:0:169.254.169.254",
+        "2002:7f00:0001::1",
+        "2002:a9fe:a9fe::1",
+        "2001::1",
+        "2001:2::1",
+        "2001:10::1",
+        "2001:20::1",
+        "2001:1ff::1",
+        "fec0::1",
+        "feff::1",
+    ] {
+        assert!(!is_ip_allowed(ip.parse()?, true), "{ip}");
+        assert_eq!(
+            validate_webhook_url(&format!("https://[{ip}]/x"), true),
+            Err(CoreError::ValidationFailed),
+            "{ip}"
+        );
+    }
+    assert!(is_ip_allowed("2001:200::1".parse()?, false));
     for ip in [
         "0.1.2.3",
         "192.0.0.1",

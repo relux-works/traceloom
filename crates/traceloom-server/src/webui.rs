@@ -203,6 +203,11 @@ pub(crate) fn check_request(state: &AppState, request: &Request) -> Result<(), C
         state.loopback,
         &state.allowed_hosts,
     )?;
+    if let Some(authority) = request.uri().authority()
+        && parse_authority(authority.as_str())? != parse_authority(&host)?
+    {
+        return Err(Forbidden);
+    }
     // Ingest rejects all cookies itself with INGEST_UNAUTHORIZED.
     if request.uri().path().starts_with("/v1/ingest/") || !headers.contains_key(header::COOKIE) {
         return Ok(());

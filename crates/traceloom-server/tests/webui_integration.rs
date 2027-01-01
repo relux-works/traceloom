@@ -17,7 +17,7 @@ use tempfile::TempDir;
 use tokio::{net::TcpListener, sync::oneshot, task::JoinHandle};
 use traceloom_core::CoreError;
 use traceloom_server::{
-    AppState, ServerConfig, StartupError, router,
+    AppState, ServerConfig, StartupError, guarded_listener, router,
     webui::{CSP_VALUE, validate_cookie_origin, validate_host_header},
 };
 
@@ -133,7 +133,7 @@ impl Server {
         let app = router(state.clone());
         let (stop, shutdown) = oneshot::channel();
         let task = tokio::spawn(async move {
-            axum::serve(listener, app)
+            axum::serve(guarded_listener(listener), app)
                 .with_graceful_shutdown(async move {
                     let _ = shutdown.await;
                 })
@@ -433,6 +433,50 @@ fn strict_authorities_and_effective_ports() -> Test {
         "http",
     )?;
     Ok(())
+}
+
+#[tokio::test]
+async fn absolute_request_target_must_match_host() -> Test {
+    use std::{
+        io::{self, Read, Write},
+        net::{SocketAddr, TcpStream},
+    };
+
+    let server = Server::start(true, vec![], &[]).await?;
+    let addr: SocketAddr = server
+        .base
+        .strip_prefix("http://")
+        .ok_or("loopback URL")?
+        .parse()?;
+    for (authority, status) in [
+        ("evil.test".to_owned(), 403),
+        ("127.0.0.1".to_owned(), 403),
+        (addr.to_string(), 200),
+    ] {
+        let raw = tokio::task::spawn_blocking(move || -> io::Result<String> {
+            let timeout = Duration::from_secs(5);
+            let mut socket = TcpStream::connect_timeout(&addr, timeout)?;
+            socket.set_read_timeout(Some(timeout))?;
+            socket.set_write_timeout(Some(timeout))?;
+            write!(
+                socket,
+                "GET http://{authority}/healthz HTTP/1.1\r\nHost: {addr}\r\nConnection: close\r\n\r\n"
+            )?;
+            let mut raw = String::new();
+            socket.take(8192).read_to_string(&mut raw)?;
+            Ok(raw)
+        })
+        .await??;
+        let (head, body) = raw.split_once("\r\n\r\n").ok_or("missing response head")?;
+        assert!(head.starts_with(&format!("HTTP/1.1 {status} ")));
+        let body: Value = serde_json::from_str(body)?;
+        if status == 403 {
+            assert_eq!(body["code"], "FORBIDDEN");
+        } else {
+            assert_eq!(body, json!({"status":"ok"}));
+        }
+    }
+    server.shutdown().await
 }
 
 #[tokio::test]

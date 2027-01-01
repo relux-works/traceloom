@@ -294,7 +294,16 @@ impl FtsLiteralQuery {
     pub fn parse(raw: &str) -> Result<Self, CoreError> {
         if raw.len() > 256
             || raw.contains(['*', '^', ':', '(', ')'])
-            || raw.chars().any(char::is_control)
+            || raw.chars().any(|c| {
+                c.is_control()
+                    || matches!(
+                        c,
+                        '\u{202a}'..='\u{202e}'
+                            | '\u{2066}'..='\u{2069}'
+                            | '\u{200e}'..='\u{200f}'
+                            | '\u{061c}'
+                    )
+            })
         {
             return Err(InvalidQuery);
         }

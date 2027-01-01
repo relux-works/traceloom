@@ -1,4 +1,4 @@
-use std::{collections::BTreeMap, fmt, sync::Arc};
+use std::{cell::Cell, collections::BTreeMap, fmt, sync::Arc};
 
 use obs_kit_rs::trace::{SpanId, TraceId};
 use tracing::{
@@ -9,6 +9,36 @@ use tracing::{
 use tracing_subscriber::{Layer, layer::Context, registry::LookupSpan};
 
 use crate::{TraceLoomClient, client::is_in_export};
+
+thread_local! {
+    static IN_LAYER: Cell<bool> = const { Cell::new(false) };
+}
+
+struct LayerGuard;
+
+impl LayerGuard {
+    fn enter(event_client: Option<&TraceLoomClient>) -> Option<Self> {
+        if is_in_export() {
+            return None;
+        }
+        match IN_LAYER.try_with(|flag| flag.replace(true)) {
+            Ok(false) => Some(Self),
+            Ok(true) => {
+                if let Some(client) = event_client {
+                    client.drop_reentrant();
+                }
+                None
+            }
+            Err(_) => None,
+        }
+    }
+}
+
+impl Drop for LayerGuard {
+    fn drop(&mut self) {
+        let _ = IN_LAYER.try_with(|flag| flag.set(false));
+    }
+}
 
 pub struct TraceLoomLayer {
     client: Arc<TraceLoomClient>,
@@ -26,9 +56,9 @@ where
     S: Subscriber + for<'a> LookupSpan<'a>,
 {
     fn on_new_span(&self, attrs: &Attributes<'_>, id: &Id, ctx: Context<'_, S>) {
-        if is_in_export() {
+        let Some(_guard) = LayerGuard::enter(None) else {
             return;
-        }
+        };
         if let Some(span) = ctx.span(id) {
             let mut fields = Fields::default();
             attrs.record(&mut fields);
@@ -37,9 +67,9 @@ where
     }
 
     fn on_record(&self, id: &Id, values: &Record<'_>, ctx: Context<'_, S>) {
-        if is_in_export() {
+        let Some(_guard) = LayerGuard::enter(None) else {
             return;
-        }
+        };
         if let Some(span) = ctx.span(id) {
             let mut changed = Fields::default();
             values.record(&mut changed);
@@ -55,9 +85,12 @@ where
     }
 
     fn on_event(&self, event: &Event<'_>, ctx: Context<'_, S>) {
-        if is_in_export() || *event.metadata().level() != Level::ERROR {
+        if *event.metadata().level() != Level::ERROR {
             return;
         }
+        let Some(_guard) = LayerGuard::enter(Some(&self.client)) else {
+            return;
+        };
         let mut fields = Fields::default();
         event.record(&mut fields);
         if let Some(scope) = ctx.event_scope(event) {

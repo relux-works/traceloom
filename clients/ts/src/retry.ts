@@ -141,12 +141,11 @@ export function createQueuedClient(
   let capturing = false;
   let inExport = false;
 
-  async function request(item: Item): Promise<Response> {
-    // Node scopes the guard to fetch's async context. Browsers have no such
-    // context, so guard the client until the fetch wrapper settles.
+  function request(item: Item): Promise<Response> {
+    // Guard synchronous fetch hooks only. Node also tracks its async context.
     inExport = true;
     try {
-      return await post(item.kind, item.body, AbortSignal.timeout(timeout));
+      return post(item.kind, item.body, AbortSignal.timeout(timeout));
     } finally {
       inExport = false;
     }

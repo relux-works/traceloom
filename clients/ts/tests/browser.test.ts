@@ -74,7 +74,6 @@ test("relay retries are byte-stable, re-entrant capture is dropped and permanent
     bodies.push(String(init?.body));
     times.push(performance.now());
     if (bodies.length === 1) {
-      await Promise.resolve();
       client.captureError("Nested", "from fetch");
       return new Response(null, { status: 429, headers: { "Retry-After": "1" } });
     }
@@ -93,6 +92,27 @@ test("relay retries are byte-stable, re-entrant capture is dropped and permanent
     droppedQueueFull: 0, droppedReentrant: 1, droppedTransportFailed: 0,
   });
   assert.equal(await client.shutdown(0), true);
+});
+
+test("an unrelated error queues while the first relay fetch is pending", async t => {
+  let release!: () => void;
+  const pending = new Promise<void>(resolve => { release = resolve; });
+  const messages: string[] = [];
+  t.mock.method(globalThis, "fetch", async (_url: unknown, init?: RequestInit) => {
+    messages.push(JSON.parse(String(init?.body)).message);
+    if (messages.length === 1) await pending;
+    return new Response(null, { status: 204 });
+  });
+  const client = createBrowserRelayClient(config);
+  assert.ok(client.captureError("Error", "first"));
+  await Promise.resolve(); // Let the queued drain enter fetch.
+  assert.deepEqual(messages, ["first"]);
+  assert.ok(client.captureError("Error", "second"));
+  release();
+  assert.equal(await client.shutdown(1000), true);
+  assert.deepEqual(messages, ["first", "second"]);
+  assert.equal(client.stats().droppedReentrant, 0);
+  assert.equal(client.stats().sent, 2);
 });
 
 test("flush and shutdown count in-flight work and honor independent deadlines", async t => {

@@ -356,6 +356,51 @@ fn panic_capture(reentrant: bool, expected_drops: u64) -> TestResult {
 }
 
 #[test]
+fn tracing_layer_drops_nested_debug_event() -> TestResult {
+    use std::fmt;
+
+    use tracing::Callsite;
+
+    struct Nested;
+
+    impl fmt::Debug for Nested {
+        fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+            tracing::error!("nested");
+            f.write_str("outer")
+        }
+    }
+
+    let server = Mock::start(vec![Reply::new(202)])?;
+    let client = TraceLoomClient::new(config(&server))?;
+    let subscriber = tracing_subscriber::registry().with(TraceLoomLayer::new(Arc::clone(&client)));
+    let dispatch = tracing::Dispatch::new(subscriber);
+    tracing::dispatcher::with_default(&dispatch, || {
+        // Dispatch directly so tracing's scoped default lookup doesn't itself
+        // suppress the nested macro before it reaches the layer.
+        let meta = tracing::callsite!(
+            name: "outer",
+            kind: tracing::metadata::Kind::EVENT,
+            level: tracing::Level::ERROR,
+            fields: message
+        )
+        .metadata();
+        dispatch.event(&tracing::Event::new(
+            meta,
+            &meta
+                .fields()
+                .value_set_all(&[Some(&tracing::field::debug(Nested))]),
+        ));
+    });
+    assert!(client.shutdown(WAIT));
+    let stats = client.stats();
+    assert_eq!(stats.enqueued, 1);
+    assert_eq!(stats.sent, 1);
+    assert_eq!(stats.dropped_reentrant, 1);
+    assert_eq!(server.request()?.body["message"], "outer");
+    server.finish()
+}
+
+#[test]
 fn tracing_layer_exports_explicit_parent_and_updated_fields() -> TestResult {
     let server = Mock::start(vec![Reply::new(202)])?;
     let client = TraceLoomClient::new(config(&server))?;

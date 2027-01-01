@@ -2,9 +2,35 @@ package traceloom
 
 import (
 	"fmt"
+	"reflect"
 	"runtime"
+	"slices"
 	"strings"
 )
+
+// callingFrame finds the nearest matching ancestor of the calling function.
+// CallersFrames accounts for inlining. Restrict matches to this package.
+func callingFrame(names ...string) string {
+	prefix := reflect.TypeFor[Client]().PkgPath() + "."
+	var pcs [64]uintptr
+	// Skip runtime.Callers, callingFrame and the caller itself.
+	for skip := 3; ; skip += len(pcs) {
+		n := runtime.Callers(skip, pcs[:])
+		frames := runtime.CallersFrames(pcs[:n])
+		for {
+			frame, more := frames.Next()
+			if local, ok := strings.CutPrefix(frame.Function, prefix); ok && slices.Contains(names, local) {
+				return local
+			}
+			if !more {
+				break
+			}
+		}
+		if n < len(pcs) {
+			return ""
+		}
+	}
+}
 
 // RecoverAndRepanic is intended for defer traceloom.RecoverAndRepanic(client).
 // It preserves the original panic even if capture itself fails.
@@ -22,13 +48,12 @@ func CaptureRecovered(client *Client, recovered any) {
 		return
 	}
 	// Formatting a panic value can itself enter application recovery code.
-	if !client.recovering.CompareAndSwap(false, true) {
+	if callingFrame("CaptureRecovered") != "" {
 		client.droppedReentrant.Add(1)
 		return
 	}
-	defer client.recovering.Store(false)
 
-	env := Envelope{Level: "fatal", ErrorType: "Panic", Message: fmt.Sprint(recovered)}
+	env := Envelope{Level: "fatal", ErrorType: "Panic", Message: panicMessage(recovered)}
 	var pcs [32]uintptr
 	n := runtime.Callers(2, pcs[:])
 	frames := runtime.CallersFrames(pcs[:n])
@@ -42,6 +67,12 @@ func CaptureRecovered(client *Client, recovered any) {
 		}
 	}
 	client.CaptureEnvelope(env)
+}
+
+func panicMessage(recovered any) (message string) {
+	message = redacted
+	defer func() { _ = recover() }()
+	return fmt.Sprint(recovered)
 }
 
 func sourceFrame(f runtime.Frame) Frame {

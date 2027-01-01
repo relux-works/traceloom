@@ -143,7 +143,6 @@ type Client struct {
 	closed     bool
 	cancel     context.CancelFunc
 	done       chan struct{}
-	recovering atomic.Bool
 
 	enqueued               atomic.Uint64
 	sent                   atomic.Uint64
@@ -196,6 +195,7 @@ func New(cfg Config) (*Client, error) {
 	}
 	client := cfg.httpClient()
 	ownsTransport := cfg.HTTPClient == nil || cfg.HTTPClient.Transport == nil
+	// Exporter logs must still reach the application's downstream handler.
 	ctx = context.WithValue(ctx, captureKey{c}, true)
 	go func() {
 		defer close(c.done)
