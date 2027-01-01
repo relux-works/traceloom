@@ -1,5 +1,11 @@
 use crate::{CoreError::InsufficientStorage, DbResult, StoreConfig};
 use rusqlite::{Connection, OpenFlags};
+#[cfg(unix)]
+use rustix::{
+    fs::{self, AtFlags, FileType, FlockOperation, Mode, OFlags},
+    io::Errno,
+    process::geteuid,
+};
 use std::path::Path;
 
 const SCHEMA: &str = "
@@ -129,12 +135,13 @@ fn usage_schema(db: &Connection) -> rusqlite::Result<()> {
 }
 
 #[cfg(unix)]
-fn secure(path: &Path, init: bool) -> rustix::io::Result<()> {
-    use rustix::{
-        fs::{self, AtFlags, FileType, Mode, OFlags},
-        io::Errno,
-        process::geteuid,
-    };
+const LOCK_FILE: &str = "traceloom.lock";
+
+/// Keep the locked descriptor open until all SQLite connections have closed.
+pub struct DirLock(#[cfg(unix)] rustix::fd::OwnedFd);
+
+#[cfg(unix)]
+fn open_dir(path: &Path, init: bool) -> rustix::io::Result<rustix::fd::OwnedFd> {
     let flags = OFlags::DIRECTORY | OFlags::CLOEXEC | OFlags::NOFOLLOW;
     let mut dir = fs::open(
         if path.is_absolute() { "/" } else { "." },
@@ -145,7 +152,10 @@ fn secure(path: &Path, init: bool) -> rustix::io::Result<()> {
         let part = part.as_os_str();
         dir = match fs::openat(&dir, part, flags, Mode::empty()) {
             Err(Errno::NOENT) if init => {
-                fs::mkdirat(&dir, part, Mode::from_raw_mode(0o700))?;
+                match fs::mkdirat(&dir, part, Mode::from_raw_mode(0o700)) {
+                    Ok(()) | Err(Errno::EXIST) => {}
+                    Err(e) => return Err(e),
+                }
                 fs::openat(&dir, part, flags, Mode::empty())?
             }
             result => result?,
@@ -156,51 +166,95 @@ fn secure(path: &Path, init: bool) -> rustix::io::Result<()> {
     if stat.st_uid != owner || stat.st_mode & 0o7777 != 0o700 {
         return Err(Errno::ACCESS);
     }
+    Ok(dir)
+}
+
+#[cfg(unix)]
+fn check_file(stat: &fs::Stat) -> rustix::io::Result<()> {
+    if stat.st_uid != geteuid().as_raw()
+        || stat.st_nlink != 1
+        || FileType::from_raw_mode(stat.st_mode) != FileType::RegularFile
+    {
+        return Err(Errno::ACCESS);
+    }
+    Ok(())
+}
+
+#[cfg(unix)]
+fn lock_dir(path: &Path) -> DbResult<DirLock> {
+    let dir = open_dir(path, true).map_err(|_| InsufficientStorage)?;
+    let mode = Mode::from_raw_mode(0o600);
+    let lock_fd = fs::openat(
+        &dir,
+        LOCK_FILE,
+        OFlags::CREATE | OFlags::RDWR | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+        mode,
+    )
+    .map_err(|_| InsufficientStorage)?;
+    let stat = fs::fstat(&lock_fd).map_err(|_| InsufficientStorage)?;
+    check_file(&stat).map_err(|_| InsufficientStorage)?;
+    fs::flock(&lock_fd, FlockOperation::NonBlockingLockExclusive).map_err(|e| {
+        if e == Errno::WOULDBLOCK || e == Errno::AGAIN {
+            crate::CoreError::Overloaded
+        } else {
+            InsufficientStorage
+        }
+    })?;
+    let lock = DirLock(lock_fd);
+    fs::fchmod(&lock.0, mode).map_err(|_| InsufficientStorage)?;
+    secure(&dir, true).map_err(|_| InsufficientStorage)?;
+    Ok(lock)
+}
+
+#[cfg(not(unix))]
+fn lock_dir(path: &Path) -> DbResult<DirLock> {
+    std::fs::create_dir_all(path).map_err(|_| InsufficientStorage)?;
+    Ok(DirLock())
+}
+
+#[cfg(unix)]
+fn secure(dir: &rustix::fd::OwnedFd, init: bool) -> rustix::io::Result<()> {
     let mode = Mode::from_raw_mode(0o600);
     let nofollow = AtFlags::SYMLINK_NOFOLLOW;
     for name in [
+        LOCK_FILE,
         "traceloom.db",
         "traceloom.db-wal",
         "traceloom.db-shm",
         "traceloom.db-journal",
     ] {
-        let s = match fs::statat(&dir, name, nofollow) {
-            Err(Errno::NOENT) if name != "traceloom.db" => continue,
-            Err(Errno::NOENT) if init => {
+        let s = match fs::statat(dir, name, nofollow) {
+            Err(Errno::NOENT) if name != "traceloom.db" && name != LOCK_FILE => continue,
+            Err(Errno::NOENT) if init && name == "traceloom.db" => {
                 let create = OFlags::CREATE | OFlags::EXCL | OFlags::NOFOLLOW | OFlags::CLOEXEC;
-                let file = fs::openat(&dir, name, create | OFlags::RDWR, mode)?;
+                let file = fs::openat(dir, name, create | OFlags::RDWR, mode)?;
                 fs::fchmod(file, mode)?;
                 continue;
             }
             result => result?,
         };
-        if s.st_uid != owner
-            || s.st_nlink != 1
-            || FileType::from_raw_mode(s.st_mode) != FileType::RegularFile
-        {
-            return Err(Errno::ACCESS);
-        }
+        check_file(&s)?;
         // Closing a second descriptor on the live DB could release SQLite's POSIX locks.
         if s.st_mode & 0o7777 != 0o600 {
-            fs::chmodat(&dir, name, mode, nofollow)?;
+            fs::chmodat(dir, name, mode, nofollow)?;
         }
     }
     Ok(())
 }
 
-pub fn permissions(path: &Path, init: bool) -> DbResult<()> {
+pub fn permissions(path: &Path) -> DbResult<()> {
     #[cfg(unix)]
-    secure(path, init).map_err(|_| InsufficientStorage)?;
+    open_dir(path, false)
+        .and_then(|dir| secure(&dir, false))
+        .map_err(|_| InsufficientStorage)?;
     #[cfg(not(unix))]
-    if init {
-        std::fs::create_dir_all(path).map_err(|_| InsufficientStorage)?;
-    }
+    let _ = path;
     Ok(())
 }
 
-pub fn open(config: &StoreConfig) -> DbResult<(Connection, [Connection; 2])> {
+pub fn open(config: &StoreConfig) -> DbResult<(Connection, [Connection; 2], DirLock)> {
     let dir = &config.data_dir;
-    permissions(dir, true)?;
+    let lock = lock_dir(dir)?;
     let path = dir.join("traceloom.db");
     let connect = |flags: OpenFlags| -> DbResult<Connection> {
         let db = Connection::open_with_flags(&path, flags | OpenFlags::SQLITE_OPEN_NOFOLLOW)?;
@@ -233,7 +287,7 @@ pub fn open(config: &StoreConfig) -> DbResult<(Connection, [Connection; 2])> {
             [],
         )?;
     }
-    // The single dispatcher cannot still own a claim from a previous run.
+    // Exclusive directory ownership makes any surviving claims abandoned.
     tx.execute(
         "UPDATE notification_outbox SET claimed_at=NULL
          WHERE status='pending' AND claimed_at IS NOT NULL",
@@ -251,8 +305,8 @@ pub fn open(config: &StoreConfig) -> DbResult<(Connection, [Connection; 2])> {
             return Err(InsufficientStorage.into());
         }
     }
-    permissions(dir, false)?;
-    Ok((db, readers))
+    permissions(dir)?;
+    Ok((db, readers, lock))
 }
 
 #[cfg(test)]
@@ -305,6 +359,36 @@ mod tests {
         Ok(())
     }
 
+    #[cfg(unix)]
+    #[test]
+    fn lock_refusals_precede_database_creation() -> Result<(), Box<dyn std::error::Error>> {
+        use crate::{CoreError::Overloaded, Fault::Domain};
+        use std::os::unix::fs::{DirBuilderExt, symlink};
+
+        let root = tempfile::tempdir()?;
+        let cfg = StoreConfig {
+            data_dir: root.path().canonicalize()?.join("data"),
+            ..StoreConfig::default()
+        };
+        std::fs::DirBuilder::new()
+            .mode(0o700)
+            .create(&cfg.data_dir)?;
+        let path = cfg.data_dir.join(LOCK_FILE);
+        let file = std::fs::File::create_new(&path)?;
+        fs::flock(&file, FlockOperation::NonBlockingLockExclusive)?;
+        assert!(matches!(open(&cfg), Err(Domain(Overloaded))));
+        drop(file);
+
+        let alias = root.path().join("alias");
+        std::fs::hard_link(&path, &alias)?;
+        assert!(matches!(open(&cfg), Err(Domain(InsufficientStorage))));
+        std::fs::remove_file(&path)?;
+        symlink(&alias, &path)?;
+        assert!(matches!(open(&cfg), Err(Domain(InsufficientStorage))));
+        assert!(!cfg.data_dir.join("traceloom.db").try_exists()?);
+        Ok(())
+    }
+
     #[test]
     fn connection_contract() -> Result<(), Box<dyn std::error::Error>> {
         let dir = tempfile::tempdir()?;
@@ -312,7 +396,7 @@ mod tests {
             data_dir: dir.path().canonicalize()?.join("data"),
             ..StoreConfig::default()
         };
-        let (writer, readers) = open(&config).map_err(|_| "open")?;
+        let (writer, readers, _lock) = open(&config).map_err(|_| "open")?;
         for db in [&writer, &readers[0], &readers[1]] {
             for (sql, expected) in [
                 ("PRAGMA auto_vacuum", 2),

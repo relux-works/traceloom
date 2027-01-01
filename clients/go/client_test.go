@@ -665,6 +665,32 @@ func TestSlogIndependentThresholds(t *testing.T) {
 	}
 }
 
+func TestSlogChainedClients(t *testing.T) {
+	a, first := startClient(t, nil, nil)
+	b, second := startClient(t, nil, nil)
+	var out strings.Builder
+	text := slog.NewTextHandler(&out, nil)
+	logger := slog.New(NewSlogHandler(a, NewSlogHandler(b, text, nil), nil))
+
+	logger.Info("below")
+	if a.Stats() != (Stats{}) || b.Stats() != (Stats{}) || strings.Count(out.String(), "msg=below") != 1 {
+		t.Fatalf("unexpected INFO result: A=%+v B=%+v log=%q", a.Stats(), b.Stats(), out.String())
+	}
+	logger.Error("chained")
+	drain(t, a)
+	drain(t, b)
+	want := Stats{Enqueued: 1, Sent: 1}
+	if a.Stats() != want || b.Stats() != want || strings.Count(out.String(), "msg=chained") != 1 {
+		t.Fatalf("unexpected ERROR result: A=%+v B=%+v log=%q", a.Stats(), b.Stats(), out.String())
+	}
+	for _, sink := range []*collector{first, second} {
+		env := decodeEnvelope(t, sink.received(t, 1)[0])
+		if env.Message != "chained" || env.Level != "error" {
+			t.Fatal("chained client captured the wrong record")
+		}
+	}
+}
+
 type recursiveHandler struct {
 	slog.Handler
 	outer slog.Handler
@@ -747,6 +773,36 @@ type downstreamValue func()
 func (log downstreamValue) LogValue() slog.Value {
 	log()
 	return slog.StringValue("resolved")
+}
+
+func TestSlogChainedClientsFreshContext(t *testing.T) {
+	a, first := startClient(t, nil, nil)
+	b, second := startClient(t, nil, nil)
+	var out strings.Builder
+	text := slog.NewTextHandler(&out, nil)
+	previous := slog.Default()
+	defer slog.SetDefault(previous)
+	slog.SetDefault(slog.New(NewSlogHandler(a, NewSlogHandler(b, text, nil), nil)))
+
+	// Only the text handler resolves this value. Bound recursion even on failure.
+	calls := 0
+	var value downstreamValue
+	value = func() {
+		calls++
+		if calls == 1 {
+			slog.ErrorContext(context.Background(), "nested background", "value", value)
+			slog.ErrorContext(context.TODO(), "nested todo", "value", value)
+		}
+	}
+	slog.Info("outer", "value", value)
+	drain(t, a)
+	drain(t, b)
+	first.received(t, 0)
+	second.received(t, 0)
+	if calls != 1 || !strings.Contains(out.String(), "value=resolved") || strings.Contains(out.String(), "nested") ||
+		a.Stats() != (Stats{DroppedReentrant: 2}) || b.Stats() != (Stats{}) {
+		t.Fatalf("unexpected callback result: calls=%d A=%+v B=%+v log=%q", calls, a.Stats(), b.Stats(), out.String())
+	}
 }
 
 func TestSlogDownstreamFreshContext(t *testing.T) {
