@@ -1,0 +1,250 @@
+use std::path::PathBuf;
+
+use clap::{Args, ColorChoice, Parser, Subcommand, ValueEnum};
+use serde_json::json;
+use traceloom_core::{
+    keys::MAX_DRAIN_SECS,
+    query::{FtsLiteralQuery, parse_mutation_dsl, parse_read_dsl},
+    scope::{validate_env, validate_product_id},
+};
+use zeroize::Zeroizing;
+
+use crate::{
+    CliError,
+    client::{Request, STATUS_PATH},
+};
+
+#[derive(Parser)]
+#[command(name = "traceloom", version, color = ColorChoice::Never)]
+pub(crate) struct Cli {
+    #[command(flatten)]
+    pub options: Options,
+    #[command(subcommand)]
+    pub command: Command,
+}
+
+#[derive(Args)]
+pub(crate) struct Options {
+    #[arg(
+        long,
+        global = true,
+        env = "TRACELOOM_URL",
+        default_value = "http://127.0.0.1:8080"
+    )]
+    pub url: String,
+    #[arg(long, global = true, env = "TRACELOOM_PRODUCT")]
+    pub product: Option<String>,
+    #[arg(long, global = true, env = "TRACELOOM_TOKEN", hide_env_values = true, value_parser = secret)]
+    pub token: Option<Zeroizing<String>>,
+    #[arg(long, global = true, env = "TRACELOOM_SESSION_DIR")]
+    pub session_dir: Option<PathBuf>,
+    #[arg(long, global = true, value_enum, default_value = "json")]
+    pub format: Format,
+    /// Permit HTTP on loopback, which is also allowed by default.
+    #[arg(long, global = true, env = "TRACELOOM_ALLOW_INSECURE_HTTP")]
+    pub allow_insecure_http: bool,
+}
+
+fn secret(value: &str) -> Result<Zeroizing<String>, std::convert::Infallible> {
+    Ok(Zeroizing::new(value.to_owned()))
+}
+
+#[derive(Clone, Copy, ValueEnum)]
+pub(crate) enum Format {
+    Compact,
+    Json,
+}
+
+#[derive(Subcommand)]
+pub(crate) enum Command {
+    /// Run a read-only query. Requires --product.
+    Q { dsl: String },
+    /// Run an issue mutation. Requires --product.
+    M { dsl: String },
+    /// Search literal terms. Requires --product.
+    Grep {
+        query: String,
+        #[arg(long)]
+        env: Option<String>,
+        #[arg(long, default_value_t = 50, value_parser = clap::value_parser!(u64).range(1..))]
+        take: u64,
+    },
+    #[command(subcommand)]
+    Auth(Auth),
+    #[command(subcommand)]
+    Admin(Admin),
+}
+
+#[derive(Subcommand)]
+pub(crate) enum Auth {
+    Login(Login),
+    Status,
+    Logout,
+    Methods,
+}
+
+#[derive(Args)]
+pub(crate) struct Login {
+    #[arg(long)]
+    pub name: String,
+    #[arg(long)]
+    pub service_id: Option<String>,
+    #[arg(long)]
+    pub network: Option<String>,
+    #[arg(long)]
+    pub genesis: Option<String>,
+    /// Private JSON file containing one SealLink signing key.
+    #[arg(long, conflicts_with = "signer_url")]
+    pub key_file: Option<PathBuf>,
+    #[arg(long)]
+    pub signer_url: Option<String>,
+    #[arg(long, value_parser = secret)]
+    pub invite: Option<Zeroizing<String>>,
+}
+
+#[derive(Subcommand)]
+pub(crate) enum Admin {
+    #[command(subcommand)]
+    Products(Products),
+    /// Manage ingest keys. Requires --product.
+    #[command(subcommand)]
+    Keys(Keys),
+}
+
+#[derive(Subcommand)]
+pub(crate) enum Products {
+    Create {
+        product_id: String,
+        #[arg(long)]
+        display_name: Option<String>,
+    },
+    List,
+    Archive {
+        product_id: String,
+    },
+}
+
+#[derive(Subcommand)]
+pub(crate) enum Keys {
+    Create {
+        #[arg(long)]
+        env: String,
+        #[arg(long)]
+        label: Option<String>,
+    },
+    List,
+    Rotate {
+        key_id: String,
+        #[arg(long, default_value_t = 3600, value_parser = clap::value_parser!(u64).range(..=MAX_DRAIN_SECS))]
+        drain_secs: u64,
+    },
+    Revoke {
+        key_id: String,
+    },
+}
+
+pub(crate) enum Action {
+    Login(Box<Login>),
+    Logout,
+    Call(Request),
+}
+
+impl Command {
+    pub(crate) fn prepare(self, options: &Options) -> Result<Action, CliError> {
+        let product_path = |suffix: &str| {
+            let id = options.product.as_deref().ok_or_else(|| {
+                CliError::usage("PRODUCT_REQUIRED", "This command requires --product.")
+            })?;
+            validate_product_id(id)?;
+            Ok::<_, CliError>(format!("/v1/products/{id}/{suffix}"))
+        };
+        let request = match self {
+            Self::Q { dsl } => {
+                parse_read_dsl(&dsl)?;
+                Request::post(product_path("query")?, json!({ "dsl": dsl }))
+            }
+            Self::M { dsl } => {
+                parse_mutation_dsl(&dsl)?;
+                Request::post(product_path("mutate")?, json!({ "dsl": dsl }))
+            }
+            Self::Grep { query, env, take } => {
+                FtsLiteralQuery::parse(&query)?;
+                if let Some(env) = &env {
+                    validate_env(env)?;
+                }
+                Request::post(
+                    product_path("grep")?,
+                    json!({ "query": query, "env": env, "take": take }),
+                )
+            }
+            Self::Auth(Auth::Login(login)) => return Ok(Action::Login(Box::new(login))),
+            Self::Auth(Auth::Logout) => return Ok(Action::Logout),
+            Self::Auth(Auth::Status) => Request::get(STATUS_PATH),
+            Self::Auth(Auth::Methods) => Request::get("/v1/auth/methods").public(),
+            Self::Admin(Admin::Products(products)) => products.prepare()?,
+            Self::Admin(Admin::Keys(keys)) => keys.prepare(product_path("keys")?)?,
+        };
+        Ok(Action::Call(request))
+    }
+}
+
+impl Products {
+    fn prepare(self) -> Result<Request, CliError> {
+        let path = "/v1/admin/products";
+        Ok(match self {
+            Self::Create {
+                product_id,
+                display_name,
+            } => {
+                validate_product_id(&product_id)?;
+                Request::post(
+                    path,
+                    json!({ "product_id": product_id, "display_name": display_name }),
+                )
+            }
+            Self::List => Request::get(path),
+            Self::Archive { product_id } => {
+                validate_product_id(&product_id)?;
+                Request::post(format!("{path}/{product_id}/archive"), json!({}))
+            }
+        })
+    }
+}
+
+impl Keys {
+    fn prepare(self, path: String) -> Result<Request, CliError> {
+        Ok(match self {
+            Self::Create { env, label } => {
+                validate_env(&env)?;
+                Request::post(path, json!({ "env": env, "label": label }))
+            }
+            Self::List => Request::get(path),
+            Self::Rotate { key_id, drain_secs } => {
+                validate_key_id(&key_id)?;
+                Request::post(
+                    format!("{path}/{key_id}/rotate"),
+                    json!({ "drain_secs": drain_secs }),
+                )
+            }
+            Self::Revoke { key_id } => {
+                validate_key_id(&key_id)?;
+                Request::post(format!("{path}/{key_id}/revoke"), json!({}))
+            }
+        })
+    }
+}
+
+fn validate_key_id(key_id: &str) -> Result<(), CliError> {
+    if key_id.len() == 16
+        && key_id
+            .bytes()
+            .all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+    {
+        Ok(())
+    } else {
+        Err(CliError::usage(
+            "INVALID_KEY_ID",
+            "Expected a 16-character lowercase hexadecimal key ID.",
+        ))
+    }
+}

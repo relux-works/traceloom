@@ -13,6 +13,8 @@ path = "src/main.rs"
 [dependencies]
 agentic-query.workspace = true
 clap.workspace = true
+hex = "0.4"
+hyper-util = { version = "0.1.21", features = ["client-proxy"] }
 obs-kit-rs.workspace = true
 reqwest.workspace = true
 seallink-sdk.workspace = true
@@ -22,9 +24,11 @@ thiserror.workspace = true
 tokio = { version = "1", features = ["macros", "rt-multi-thread", "time"] }
 traceloom-core = { path = "../traceloom-core" }
 url.workspace = true
+zeroize.workspace = true
 
 [dev-dependencies]
 tempfile.workspace = true
+tokio = { version = "1", features = ["io-util", "net"] }
 
 [lints]
 workspace = true
