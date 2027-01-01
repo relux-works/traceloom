@@ -1,5 +1,5 @@
 {
-  "board_seq": 156,
+  "board_seq": 186,
   "edges": [
     {
       "kind": "supports",
@@ -114,11 +114,11 @@
       "entity_id": "ent_p5kc7v2ok22tqyq7ookyieghye",
       "file": "specs/SPEC-003.md",
       "key": "SPEC-003",
-      "rev_id": "rev_wbdhotf6cftlnpeaq45gaisz3y",
-      "rev_no": 4,
+      "rev_id": "rev_b3ecyi4buqi2yo3o44jzuur5d4",
+      "rev_no": 5,
       "state": "accepted",
       "support_state": "supported",
-      "title": "SPEC-003: Dual Auth Perimeter, Federated Product-Scoped RBAC, Storage Isolation & Write-Only Key Custody",
+      "title": "SPEC-003: Dual Auth Perimeter, Federated Product-Scoped RBAC, Global Admin Least Privilege & Write-Only Key Custody",
       "type": "spec"
     },
     {
@@ -201,7 +201,7 @@
       "rev_id": "rev_ptko7rej5kygrdh32gl3i3tdjq",
       "rev_no": 2,
       "state": "accepted",
-      "support_state": "supported",
+      "support_state": "unsupported",
       "title": "CONF-003: Dual Auth Perimeter, Product RBAC & Key Custody Conformance Suite",
       "type": "conformance"
     },
