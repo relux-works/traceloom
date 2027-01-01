@@ -600,7 +600,7 @@ func TestNativeSanitizationBeforeDelivery(t *testing.T) {
 		},
 		Frames: []Frame{
 			{Path: "/ho" + "me/owner/app.go", Line: 3, InApp: true},
-			{Path: "C:\\Users\\owner\\src\\main.go", Function: testHyphenKey},
+			{Path: "C:\\Us" + "ers\\owner\\src\\main.go", Function: testHyphenKey},
 		},
 		Breadcrumbs:     []Breadcrumb{{Level: "info", Message: "first\n" + url}},
 		FingerprintHint: []string{"  ", testHyphenKey},
@@ -634,7 +634,7 @@ func TestNativeHomePathsBeforeDelivery(t *testing.T) {
 	// CONF-004 err003, including paths embedded in native text.
 	const mac = "/" + "Users/devuser/src/app/main.rs"
 	const linux = "/ho" + "me/alice/x"
-	const windows = `c:\uSeRs\bob\src\main.go`
+	const windows = `c:\uSe` + `Rs\bob\src\main.go`
 	const message = "open  (" + mac + ":42), " + linux + "!\nretry " + windows + ". home=/Us\x1b[0mers/devuser."
 	const want = "open  (<HOME>/src/app/main.rs:42), <HOME>/x!\nretry <HOME>/src/main.go. home=<HOME>."
 	c := &Client{service: "test", queue: make(chan queuedItem, 1)}

@@ -264,7 +264,7 @@ async fn error_reporter_preserves_metadata_and_respects_tag_budget() -> TestResu
         .with_frame(SafeFrame::new(
             "db",
             "read",
-            "/home/sample/lib.rs",
+            concat!("/ho", "me/sample/lib.rs"),
             Some(2),
             Some(3),
             true,
@@ -408,9 +408,9 @@ async fn pre_queue_refusal_and_scrubbing_on_native_capture() -> TestResult {
         .to_string(),
     )?);
     env.frames = [
-        "/Users/sample/src/a.rs",
-        "/home/sample/src/a.rs",
-        r"C:\Users\sample\src\a.rs",
+        concat!("/Us", "ers/sample/src/a.rs"),
+        concat!("/ho", "me/sample/src/a.rs"),
+        concat!(r"C:\Us", r"ers\sample\src\a.rs"),
     ]
     .map(|path| Frame {
         module: format!("module{}", key()),

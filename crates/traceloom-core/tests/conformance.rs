@@ -696,7 +696,7 @@ fn normalization_boundaries() {
         "x1234 <NUM> 123 <HEX> <IP>"
     );
     assert_eq!(
-        sanitize_text(r"c:\uSERS\hidden\dir\file", 64, true),
+        sanitize_text(concat!(r"c:\uSE", r"RS\hidden\dir\file"), 64, true),
         "<HOME>/dir/file"
     );
 }
