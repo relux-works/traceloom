@@ -1,5 +1,5 @@
 {
-  "board_seq": 192,
+  "board_seq": 194,
   "edges": [
     {
       "kind": "supports",
@@ -38,6 +38,11 @@
     },
     {
       "kind": "supports",
+      "source": "AXIOM-001",
+      "target": "SPEC-008"
+    },
+    {
+      "kind": "supports",
       "source": "SPEC-001",
       "target": "CONF-001"
     },
@@ -50,6 +55,11 @@
       "kind": "supports",
       "source": "SPEC-003",
       "target": "CONF-003"
+    },
+    {
+      "kind": "supports",
+      "source": "SPEC-003",
+      "target": "SPEC-008"
     },
     {
       "kind": "supports",
@@ -171,6 +181,18 @@
     },
     {
       "depth": 2,
+      "entity_id": "ent_mrcebav2qumrb7wdzex246pjeu",
+      "file": "specs/SPEC-008.md",
+      "key": "SPEC-008",
+      "rev_id": "rev_7ddaebhoc2pnqxag75vslc7lra",
+      "rev_no": 1,
+      "state": "accepted",
+      "support_state": "supported",
+      "title": "SPEC-008: CLI Identity Administration, Native Local Keystore Login & Curator Telemetry Attachment Provider",
+      "type": "spec"
+    },
+    {
+      "depth": 2,
       "entity_id": "ent_fx4xjox2apl7bf2thjmc2nnn2m",
       "file": "specs/CONF-001.md",
       "key": "CONF-001",
@@ -259,14 +281,14 @@
   "schema": "spec-graph/v2",
   "stats": {
     "by_state": {
-      "accepted": 15
+      "accepted": 16
     },
     "by_type": {
       "axiom": 1,
       "conformance": 7,
-      "spec": 7
+      "spec": 8
     },
-    "support_edges": 14,
-    "total_nodes": 15
+    "support_edges": 16,
+    "total_nodes": 16
   }
 }

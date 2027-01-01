@@ -2,7 +2,7 @@
 
 > **Key:** `SPEC-003` · **Type:** `spec` · **State:** `accepted` · **Support:** `supported` · **Revision:** `r5` (`rev_b3ecyi4buqi2yo3o44jzuur5d4`)
 > **Grounded On:** [AXIOM-001](./AXIOM-001.md)
-> **Supports:** [CONF-003](./CONF-003.md)
+> **Supports:** [CONF-003](./CONF-003.md), [SPEC-008](./SPEC-008.md)
 
 # SPEC-003: Dual Auth Perimeter, Federated Product-Scoped RBAC, Global Admin Least Privilege & Write-Only Key Custody
 

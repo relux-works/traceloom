@@ -3,8 +3,8 @@
 > Generated specification snapshot from published knowledge nodes (accepted, superseded, deprecated, retired). Do not hand-edit; regenerate from the source knowledge board.
 
 - **Project:** `TraceLoom`
-- **Board Sequence (`board_seq`):** `192`
-- **Published Nodes:** `15` (`14` epistemic edges)
+- **Board Sequence (`board_seq`):** `194`
+- **Published Nodes:** `16` (`16` epistemic edges)
 - **Artifacts:** [SPEC-COMPILED.md](./SPEC-COMPILED.md) · [spec-graph.json](./spec-graph.json) · `./specs/<KEY>.md`
 
 ## Table of Contents & Status
@@ -19,6 +19,7 @@
 | [SPEC-005](./specs/SPEC-005.md) | `spec` | `accepted` | `supported` | r1 (`rev_unvpkptcw6tuyb5td22hldlwui`) | SPEC-005: Thin Non-Blocking Platform Client Contract & traceloom-rs Reference Adapter |
 | [SPEC-006](./specs/SPEC-006.md) | `spec` | `accepted` | `supported` | r2 (`rev_wui66gghquuokdglpxsi4hue6q`) | SPEC-006: Embedded Strictly Read-Only WebUI, Fleet Projects Overview Board API & Strict CSP/Origin/Host Enforcement |
 | [SPEC-007](./specs/SPEC-007.md) | `spec` | `accepted` | `supported` | r2 (`rev_6wkmtt73pypyrnaasvatynn2q4`) | SPEC-007: Optional Per-Product SSRF-Hardened Webhook Outbox & Minimal Metadata Delivery Contract |
+| [SPEC-008](./specs/SPEC-008.md) | `spec` | `accepted` | `supported` | r1 (`rev_7ddaebhoc2pnqxag75vslc7lra`) | SPEC-008: CLI Identity Administration, Native Local Keystore Login & Curator Telemetry Attachment Provider |
 | [CONF-001](./specs/CONF-001.md) | `conformance` | `accepted` | `supported` | r1 (`rev_tiup4wycaytixdn4jl7macn7va`) | CONF-001: Native JSON Ingest & Server-Side Sanitized DTO Conformance Suite |
 | [CONF-002](./specs/CONF-002.md) | `conformance` | `accepted` | `supported` | r1 (`rev_z3a5by35hipf43mifyxnyidiwi`) | CONF-002: Fingerprinting, Transactional Dedup & Issue FSM Conformance Suite |
 | [CONF-003](./specs/CONF-003.md) | `conformance` | `accepted` | `supported` | r3 (`rev_3cz6avzojja6aux2rrl26ctqke`) | CONF-003: Dual Auth Perimeter, Product & Global Admin RBAC & Key Custody Conformance Suite |
