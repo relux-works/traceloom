@@ -1,5 +1,5 @@
 {
-  "board_seq": 69,
+  "board_seq": 71,
   "edges": [
     {
       "kind": "supports",
@@ -166,8 +166,8 @@
       "entity_id": "ent_hberif3lrd3tbjeqb45tgjhs4q",
       "file": "specs/CONF-004.md",
       "key": "CONF-004",
-      "rev_id": "rev_eh7qa5hk524n5akiuvqnwb3t3a",
-      "rev_no": 1,
+      "rev_id": "rev_3wvisv7l6mc6csop77ipvrmrwe",
+      "rev_no": 2,
       "state": "accepted",
       "support_state": "supported",
       "title": "CONF-004: Scoped SQL Translation, Literal-Only FTS5 & Quota Admission Conformance Suite",

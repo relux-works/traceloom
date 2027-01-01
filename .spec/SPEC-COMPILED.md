@@ -1,6 +1,6 @@
 # TraceLoom — Unified Compiled Specification
 
-- **Board Sequence (`board_seq`):** `69`
+- **Board Sequence (`board_seq`):** `71`
 - **Published Nodes:** `11` (`10` support edges)
 
 ## Table of Contents
@@ -422,12 +422,12 @@ Shared language-neutral JSON conformance vectors (`vectors/conf-003-auth-rbac-ke
 
 ### CONF-004: Scoped SQL Translation, Literal-Only FTS5 & Quota Admission Conformance Suite
 
-- **Key:** `CONF-004` · **Type:** `conformance` · **State:** `accepted` · **Support:** `supported` · **Depth:** `2` · **Revision:** `r1` (`rev_eh7qa5hk524n5akiuvqnwb3t3a`)
+- **Key:** `CONF-004` · **Type:** `conformance` · **State:** `accepted` · **Support:** `supported` · **Depth:** `2` · **Revision:** `r2` (`rev_3wvisv7l6mc6csop77ipvrmrwe`)
 - **Grounded On:** `SPEC-004`
 
 # CONF-004: Scoped SQL Translation, Literal-Only FTS5 & Quota Admission Conformance Suite
 
-Shared language-neutral JSON conformance vectors (`vectors/conf-004-query-fts-storage.json`) verifying `SPEC-004`: bounded query-DSL read vs mutation registry separation, literal-only FTS5 phrase quoting & raw-operator rejection, `server_seq DESC` ordering without BM25 exposure, and admission/quota refusal codes (`429`/`503`/`507`).
+Shared language-neutral JSON conformance vectors (`vectors/conf-004-query-fts-storage.json`, 26 cases) verifying `SPEC-004`: bounded query-DSL read vs mutation registry separation (12), literal-only FTS5 phrase quoting & raw-operator rejection (8), `server_seq DESC` ordering without BM25 exposure, and admission/quota refusal codes `429`/`503`/`507` (6).
 
 ---
 
