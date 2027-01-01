@@ -91,11 +91,20 @@ impl Writer {
             let tx = lock.as_ref().ok_or(Overloaded)?;
             let permit = tx.try_reserve().map_err(|_| Overloaded)?;
             let bytes = bytes.max(1);
-            self.queued_bytes
-                .fetch_update(Relaxed, Relaxed, |n| {
-                    n.checked_add(bytes).filter(|&sum| sum <= self.cap)
-                })
-                .map_err(|_| Overloaded)?;
+            let mut current = self.queued_bytes.load(Relaxed);
+            loop {
+                let sum = current
+                    .checked_add(bytes)
+                    .filter(|&sum| sum <= self.cap)
+                    .ok_or(Overloaded)?;
+                match self
+                    .queued_bytes
+                    .compare_exchange_weak(current, sum, Relaxed, Relaxed)
+                {
+                    Ok(_) => break,
+                    Err(observed) => current = observed,
+                }
+            }
             let depth = tx.max_capacity() - tx.capacity();
             self.counters
                 .queue_depth_max
@@ -885,7 +894,7 @@ mod tests {
     async fn failed_commit_cannot_acknowledge_success() -> Result<(), Box<dyn std::error::Error>> {
         let root = tempfile::tempdir()?;
         let cfg = StoreConfig {
-            data_dir: root.path().join("data"),
+            data_dir: root.path().canonicalize()?.join("data"),
             ..StoreConfig::default()
         };
         let store = Store::open(cfg).await?;

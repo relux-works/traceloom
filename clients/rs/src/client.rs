@@ -61,7 +61,7 @@ pub enum ClientError {
 }
 
 enum Item {
-    Envelope(Envelope),
+    Envelope(Box<Envelope>),
     Spans(SpanBatch),
 }
 
@@ -157,7 +157,9 @@ impl TraceLoomClient {
         if env.event_id.is_empty() {
             env.event_id = self.event_id();
         }
-        self.shared.ring.try_push(Some(Item::Envelope(env)))
+        self.shared
+            .ring
+            .try_push(Some(Item::Envelope(Box::new(env))))
     }
 
     pub fn capture_spans(&self, batch: SpanBatch) -> bool {
