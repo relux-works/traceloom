@@ -4,6 +4,7 @@
 /clients/ts/dist-test/
 /webui/node_modules/
 /.DS_Store
+traceloom.lock
 *.db
 *.db-wal
 *.db-shm
