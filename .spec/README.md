@@ -3,7 +3,7 @@
 > Generated specification snapshot from published knowledge nodes (accepted, superseded, deprecated, retired). Do not hand-edit; regenerate from the source knowledge board.
 
 - **Project:** `TraceLoom`
-- **Board Sequence (`board_seq`):** `222`
+- **Board Sequence (`board_seq`):** `224`
 - **Published Nodes:** `17` (`17` epistemic edges)
 - **Artifacts:** [SPEC-COMPILED.md](./SPEC-COMPILED.md) · [spec-graph.json](./spec-graph.json) · `./specs/<KEY>.md`
 
@@ -22,7 +22,7 @@
 | [SPEC-008](./specs/SPEC-008.md) | `spec` | `accepted` | `supported` | r1 (`rev_7ddaebhoc2pnqxag75vslc7lra`) | SPEC-008: CLI Identity Administration, Native Local Keystore Login & Curator Telemetry Attachment Provider |
 | [CONF-001](./specs/CONF-001.md) | `conformance` | `accepted` | `supported` | r1 (`rev_tiup4wycaytixdn4jl7macn7va`) | CONF-001: Native JSON Ingest & Server-Side Sanitized DTO Conformance Suite |
 | [CONF-002](./specs/CONF-002.md) | `conformance` | `accepted` | `supported` | r1 (`rev_z3a5by35hipf43mifyxnyidiwi`) | CONF-002: Fingerprinting, Transactional Dedup & Issue FSM Conformance Suite |
-| [CONF-003](./specs/CONF-003.md) | `conformance` | `accepted` | `supported` | r3 (`rev_3cz6avzojja6aux2rrl26ctqke`) | CONF-003: Dual Auth Perimeter, Product & Global Admin RBAC & Key Custody Conformance Suite |
+| [CONF-003](./specs/CONF-003.md) | `conformance` | `accepted` | `supported` | r4 (`rev_5gezwx3gvv5navdjnupbglwwmi`) | CONF-003: Dual Auth Perimeter, Product & Global Admin RBAC & Key Custody Conformance Suite |
 | [CONF-004](./specs/CONF-004.md) | `conformance` | `accepted` | `supported` | r2 (`rev_3wvisv7l6mc6csop77ipvrmrwe`) | CONF-004: Scoped SQL Translation, Literal-Only FTS5 & Quota Admission Conformance Suite |
 | [CONF-005](./specs/CONF-005.md) | `conformance` | `accepted` | `supported` | r1 (`rev_6dh4e4xcbtrzctzmjpyxghwsau`) | CONF-005: Thin Client Retry Classification, Backoff & Ring Drop Conformance Suite |
 | [CONF-006](./specs/CONF-006.md) | `conformance` | `accepted` | `supported` | r3 (`rev_z6ufq54mbsmluyctxzdn4kjo2i`) | CONF-006: WebUI Read-Only CSP, Overview Board, Origin/Host & DOM Hygiene Conformance Suite |
