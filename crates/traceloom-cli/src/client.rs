@@ -5,9 +5,11 @@ use reqwest::{
     header::{AUTHORIZATION, HeaderValue},
 };
 use seallink_sdk::cli_auth::validate_base_url;
+use serde::Serialize;
 use serde_json::Value;
+use zeroize::Zeroizing;
 
-use crate::{CliError, output::MAX_RESPONSE_BYTES};
+use crate::{CliError, output::MAX_RESPONSE_BYTES, sso::IdentityFilter};
 
 pub(crate) const TIMEOUT: Duration = Duration::from_secs(30);
 pub(crate) const STATUS_PATH: &str = "/auth/me";
@@ -16,8 +18,20 @@ pub(crate) const LOGOUT_PATH: &str = "/auth/logout";
 pub(crate) struct Request {
     pub path: String,
     method: Method,
-    body: Option<Value>,
+    body: Body,
+    pub grants: Option<IdentityFilter>,
     pub authenticated: bool,
+}
+
+enum Body {
+    Empty,
+    Json(Value),
+    Invite(Zeroizing<String>),
+}
+
+#[derive(Serialize)]
+struct Registration<'a> {
+    invite_token: &'a str,
 }
 
 impl Request {
@@ -25,18 +39,35 @@ impl Request {
         Self {
             path: path.into(),
             method: Method::GET,
-            body: None,
+            body: Body::Empty,
+            grants: None,
             authenticated: true,
         }
     }
 
     pub(crate) fn post(path: impl Into<String>, body: Value) -> Self {
         Self {
-            path: path.into(),
             method: Method::POST,
-            body: Some(body),
-            authenticated: true,
+            body: Body::Json(body),
+            ..Self::get(path)
         }
+    }
+
+    pub(crate) fn register(path: &str, invite: Zeroizing<String>) -> Self {
+        Self {
+            method: Method::POST,
+            body: Body::Invite(invite),
+            ..Self::get(path)
+        }
+    }
+
+    pub(crate) fn secrets<'a>(&'a self, token: Option<&'a str>) -> Vec<&'a str> {
+        let mut secrets: Vec<_> = token.into_iter().collect();
+        if let Body::Invite(invite) = &self.body {
+            secrets.push(invite.as_str());
+            secrets.sort_by_key(|s| std::cmp::Reverse(s.len()));
+        }
+        secrets
     }
 
     pub(crate) fn put(path: impl Into<String>, body: Value) -> Self {
@@ -84,14 +115,18 @@ impl ApiClient {
 
     pub(crate) async fn send(
         &self,
-        request: Request,
+        request: &Request,
         token: Option<&str>,
     ) -> Result<Value, CliError> {
         let url = format!("{}{}", self.base_url, request.path);
-        let mut outgoing = self.http.request(request.method, url);
-        if let Some(body) = request.body {
-            outgoing = outgoing.json(&body);
-        }
+        let outgoing = self.http.request(request.method.clone(), url);
+        let mut outgoing = match &request.body {
+            Body::Empty => outgoing,
+            Body::Json(body) => outgoing.json(body),
+            Body::Invite(token) => outgoing.json(&Registration {
+                invite_token: token.as_str(),
+            }),
+        };
         if let Some(token) = token.filter(|_| request.authenticated) {
             let mut value =
                 HeaderValue::from_str(&format!("Bearer {token}")).map_err(|_| invalid_token())?;
@@ -119,7 +154,7 @@ impl ApiClient {
             bytes.extend_from_slice(&chunk);
         }
         if !status.is_success() {
-            return Err(CliError::server(status, &bytes, token));
+            return Err(CliError::server(status, &bytes, &request.secrets(token)));
         }
         if bytes.is_empty() {
             return Ok(Value::Null);

@@ -93,7 +93,29 @@ fn redact(mut text: String, secrets: &[&str]) -> String {
 }
 
 fn scrub(text: &str, secrets: &[&str]) -> String {
-    redact(strip_control_chars(text), secrets)
+    let redacted = redact(text.to_owned(), secrets);
+    redact(strip_control_chars(&redacted), secrets)
+}
+
+// The admin API returns audit metadata only. Never surface credentials from
+// unexpected fields, even if a value differs from the credentials sent.
+pub(crate) fn scrub_sso_fields(value: &mut Value) {
+    match value {
+        Value::Array(rows) => rows.iter_mut().for_each(scrub_sso_fields),
+        Value::Object(fields) => {
+            for (name, field) in fields {
+                if ["token", "invite_token", "session_token", "authorization"]
+                    .iter()
+                    .any(|key| name.eq_ignore_ascii_case(key))
+                {
+                    *field = Value::String("[REDACTED]".into());
+                } else {
+                    scrub_sso_fields(field);
+                }
+            }
+        }
+        _ => (),
+    }
 }
 
 #[derive(Debug, Serialize)]
@@ -157,10 +179,9 @@ impl CliError {
         }
     }
 
-    pub(crate) fn server(status: StatusCode, body: &[u8], token: Option<&str>) -> Self {
-        let secrets: Vec<_> = token.into_iter().collect();
+    pub(crate) fn server(status: StatusCode, body: &[u8], secrets: &[&str]) -> Self {
         let mut error = Self::response_error(status, "HTTP_ERROR", "Server refused the request.");
-        let clean = |text: &str| scrub(text, &secrets).chars().take(512).collect::<String>();
+        let clean = |text: &str| scrub(text, secrets).chars().take(512).collect::<String>();
         if let Ok(problem) = ProblemDetails::from_json_bytes(body) {
             error.code = clean(problem.code().as_str());
             error.message = clean(if problem.detail().is_empty() {
