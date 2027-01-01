@@ -16,10 +16,9 @@ use seallink_sdk::axum::{
 };
 use serde_json::json;
 use tokio::time::timeout;
-use tower_http::set_header::SetResponseHeaderLayer;
 use traceloom_core::{CoreError, envelope::validate_transport_headers};
 
-use crate::{AppState, admission::Admission, api, ingest};
+use crate::{AppState, admission::Admission, api, ingest, webui};
 
 #[derive(Clone, Copy)]
 pub(crate) enum Route {
@@ -34,6 +33,7 @@ pub(crate) enum Route {
     Revoke,
     CreateProduct,
     ListProducts,
+    UiProducts,
     Archive,
 }
 
@@ -50,6 +50,8 @@ pub fn router(state: AppState) -> Router {
     let send = |op: Route| post(handle).layer(Extension(op));
     let read = |op: Route| get(handle).layer(Extension(op));
     Router::new()
+        .merge(webui::assets())
+        .route("/v1/ui/products", read(UiProducts))
         .route("/healthz", get(|| async { Json(json!({"status": "ok"})) }))
         .route(
             "/v1/ingest/envelope",
@@ -82,16 +84,9 @@ pub fn router(state: AppState) -> Router {
         .fallback(|ctx: RequestContext| async move { problem(&ctx, CoreError::NotFound) })
         .layer(DefaultBodyLimit::max(64 * 1024))
         .merge(sessions)
-        .layer(middleware::from_fn_with_state(state.loopback, check_host))
+        .layer(middleware::from_fn_with_state(state.clone(), check_host))
         .layer(ObsTraceLayer::edge())
-        .layer(SetResponseHeaderLayer::overriding(
-            header::CACHE_CONTROL,
-            HeaderValue::from_static("no-store"),
-        ))
-        .layer(SetResponseHeaderLayer::overriding(
-            header::X_CONTENT_TYPE_OPTIONS,
-            HeaderValue::from_static("nosniff"),
-        ))
+        .layer(middleware::map_response(webui::secure_response))
         .with_state(state)
 }
 
@@ -125,30 +120,16 @@ async fn admit_sdk_body(
 }
 
 async fn check_host(
-    State(loopback): State<bool>,
+    State(state): State<AppState>,
     ctx: RequestContext,
     request: Request,
     next: Next,
 ) -> Response {
-    if loopback && let Some(host) = request.headers().get(header::HOST) {
-        let allowed = host
-            .to_str()
-            .ok()
-            .and_then(|v| v.parse::<http::uri::Authority>().ok())
-            .is_some_and(|a| {
-                let host = a.host();
-                !a.as_str().contains('@')
-                    && (host.eq_ignore_ascii_case("localhost")
-                        || host
-                            .trim_matches(['[', ']'])
-                            .parse::<std::net::IpAddr>()
-                            .is_ok_and(|ip| ip.is_loopback()))
-            });
-        if !allowed {
-            let mut response = problem(&ctx, CoreError::Forbidden);
-            close(&mut response);
-            return response;
-        }
+    if let Err(error) = webui::check_request(&state, &request) {
+        let mut response = problem(&ctx, error);
+        close(&mut response);
+        Input::new(request).drain().await;
+        return response;
     }
     next.run(request).await
 }
@@ -175,15 +156,10 @@ async fn handle(
     Extension(route): Extension<Route>,
     request: Request,
 ) -> Response {
-    let (parts, body) = request.into_parts();
-    let mut input = Input {
-        parts,
-        body,
-        consumed: false,
-        failed: false,
-    };
+    let mut input = Input::new(request);
     let result = match route {
         Route::Envelope | Route::Spans => ingest::receive(&state, route, &mut input).await,
+        Route::UiProducts => webui::products(&state, &mut input.parts).await,
         _ => api::execute(&state, route, &mut input).await,
     };
     let mut response = result.unwrap_or_else(|e| problem(&ctx, e));
@@ -234,6 +210,16 @@ fn body_reservation(headers: &HeaderMap, cap: usize) -> Result<usize, CoreError>
 }
 
 impl Input {
+    fn new(request: Request) -> Self {
+        let (parts, body) = request.into_parts();
+        Self {
+            parts,
+            body,
+            consumed: false,
+            failed: false,
+        }
+    }
+
     /// Return the reservation needed before polling the first frame.
     pub fn body_limit(&self, cap: usize) -> Result<usize, CoreError> {
         let headers = &self.parts.headers;

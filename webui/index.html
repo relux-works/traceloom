@@ -1,0 +1,120 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>TraceLoom · Telemetry explorer</title>
+  <link rel="stylesheet" href="/assets/styles.css">
+  <script type="module" src="/assets/app.js"></script>
+</head>
+<body>
+  <a class="skip" href="#main">Skip to content</a>
+  <header>
+    <div class="bar wrap">
+      <div class="brand">
+        <svg width="34" height="34" viewBox="0 0 36 36" aria-hidden="true">
+          <rect width="36" height="36" rx="9" fill="#075e55"/>
+          <path d="M7 10h5c8 0 4 16 12 16h5M7 18h22M7 26h5c8 0 4-16 12-16h5" stroke="#a2f6d2" stroke-width="2.6" stroke-linecap="round" fill="none"/>
+        </svg>
+        TraceLoom
+      </div>
+      <span class="readonly">Read only</span>
+      <div id="account" hidden>
+        <span id="identity"></span>
+        <button id="logout" type="button">Sign out</button>
+      </div>
+    </div>
+  </header>
+
+  <main class="wrap" id="main" tabindex="-1">
+    <noscript>Enable JavaScript to sign in and explore issues.</noscript>
+    <p role="status" id="notice">Checking your session…</p>
+    <section class="login panel" id="login" aria-labelledby="signin-title" hidden>
+      <div class="intro">
+        <div class="kicker">Telemetry explorer</div>
+        <h2>From issue to trace</h2>
+        <p>Inspect stack frames, review recent events and follow requests across services.</p>
+        <svg viewBox="0 0 420 190" fill="none" aria-hidden="true">
+          <g stroke="#568782" stroke-dasharray="2 6">
+            <path d="M62 10v176M155 10v176M270 10v176M355 10v176"/>
+          </g>
+          <g stroke-width="3">
+            <path d="M0 47h105c50 0 50 96 100 96h215" stroke="#b5b9ff"/>
+            <path d="M0 143h77c50 0 50-96 100-96h243" stroke="#f6c675"/>
+            <path d="M0 95h170c50 0 50-48 100-48s50 48 100 48h50" stroke="#65e1ba"/>
+          </g>
+          <g stroke="#103b38" stroke-width="4">
+            <circle cx="62" cy="143" r="8" fill="#f6c675"/>
+            <circle cx="155" cy="95" r="8" fill="#65e1ba"/>
+            <circle cx="270" cy="47" r="10" fill="#65e1ba"/>
+            <circle cx="355" cy="143" r="8" fill="#b5b9ff"/>
+          </g>
+        </svg>
+      </div>
+      <div class="signin">
+        <h1 id="signin-title">Sign in with SealLink</h1>
+        <p id="methods"></p>
+        <p>Request a challenge and sign it locally with your SealLink identity. Keep your private key on your device.</p>
+        <button id="challenge" type="button" class="primary">Request challenge</button>
+        <form id="verify" autocomplete="off" hidden>
+          <div id="draft"></div>
+          <label for="signed">Signed challenge JSON</label>
+          <textarea id="signed" rows="5" required spellcheck="false" autocapitalize="off"></textarea>
+          <button type="submit" class="primary">Verify and sign in</button>
+        </form>
+        <p role="alert" id="auth-error"></p>
+        <section class="cli">
+          <h2>Sign in to the CLI</h2>
+          <code id="login-hint"></code>
+        </section>
+      </div>
+    </section>
+
+    <section id="explorer" aria-labelledby="title" hidden>
+      <div class="heading">
+        <h1 id="title">Issue explorer</h1>
+        <label for="product">Product</label>
+        <select id="product"></select>
+        <button id="refresh" type="button">Refresh</button>
+      </div>
+      <div id="workspace" hidden>
+        <dl class="stats panel" aria-label="Product totals">
+          <div><dt>Issues</dt><dd id="issues">—</dd></div>
+          <div><dt>Events</dt><dd id="events">—</dd></div>
+          <div><dt>Spans</dt><dd id="spans">—</dd></div>
+          <div><dt>Occurrences</dt><dd id="occurrences">—</dd></div>
+        </dl>
+        <form class="filters" id="filters" role="search" autocomplete="off">
+          <label>Search events
+            <input type="search" id="search" placeholder="Literal words or a quoted phrase" maxlength="256">
+          </label>
+          <label>Environment
+            <input type="text" id="env" placeholder="All" pattern="[a-z0-9][a-z0-9_\-]{0,31}" maxlength="32" title="Use a lowercase environment ID" autocapitalize="off">
+          </label>
+          <label>State
+            <select id="state">
+              <option value="">All</option>
+              <option value="open">Open</option>
+              <option value="regressed">Regressed</option>
+              <option value="triaged">Triaged</option>
+              <option value="muted">Muted</option>
+              <option value="resolved">Resolved</option>
+            </select>
+          </label>
+          <label class="toggle"><input type="checkbox" id="regressions"> Regressions</label>
+          <button class="primary" type="submit">Apply</button>
+          <button type="reset">Clear</button>
+        </form>
+        <div class="columns">
+          <section class="panel results" id="results" aria-labelledby="list-title" tabindex="-1">
+            <h2 id="list-title">Issues</h2>
+            <p id="count" role="status"></p>
+            <ul id="list"></ul>
+          </section>
+          <article id="detail" class="panel" aria-label="Issue details" tabindex="-1"></article>
+        </div>
+      </div>
+    </section>
+  </main>
+</body>
+</html>

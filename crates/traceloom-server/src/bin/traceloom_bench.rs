@@ -864,6 +864,7 @@ async fn benchmark(opts: &Options) -> Result<Value> {
     )?;
     let cfg = ServerConfig {
         listen: "127.0.0.1:0".parse()?,
+        allowed_hosts: Vec::new(),
         data_dir: root,
         seallink_service_id: "traceloom".into(),
         seallink_network: "regtest".into(),
