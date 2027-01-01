@@ -34,7 +34,7 @@ const OTHER: &str = "https://other.example.test";
 #[derive(Deserialize)]
 struct Suite {
     expected_csp: String,
-    csp_header_cases: [Asset; 4],
+    csp_header_cases: [Asset; 5],
     origin_cookie_cases: [Origin; 8],
     host_allowlist_cases: [Host; 7],
     static_asset_hygiene_cases: [Hygiene; 5],
@@ -242,6 +242,7 @@ async fn conf_006_embedded_assets_and_hygiene() -> Test {
         let source = match case.path.as_str() {
             "/" | "/ui" => include_str!("../../../webui/index.html"),
             "/assets/app.js" => include_str!("../../../webui/app.js"),
+            "/assets/tokens.css" => include_str!("../../../webui/tokens.css"),
             "/assets/styles.css" => include_str!("../../../webui/styles.css"),
             _ => return Err("unexpected asset vector".into()),
         };
@@ -259,19 +260,18 @@ async fn conf_006_embedded_assets_and_hygiene() -> Test {
         if case.path == "/" {
             assert_eq!(source.matches("<script").count(), 1);
             assert!(source.contains(r#"<script type="module" src="/assets/app.js"></script>"#));
+            assert!(source.contains(r#"href="/assets/tokens.css""#));
             assert!(source.contains(r#"href="/assets/styles.css""#));
             assert!(!source.contains(" style="));
+            assert!(!source.contains("<form"));
+        }
+        if case.path == "/assets/app.js" {
+            assert_eq!(source.matches("localStorage").count(), 2);
+            assert!(source.contains(r#"const themeKey = "traceloom_ui_theme_v1";"#));
+            assert!(source.contains("localStorage.setItem(themeKey, theme)"));
+            assert!(source.contains("localStorage.getItem(themeKey)"));
         }
     }
-    let tokens = checked(server.get("/assets/tokens.css"), 200).await?;
-    assert_eq!(
-        tokens.headers()[header::CONTENT_TYPE],
-        "text/css; charset=utf-8"
-    );
-    assert_eq!(
-        tokens.bytes().await?.as_ref(),
-        include_bytes!("../../../webui/tokens.css")
-    );
     // A webhook link must serve the same static shell before sign-in.
     let link = server.get("/ui?product=prod-a&issue=iss_0123456789abcdef");
     assert_eq!(
