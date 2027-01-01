@@ -1,5 +1,5 @@
 {
-  "board_seq": 114,
+  "board_seq": 116,
   "edges": [
     {
       "kind": "supports",
@@ -65,6 +65,11 @@
       "kind": "supports",
       "source": "SPEC-006",
       "target": "CONF-006"
+    },
+    {
+      "kind": "supports",
+      "source": "SPEC-007",
+      "target": "CONF-007"
     }
   ],
   "nodes": [
@@ -235,6 +240,18 @@
       "support_state": "supported",
       "title": "CONF-006: WebUI Read-Only CSP, Origin/Host & DOM Text-Only Conformance Suite",
       "type": "conformance"
+    },
+    {
+      "depth": 2,
+      "entity_id": "ent_wjm6weqwh6i5wruxgq57kklo6i",
+      "file": "specs/CONF-007.md",
+      "key": "CONF-007",
+      "rev_id": "rev_6cdittchych2icqq6ftqumpvce",
+      "rev_no": 1,
+      "state": "accepted",
+      "support_state": "supported",
+      "title": "CONF-007: Webhook Outbox Idempotency, SSRF Refusal & Minimal Payload Conformance Suite",
+      "type": "conformance"
     }
   ],
   "project_name": "TraceLoom",
@@ -242,14 +259,14 @@
   "schema": "spec-graph/v2",
   "stats": {
     "by_state": {
-      "accepted": 14
+      "accepted": 15
     },
     "by_type": {
       "axiom": 1,
-      "conformance": 6,
+      "conformance": 7,
       "spec": 7
     },
-    "support_edges": 13,
-    "total_nodes": 14
+    "support_edges": 14,
+    "total_nodes": 15
   }
 }

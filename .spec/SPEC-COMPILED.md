@@ -1,7 +1,7 @@
 # TraceLoom — Unified Compiled Specification
 
-- **Board Sequence (`board_seq`):** `114`
-- **Published Nodes:** `14` (`13` support edges)
+- **Board Sequence (`board_seq`):** `116`
+- **Published Nodes:** `15` (`14` support edges)
 
 ## Table of Contents
 
@@ -22,6 +22,7 @@
   - [`CONF-004` — CONF-004: Scoped SQL Translation, Literal-Only FTS5 & Quota Admission Conformance Suite](./specs/CONF-004.md) (`accepted`)
   - [`CONF-005` — CONF-005: Thin Client Retry Classification, Backoff & Ring Drop Conformance Suite](./specs/CONF-005.md) (`accepted`)
   - [`CONF-006` — CONF-006: WebUI Read-Only CSP, Origin/Host & DOM Text-Only Conformance Suite](./specs/CONF-006.md) (`accepted`)
+  - [`CONF-007` — CONF-007: Webhook Outbox Idempotency, SSRF Refusal & Minimal Payload Conformance Suite](./specs/CONF-007.md) (`accepted`)
 
 ---
 
@@ -467,6 +468,7 @@ Response headers invariant on all WebUI routes (`/`, `/ui`, `/assets/*`):
 
 - **Key:** `SPEC-007` · **Type:** `spec` · **State:** `accepted` · **Support:** `supported` · **Depth:** `1` · **Revision:** `r1` (`rev_qz2xzyrpx6takjirm4ma363qzm`)
 - **Grounded On:** `AXIOM-001`
+- **Supports:** `CONF-007`
 
 # SPEC-007: Optional Per-Product SSRF-Hardened Webhook Outbox & Minimal Metadata Delivery Contract
 
@@ -621,6 +623,38 @@ Covers stored XSS sink regression, inline script/style drift, CSRF via missing o
 | `origin_cookie_cases` | 8 | `traceloom-server` cookie `Origin` middleware |
 | `host_allowlist_cases` | 7 | `traceloom-server` `Host` allowlist middleware |
 | `static_asset_hygiene_cases` | 5 | Embedded `webui/{index.html,app.js,styles.css}` |
+
+---
+
+### CONF-007: Webhook Outbox Idempotency, SSRF Refusal & Minimal Payload Conformance Suite
+
+- **Key:** `CONF-007` · **Type:** `conformance` · **State:** `accepted` · **Support:** `supported` · **Depth:** `2` · **Revision:** `r1` (`rev_6cdittchych2icqq6ftqumpvce`)
+- **Grounded On:** `SPEC-007`
+
+# CONF-007: Webhook Outbox Idempotency, SSRF Refusal & Minimal Payload Conformance Suite
+
+## 1. Scope & Non-Goals
+Executable language-neutral conformance vector suite (`vectors/conf-007-webhook-outbox.json`) verifying `SPEC-007` webhook `notification_id` hashing, SSRF URL and IP/IPv6-mapped-IPv4 blocking, minimal 8-field metadata-only payloads, and retry/drop classification.
+
+## 2. Terminology & Rules
+Normative terms ("MUST", "MUST NOT", "REQUIRED") follow RFC 2119 and RFC 8174. Every case in `vectors/conf-007-webhook-outbox.json` MUST be executed by `traceloom-core` and `traceloom-server` conformance tests.
+
+## 3. State Machine & Data Model
+Four vector groups: `notification_id_cases` (4 cases), `ssrf_url_cases` (8 cases), `ssrf_ip_cases` (14 cases), `retry_and_payload_cases` (6 cases) totaling 32 cases.
+
+## 4. Closed Contract & Refusal Codes
+All disallowed URLs/IPs MUST fail closed (`VALIDATION_FAILED` at config time, SSRF drop at connect time). Outbound webhook payloads MUST contain ONLY the closed 8 metadata fields and MUST exclude raw event messages, stacktraces, tags, and secrets.
+
+## 5. Honest Threat Model
+Covers SSRF against RFC 1918, loopback, link-local cloud metadata (`169.254.169.254`), CGNAT (`100.64.0.0/10`), IPv6 ULA/link-local/loopback, and IPv4-mapped IPv6 (`::ffff:127.0.0.1`, `::ffff:169.254.169.254`, `::ffff:10.0.0.1`), plus permanent 4xx non-retry and metadata-only payload redaction.
+
+## 6. Conformance Matrix
+| Group | Count | Target |
+|---|---:|---|
+| `notification_id_cases` | 4 | `traceloom-core::webhook` |
+| `ssrf_url_cases` | 8 | `traceloom-core::webhook` |
+| `ssrf_ip_cases` | 14 | `traceloom-core::webhook` & `traceloom-server::webhook` |
+| `retry_and_payload_cases` | 6 | `traceloom-core::webhook` & `traceloom-store` |
 
 ---
 

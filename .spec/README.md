@@ -3,8 +3,8 @@
 > Generated specification snapshot from published knowledge nodes (accepted, superseded, deprecated, retired). Do not hand-edit; regenerate from the source knowledge board.
 
 - **Project:** `TraceLoom`
-- **Board Sequence (`board_seq`):** `114`
-- **Published Nodes:** `14` (`13` epistemic edges)
+- **Board Sequence (`board_seq`):** `116`
+- **Published Nodes:** `15` (`14` epistemic edges)
 - **Artifacts:** [SPEC-COMPILED.md](./SPEC-COMPILED.md) · [spec-graph.json](./spec-graph.json) · `./specs/<KEY>.md`
 
 ## Table of Contents & Status
@@ -25,3 +25,4 @@
 | [CONF-004](./specs/CONF-004.md) | `conformance` | `accepted` | `supported` | r2 (`rev_3wvisv7l6mc6csop77ipvrmrwe`) | CONF-004: Scoped SQL Translation, Literal-Only FTS5 & Quota Admission Conformance Suite |
 | [CONF-005](./specs/CONF-005.md) | `conformance` | `accepted` | `supported` | r1 (`rev_6dh4e4xcbtrzctzmjpyxghwsau`) | CONF-005: Thin Client Retry Classification, Backoff & Ring Drop Conformance Suite |
 | [CONF-006](./specs/CONF-006.md) | `conformance` | `accepted` | `supported` | r1 (`rev_3r3gowyrf36pne4e22obfjy7ca`) | CONF-006: WebUI Read-Only CSP, Origin/Host & DOM Text-Only Conformance Suite |
+| [CONF-007](./specs/CONF-007.md) | `conformance` | `accepted` | `supported` | r1 (`rev_6cdittchych2icqq6ftqumpvce`) | CONF-007: Webhook Outbox Idempotency, SSRF Refusal & Minimal Payload Conformance Suite |
