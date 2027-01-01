@@ -14,6 +14,7 @@ pub mod query;
 pub mod rbac;
 pub mod sanitize;
 pub mod scope;
+pub mod webhook;
 
 pub use envelope::{SanitizedEnvelope, SanitizedSpanBatch};
 pub use error::CoreError;

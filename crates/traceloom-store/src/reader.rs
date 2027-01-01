@@ -43,6 +43,25 @@ pub fn product(r: &Row<'_>) -> rusqlite::Result<ProductRecord> {
     })
 }
 
+pub fn webhook(db: &Connection, p: &str) -> DbResult<WebhookConfigRecord> {
+    Ok(db
+        .prepare_cached(
+            "SELECT enabled,url,cooldown_secs,max_per_hour,updated_at
+             FROM product_webhooks WHERE product_id=?1",
+        )?
+        .query_row([p], |r| {
+            Ok(WebhookConfigRecord {
+                enabled: r.get(0)?,
+                url: r.get(1)?,
+                cooldown_secs: r.get(2)?,
+                max_per_hour: r.get(3)?,
+                updated_at: r.get(4)?,
+            })
+        })
+        .optional()?
+        .unwrap_or_default())
+}
+
 pub fn key_state(r: &Row<'_>, column: usize) -> rusqlite::Result<KeyState> {
     match r.get::<_, String>(column)?.as_str() {
         "active" => Ok(KeyState::Active),
@@ -248,6 +267,18 @@ impl Store {
             [], product)).await
     }
 
+    pub async fn get_webhook(
+        &self,
+        scope: &AuthorizedProductScope,
+    ) -> Result<WebhookConfigRecord, CoreError> {
+        let p = scope.product_id().to_owned();
+        self.read(move |db| {
+            require_active(db, &p)?;
+            webhook(db, &p)
+        })
+        .await
+    }
+
     pub async fn list_ingest_keys(
         &self,
         scope: &AuthorizedProductScope,
@@ -312,5 +343,30 @@ impl Store {
                     timestamp_ns: r.get::<_, String>(10)?.parse().map_err(|_| Error::InvalidQuery)?,
                 }))
         }).await
+    }
+}
+
+impl Store {
+    /// Hold the product gate through POST and settlement. A due snapshot can
+    /// become stale while waiting for a delete, an edit or another dispatcher.
+    pub async fn begin_outbox_delivery(
+        &self,
+        entry: &OutboxEntry,
+        now: i64,
+    ) -> Result<Option<tokio::sync::OwnedMutexGuard<()>>, CoreError> {
+        let gate = self.webhook_gate(&entry.product_id).await?;
+        let (p, id, attempts) = (entry.product_id.clone(), entry.id, entry.attempts);
+        let pending: bool = self
+            .read(move |db| {
+                Ok(db
+                    .prepare_cached(
+                        "SELECT EXISTS(SELECT 1 FROM notification_outbox
+                         WHERE id=?1 AND product_id=?2 AND status='pending'
+                         AND attempts=?3 AND attempts<3 AND next_attempt_at<=?4 AND expires_at>?4)",
+                    )?
+                    .query_row(params![id, p, attempts, now], |r| r.get(0))?)
+            })
+            .await?;
+        Ok(pending.then_some(gate))
     }
 }

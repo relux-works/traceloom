@@ -8,6 +8,7 @@ pub mod config;
 mod ingest;
 pub mod rbac;
 mod router;
+mod webhook;
 
 use std::sync::Arc;
 
@@ -18,6 +19,7 @@ use traceloom_store::Store;
 use admission::Admission;
 pub use config::{ServerConfig, StartupError};
 pub use router::router;
+pub use webhook::WebhookWorker;
 
 #[derive(Clone)]
 pub struct AppState {
@@ -26,6 +28,7 @@ pub struct AppState {
     roles: Arc<RoleRegistry>,
     admission: Arc<Admission>,
     loopback: bool,
+    allow_loopback_webhook_http: bool,
 }
 
 impl FromRef<AppState> for SsoState {
@@ -59,7 +62,18 @@ impl AppState {
             roles,
             admission,
             loopback: config.listen.ip().is_loopback(),
+            allow_loopback_webhook_http: config.allow_loopback_webhook_http,
         })
+    }
+
+    #[must_use]
+    pub fn start_webhook_worker(&self) -> WebhookWorker {
+        let sdk = self.sso.sdk.clone();
+        WebhookWorker::start(
+            self.store.clone(),
+            Arc::new(move || sdk.now()),
+            self.allow_loopback_webhook_http,
+        )
     }
 
     #[must_use]

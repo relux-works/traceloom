@@ -1,25 +1,29 @@
 use crate::{Counters, DbResult, Readers, Store, StoreConfig, reader, schema, types::*};
 use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
 use std::{
-    collections::VecDeque,
+    collections::{HashMap, VecDeque},
     sync::{
-        Arc, Mutex,
+        Arc, Mutex, Weak,
         atomic::{AtomicUsize, Ordering::Relaxed},
     },
     thread,
     time::{Duration, Instant},
 };
-use tokio::sync::{mpsc, oneshot, watch};
+use tokio::sync::{Mutex as AsyncMutex, Notify, OwnedMutexGuard, mpsc, oneshot, watch};
 use traceloom_core::{
     AuthorizedIngestScope, AuthorizedProductScope,
     CoreError::{self, *},
     SanitizedEnvelope, SanitizedSpanBatch,
     fingerprint::compute_fingerprint_v1,
-    fsm::{self, EventIngestOutcome},
+    fsm::{self, EventIngestOutcome, IssueState},
     keys::generate_ingest_key,
     query::MutationCmd,
     sanitize::sanitize_text,
     scope::{validate_env, validate_product_id},
+    webhook::{
+        WebhookOutcome, WebhookPayload, WebhookState, compute_notification_id_v1,
+        validate_webhook_url, webhook_backoff_secs,
+    },
 };
 
 struct Reservation(Arc<AtomicUsize>, usize);
@@ -53,8 +57,11 @@ struct Command {
     _charge: Reservation,
 }
 
+type WebhookGates = Arc<Mutex<HashMap<String, Weak<AsyncMutex<()>>>>>;
+
 #[derive(Clone)]
 pub(crate) struct Writer {
+    webhook_gates: WebhookGates,
     sender: Arc<Mutex<Option<mpsc::Sender<Command>>>>,
     queued_bytes: Arc<AtomicUsize>,
     cap: usize,
@@ -162,6 +169,7 @@ pub fn start(
         })
         .map_err(|_| Overloaded)?;
     Ok(Writer {
+        webhook_gates: Arc::default(),
         sender: Arc::new(Mutex::new(Some(tx))),
         queued_bytes: Arc::default(),
         cap,
@@ -187,11 +195,20 @@ fn drain(rx: &mut mpsc::Receiver<Command>, first: Command, c: &StoreConfig) -> V
     batch
 }
 
+// Snapshot with each savepoint. Publish only after the FULL commit succeeds.
+#[derive(Clone, Copy, Default)]
+struct CommitEffects {
+    evicted: u64,
+    dropped: u64,
+    delivered: u64,
+    enqueued: bool,
+}
+
 struct Write<'a> {
     db: &'a Connection,
     cfg: &'a StoreConfig,
     disk: &'a mut Option<(Instant, bool)>,
-    evicted: u64,
+    effects: CommitEffects,
 }
 
 fn commit(
@@ -200,13 +217,13 @@ fn commit(
     disk: &mut Option<(Instant, bool)>,
     batch: &mut VecDeque<Command>,
     replies: &mut Vec<(Kind, Reply)>,
-) -> DbResult<u64> {
+) -> DbResult<CommitEffects> {
     let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
     let mut ctx = Write {
         db: &tx,
         cfg,
         disk,
-        evicted: 0,
+        effects: CommitEffects::default(),
     };
     // A lone failure can roll back the transaction itself. In a shared batch
     // the rollback point must precede partial span inserts or sequence advances.
@@ -216,14 +233,14 @@ fn commit(
             tx.prepare_cached("SAVEPOINT item")?.execute([])?;
         }
         let cmd = batch.pop_front().ok_or(Overloaded)?;
-        let before = ctx.evicted;
+        let before = ctx.effects;
         let (outcome, reply) = (cmd.work)(Ok(&mut ctx));
         replies.push((cmd.kind, reply));
         match outcome {
             Outcome::Applied => {}
             Outcome::Refused(_) if shared => {
                 tx.prepare_cached("ROLLBACK TO item")?.execute([])?;
-                ctx.evicted = before;
+                ctx.effects = before;
             }
             Outcome::Refused(e) | Outcome::Abort(e) => return Err(e.into()),
         }
@@ -231,9 +248,9 @@ fn commit(
             tx.prepare_cached("RELEASE item")?.execute([])?;
         }
     }
-    let evicted = ctx.evicted;
+    let effects = ctx.effects;
     tx.commit()?;
-    Ok(evicted)
+    Ok(effects)
 }
 
 fn wal_size(c: &StoreConfig, stats: &Counters) -> u64 {
@@ -287,7 +304,7 @@ fn run(db: &mut Connection, c: &StoreConfig, stats: &Counters, rx: &mut mpsc::Re
         let mut replies = Vec::with_capacity(batch.len());
         stats.batches_total.fetch_add(1, Relaxed);
         let result = commit(db, c, &mut disk, &mut batch, &mut replies);
-        let evicted = match result {
+        let effects = match result {
             Ok(n) => n,
             Err(e) => {
                 let error = stats.error(e);
@@ -301,7 +318,12 @@ fn run(db: &mut Connection, c: &StoreConfig, stats: &Counters, rx: &mut mpsc::Re
                 continue;
             }
         };
-        stats.events_evicted.fetch_add(evicted, Relaxed);
+        stats.events_evicted.fetch_add(effects.evicted, Relaxed);
+        stats.outbox_dropped_total.fetch_add(effects.dropped, Relaxed);
+        stats.outbox_delivered_total.fetch_add(effects.delivered, Relaxed);
+        if effects.enqueued {
+            stats.outbox_notify.notify_one();
+        }
         let commits = stats.commits_total.fetch_add(1, Relaxed) + 1;
         // Acknowledge committed ingest/admin callers immediately before maintenance.
         let mut maintenance_replies = Vec::new();
@@ -387,8 +409,10 @@ impl Store {
     pub async fn archive_product(&self, product_id: &str) -> Result<ProductRecord, CoreError> {
         validate_product_id(product_id)?;
         let p = product_id.to_owned();
+        let _gate = self.webhook_gate(&p).await?;
         self.writer
             .submit(Kind::Admin, p.len(), move |w| {
+                w.cancel_outbox(&p)?;
                 Ok(w.db
                     .query_row(
                         "UPDATE products SET archived=1 WHERE product_id=?1
@@ -406,13 +430,175 @@ impl Store {
         &self,
         scope: &AuthorizedProductScope,
         bytes: usize,
-        op: impl FnOnce(&Write<'_>, &str) -> DbResult<T> + Send + 'static,
+        op: impl FnOnce(&mut Write<'_>, &str) -> DbResult<T> + Send + 'static,
     ) -> Result<T, CoreError> {
         let p = scope.product_id().to_owned();
         self.writer
             .submit(Kind::Admin, bytes + p.len(), move |w| {
                 reader::require_active(w.db, &p)?;
                 op(w, &p)
+            })
+            .await
+    }
+
+    #[must_use]
+    pub fn outbox_notify(&self) -> Arc<Notify> {
+        self.counters.outbox_notify.clone()
+    }
+
+    // Serialize revocation with dispatch for this product without holding the
+    // SQLite writer or blocking unrelated products during network I/O.
+    pub(crate) async fn webhook_gate(&self, p: &str) -> Result<OwnedMutexGuard<()>, CoreError> {
+        let gate = {
+            let mut gates = self.writer.webhook_gates.lock().map_err(|_| Overloaded)?;
+            gates.retain(|_, g| g.strong_count() > 0);
+            let slot = gates.entry(p.to_owned()).or_default();
+            slot.upgrade().unwrap_or_else(|| {
+                let gate = Arc::new(AsyncMutex::new(()));
+                *slot = Arc::downgrade(&gate);
+                gate
+            })
+        };
+        Ok(gate.lock_owned().await)
+    }
+
+    pub async fn put_webhook(
+        &self,
+        scope: &AuthorizedProductScope,
+        update: WebhookUpdate,
+        now: i64,
+    ) -> Result<WebhookConfigRecord, CoreError> {
+        if update.url.len() > 2048
+            || update.cooldown_secs > 86_400
+            || !(1..=10_000).contains(&update.max_per_hour)
+        {
+            return Err(ValidationFailed);
+        }
+        let _gate = self.webhook_gate(scope.product_id()).await?;
+        self.admin(scope, update.url.len(), move |w, p| {
+            let url = validate_webhook_url(&update.url, w.cfg.allow_loopback_webhook_http)?;
+            if !update.enabled || reader::webhook(w.db, p)?.url != url {
+                w.cancel_outbox(p)?;
+            }
+            // Editing the configuration must not reset a live rate budget.
+            w.db.execute(
+                "INSERT INTO product_webhooks(product_id,enabled,url,cooldown_secs,max_per_hour,
+                    next_eligible_at,window_start,window_count,updated_at)
+                 VALUES(?1,?2,?3,?4,?5,?6,?6,0,?6)
+                 ON CONFLICT(product_id) DO UPDATE SET enabled=excluded.enabled,url=excluded.url,
+                    cooldown_secs=excluded.cooldown_secs,max_per_hour=excluded.max_per_hour,
+                    updated_at=excluded.updated_at",
+                params![
+                    p,
+                    update.enabled,
+                    url,
+                    update.cooldown_secs,
+                    update.max_per_hour,
+                    now
+                ],
+            )?;
+            reader::webhook(w.db, p)
+        })
+        .await
+    }
+
+    pub async fn delete_webhook(
+        &self,
+        scope: &AuthorizedProductScope,
+        now: i64,
+    ) -> Result<WebhookConfigRecord, CoreError> {
+        let _gate = self.webhook_gate(scope.product_id()).await?;
+        self.admin(scope, 1, move |w, p| {
+            w.db.execute(
+                "UPDATE product_webhooks SET enabled=0,url='',updated_at=?2 WHERE product_id=?1",
+                params![p, now],
+            )?;
+            w.cancel_outbox(p)?;
+            reader::webhook(w.db, p)
+        })
+        .await
+    }
+
+    /// Internal delivery queue across products. Expiry and selection share a snapshot.
+    pub async fn due_outbox(&self, now: i64, limit: usize) -> Result<Vec<OutboxEntry>, CoreError> {
+        self.writer
+            .submit(Kind::Admin, 1, move |w| {
+                let now = w.effective_now(now);
+                w.db.prepare_cached(
+                    "DELETE FROM notification_outbox WHERE expires_at<=?1 AND status!='pending'",
+                )?
+                .execute([now])?;
+                let dropped = w.db.prepare_cached(
+                    "UPDATE notification_outbox SET status='dropped'
+                     WHERE status='pending' AND expires_at<=?1",
+                )?
+                .execute([now])?;
+                w.effects.dropped += dropped as u64;
+                let mut select = w.db.prepare_cached(
+                    "SELECT id,product_id,notification_id,url,payload_json,attempts,expires_at
+                     FROM notification_outbox
+                     WHERE status='pending' AND next_attempt_at<=?1 AND attempts<3
+                     ORDER BY id LIMIT ?2",
+                )?;
+                let rows = select.query_map(params![now, limit.min(i64::MAX as usize)], |r| {
+                    Ok(OutboxEntry {
+                        id: r.get(0)?,
+                        product_id: r.get(1)?,
+                        notification_id: r.get(2)?,
+                        url: r.get(3)?,
+                        payload_json: r.get(4)?,
+                        attempts: r.get(5)?,
+                        expires_at: r.get(6)?,
+                    })
+                })?;
+                Ok(rows.collect::<rusqlite::Result<_>>()?)
+            })
+            .await
+    }
+
+    pub async fn finish_outbox(
+        &self,
+        id: i64,
+        outcome: WebhookOutcome,
+        now: i64,
+    ) -> Result<(), CoreError> {
+        self.writer
+            .submit(Kind::Admin, 1, move |w| {
+                let pending = w
+                    .db
+                    .prepare_cached(
+                        "SELECT attempts,expires_at FROM notification_outbox
+                         WHERE id=?1 AND status='pending'",
+                    )?
+                    .query_row([id], |r| Ok((r.get::<_, u32>(0)?, r.get::<_, i64>(1)?)))
+                    .optional()?;
+                let Some((mut attempts, expires)) = pending else {
+                    // Already settled, cancelled or evicted during delivery.
+                    return Ok(());
+                };
+                let now = w.effective_now(now);
+                let mut due = now;
+                let status = match outcome {
+                    WebhookOutcome::Delivered => "delivered",
+                    WebhookOutcome::Dropped => "dropped",
+                    WebhookOutcome::Retry => {
+                        attempts = attempts.saturating_add(1);
+                        if attempts >= 3 || expires <= now {
+                            "dropped"
+                        } else {
+                            due = now.saturating_add_unsigned(webhook_backoff_secs(attempts));
+                            "pending"
+                        }
+                    }
+                };
+                w.db.prepare_cached(
+                    "UPDATE notification_outbox SET status=?2,attempts=?3,next_attempt_at=?4
+                     WHERE id=?1 AND status='pending'",
+                )?
+                .execute(params![id, status, attempts, due])?;
+                w.effects.delivered += u64::from(status == "delivered");
+                w.effects.dropped += u64::from(status == "dropped");
+                Ok(())
             })
             .await
     }
@@ -772,6 +958,113 @@ impl Write<'_> {
         Ok(())
     }
 
+    fn cancel_outbox(&mut self, p: &str) -> DbResult<()> {
+        self.effects.dropped += self.db.execute(
+            "UPDATE notification_outbox SET status='dropped'
+             WHERE product_id=?1 AND status='pending'",
+            [p],
+        )? as u64;
+        Ok(())
+    }
+
+    fn enqueue(
+        &mut self,
+        scope: &AuthorizedIngestScope,
+        event: &SanitizedEnvelope,
+        id: &str,
+        generation: u64,
+        state: WebhookState,
+        now: i64,
+    ) -> DbResult<()> {
+        let (db, p) = (self.db, scope.product_id());
+        let policy = db
+            .prepare_cached(
+                "SELECT url,cooldown_secs,max_per_hour,window_start,window_count
+                 FROM product_webhooks WHERE product_id=?1 AND enabled=1 AND next_eligible_at<=?2",
+            )?
+            .query_row(params![p, now], |r| {
+                Ok((
+                    r.get::<_, String>(0)?,
+                    r.get::<_, u64>(1)?,
+                    r.get::<_, u64>(2)?,
+                    r.get::<_, i64>(3)?,
+                    r.get::<_, u64>(4)?,
+                ))
+            })
+            .optional()?;
+        let Some((url, cooldown, budget, mut start, mut count)) = policy else {
+            return Ok(());
+        };
+        if now.saturating_sub(start) >= 3600 {
+            start = now;
+            count = 0;
+        }
+        if count >= budget {
+            return Ok(());
+        }
+
+        let base = self
+            .cfg
+            .public_base_url
+            .as_deref()
+            .unwrap_or("")
+            .trim_end_matches('/');
+        let payload = WebhookPayload {
+            notification_id: compute_notification_id_v1(p, id, generation),
+            product: p.into(),
+            env: scope.env().into(),
+            issue_key: id.into(),
+            state,
+            error_type: event.error_type().into(),
+            release_sha: event.release_sha().map(str::to_owned),
+            issue_url: format!("{base}/ui?product={p}&issue={id}"),
+        };
+        let json = serde_json::to_string(&payload).map_err(|_| ValidationFailed)?;
+        let expires = now.saturating_add_unsigned(self.cfg.outbox_ttl_secs);
+        // Leave one slot for this transition. A replay must not evict a
+        // different notification or consume the product's budget.
+        let keep = self
+            .cfg
+            .max_outbox_rows_per_product
+            .saturating_sub(1)
+            .min(i64::MAX as u64);
+        let evicted = db.prepare_cached(
+            "DELETE FROM notification_outbox WHERE id IN (
+                SELECT id FROM notification_outbox WHERE product_id=?1 AND status='pending'
+                ORDER BY id DESC LIMIT -1 OFFSET ?2)
+             AND NOT EXISTS (SELECT 1 FROM notification_outbox
+                WHERE product_id=?1 AND notification_id=?3)",
+        )?
+        .execute(params![p, keep, payload.notification_id])?;
+        self.effects.dropped += evicted as u64;
+        let inserted = db.prepare_cached(
+            "INSERT OR IGNORE INTO notification_outbox(product_id,notification_id,issue_id,
+                transition_gen,payload_json,url,status,attempts,next_attempt_at,
+                expires_at,created_at)
+             VALUES(?1,?2,?3,?4,?5,?6,'pending',0,?7,?8,?7)",
+        )?
+        .execute(params![
+            p,
+            payload.notification_id,
+            id,
+            generation,
+            json,
+            url,
+            now,
+            expires
+        ])?;
+        if inserted == 0 {
+            return Ok(());
+        }
+        db.prepare_cached(
+            "UPDATE product_webhooks SET next_eligible_at=?2,window_start=?3,window_count=?4
+             WHERE product_id=?1",
+        )?
+        .execute(params![p, now.saturating_add_unsigned(cooldown), start, count + 1])?;
+        self.effects.enqueued = true;
+        Ok(())
+    }
+
     fn event(
         &mut self,
         scope: &AuthorizedIngestScope,
@@ -863,7 +1156,15 @@ impl Write<'_> {
             WHERE product_id=?1",
         )?
         .execute(params![p, payload.len()])?;
-        self.evicted += Ring::Event.trim(db, self.cfg, p)?;
+        self.effects.evicted += Ring::Event.trim(db, self.cfg, p)?;
+        let transition = match (current.as_ref().map(|c| c.state), next.state) {
+            (None, IssueState::Open) if next.transition_gen == 1 => Some(WebhookState::Open),
+            (Some(IssueState::Resolved), IssueState::Regressed) => Some(WebhookState::Regressed),
+            _ => None,
+        };
+        if let Some(state) = transition {
+            self.enqueue(scope, e, &id, next.transition_gen, state, now)?;
+        }
         Ok(IngestEventReceipt {
             deduplicated: false,
             server_seq: seq,
@@ -944,6 +1245,7 @@ mod tests {
         let (tx, rx) = mpsc::channel(items);
         let (_, stopped) = watch::channel(None);
         let writer = Writer {
+            webhook_gates: Arc::default(),
             sender: Arc::new(Mutex::new(Some(tx))),
             queued_bytes: Arc::default(),
             cap,

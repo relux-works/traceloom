@@ -18,14 +18,17 @@ async fn run(config: ServerConfig) -> Result<(), Box<dyn std::error::Error>> {
     let result = async {
         let listener = TcpListener::bind(config.listen).await?;
         eprintln!("TraceLoom listening on {}", listener.local_addr()?);
-        axum::serve(listener, router(state))
+        let worker = state.start_webhook_worker();
+        let served = axum::serve(listener, router(state))
             .with_graceful_shutdown(async move {
                 tokio::select! {
                     _ = interrupt.recv() => {}
                     _ = terminate.recv() => {}
                 }
             })
-            .await
+            .await;
+        worker.shutdown().await.map_err(std::io::Error::other)?;
+        served
     }
     .await;
     store.shutdown().await?;

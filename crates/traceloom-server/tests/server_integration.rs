@@ -133,6 +133,8 @@ fn config(dir: &TempDir) -> Test<ServerConfig> {
         bootstrap_admin: vec!["id/root".into()],
         loopback_static_identities_file: Some(root.join("identities.json")),
         allow_insecure_cookies: false,
+        allow_loopback_webhook_http: false,
+        public_base_url: None,
         rate_events_per_sec: 2000,
         rate_bytes_per_sec: 32 * 1024 * 1024,
         max_event_rows: 100,

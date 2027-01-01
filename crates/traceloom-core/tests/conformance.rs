@@ -752,3 +752,135 @@ fn closed_queries_and_output_bounds() -> TestResult {
     );
     Ok(())
 }
+
+#[test]
+fn conf_007_webhook() -> TestResult {
+    use traceloom_core::webhook::*;
+
+    let suite: Value = serde_json::from_str(include_str!(
+        "../../../vectors/conf-007-webhook-outbox.json"
+    ))?;
+    for row in cases(&suite, "notification_id_cases", 4)? {
+        let actual = compute_notification_id_v1(
+            field(row, "product_id")?,
+            field(row, "issue_id")?,
+            row["transition_gen"].as_u64().ok_or("generation")?,
+        );
+        assert_eq!(
+            actual,
+            field(row, "expected_notification_id")?,
+            "{}",
+            row["id"]
+        );
+    }
+    for row in cases(&suite, "ssrf_url_cases", 8)? {
+        let raw = field(row, "url")?;
+        let result = validate_webhook_url(raw, row["allow_loopback_http"].as_bool().ok_or("flag")?);
+        if row["expect_ok"].as_bool().ok_or("URL verdict")? {
+            assert_eq!(result?, raw);
+        } else {
+            let mut case = row.clone();
+            case["expected_status"] = json!(422);
+            refusal(&case, result.err().ok_or("accepted blocked URL")?)?;
+        }
+    }
+    for row in cases(&suite, "ssrf_ip_cases", 14)? {
+        let ip = field(row, "ip")?.parse()?;
+        let allow = row["allow_loopback"].as_bool().ok_or("flag")?;
+        assert_eq!(is_ip_allowed(ip, allow), row["expect_allow"], "{}", row["id"]);
+    }
+    for row in cases(&suite, "retry_and_payload_cases", 6)? {
+        match field(row, "kind")? {
+            "backoff" => {
+                let attempt = serde_json::from_value(row["attempt"].clone())?;
+                assert_eq!(webhook_backoff_secs(attempt), row["expected_delay_secs"]);
+            }
+            "status" => {
+                let status = serde_json::from_value(row["http_status"].clone())?;
+                let actual = match classify_webhook_status(status) {
+                    WebhookOutcome::Delivered => "delivered",
+                    WebhookOutcome::Retry => "retry",
+                    WebhookOutcome::Dropped => "dropped",
+                };
+                assert_eq!(actual, field(row, "expected_outcome")?);
+            }
+            _ => return Err("unknown webhook case".into()),
+        }
+    }
+    let payload = WebhookPayload {
+        notification_id: compute_notification_id_v1("demo", "iss_a", 1),
+        product: "demo".into(),
+        env: "prod".into(),
+        issue_key: "iss_a".into(),
+        state: WebhookState::Open,
+        error_type: "Timeout".into(),
+        release_sha: None,
+        issue_url: "/ui?product=demo&issue=iss_a".into(),
+    };
+    let mut wire = serde_json::to_value(&payload)?;
+    let keys = cases(&suite, "allowed_payload_keys", 8)?;
+    assert_eq!(wire.as_object().ok_or("payload")?.len(), keys.len());
+    for key in keys {
+        let mut missing = wire.clone();
+        missing
+            .as_object_mut()
+            .ok_or("object")?
+            .remove(key.as_str().ok_or("key")?);
+        assert!(serde_json::from_value::<WebhookPayload>(missing).is_err());
+    }
+    assert_eq!(
+        serde_json::from_value::<WebhookPayload>(wire.clone())?,
+        payload
+    );
+    let mut invalid = wire.clone();
+    invalid["state"] = json!("resolved");
+    assert!(serde_json::from_value::<WebhookPayload>(invalid).is_err());
+    wire["message"] = json!("forbidden");
+    assert!(serde_json::from_value::<WebhookPayload>(wire).is_err());
+    Ok(())
+}
+
+#[test]
+fn webhook_destination_boundaries() -> TestResult {
+    use traceloom_core::webhook::*;
+
+    for ip in [
+        "0.1.2.3", "192.0.0.1", "192.0.2.1", "198.18.1.1", "198.19.0.1",
+        "198.51.100.1", "203.0.113.1", "224.0.0.1", "255.255.255.255", "::",
+        "ff02::1", "2001:db8::1", "100::2", "::10.0.0.1", "::ffff:192.168.1.1",
+        "64:ff9b::169.254.169.254", "64:ff9b:1::10.1.2.3", "64:ff9b:1:a9fe:a9:fe00::",
+    ] {
+        assert!(!is_ip_allowed(ip.parse()?, true), "{ip}");
+    }
+    for ip in ["::8.8.8.8", "::ffff:8.8.8.8", "64:ff9b::8.8.8.8", "64:ff9b:1::8.8.8.8"] {
+        assert!(is_ip_allowed(ip.parse()?, false), "{ip}");
+    }
+    for raw in [
+        "", "https://", "https:///example.org", "https://localhost.", "https://a.localhost",
+        "https://[::1]", "https://[::ffff:169.254.169.254]", "https://127.1/",
+        "https://2130706433", "https://0x7f000001", "https://%31%32%37.0.0.1",
+        "https://example.org:0", "https://example.org:65536", "https://example.org:",
+        "https://example.org/a b", "https://example.org/\n", "https://example.org\\path",
+    ] {
+        assert_eq!(
+            validate_webhook_url(raw, false),
+            Err(CoreError::ValidationFailed),
+            "{raw}"
+        );
+    }
+    assert!(validate_webhook_url("http://127.0.0.2", true).is_err());
+    assert!(validate_webhook_url("http://[::1]:80/hook", true).is_ok());
+    assert_eq!(
+        validate_webhook_url("http://LOCALHOST/X?a=B", true)?,
+        "http://localhost/X?a=B"
+    );
+    let full = format!("https://example.org/{}", "x".repeat(2028));
+    assert_eq!(full.len(), 2048);
+    assert!(validate_webhook_url(&full, false).is_ok());
+    assert!(validate_webhook_url(&(full + "x"), false).is_err());
+    for status in [408, 429, 500, 599] {
+        assert_eq!(classify_webhook_status(status), WebhookOutcome::Retry);
+    }
+    assert_eq!(classify_webhook_status(302), WebhookOutcome::Dropped);
+    Ok(())
+}

@@ -109,6 +109,29 @@ pub(crate) enum Admin {
     /// Manage ingest keys. Requires --product.
     #[command(subcommand)]
     Keys(Keys),
+    /// Manage the product webhook. Requires --product.
+    #[command(subcommand)]
+    Webhook(WebhookCmd),
+}
+
+#[derive(Subcommand)]
+pub(crate) enum WebhookCmd {
+    Get,
+    // Shadow the inherited collector argument by its clap ID at this leaf.
+    // Keep its value in Options and give the destination a separate ID.
+    #[command(arg(clap::Arg::new("url").long("server-url").help("Collector base URL")))]
+    Set {
+        /// Webhook destination. Place the collector --url before the command.
+        #[arg(long = "url")]
+        webhook_url: String,
+        #[arg(long, default_value_t = 300, value_parser = clap::value_parser!(u64).range(..=86_400))]
+        cooldown_secs: u64,
+        #[arg(long, default_value_t = 60, value_parser = clap::value_parser!(u64).range(1..=10_000))]
+        max_per_hour: u64,
+        #[arg(long)]
+        disabled: bool,
+    },
+    Delete,
 }
 
 #[derive(Subcommand)]
@@ -183,8 +206,30 @@ impl Command {
             Self::Auth(Auth::Methods) => Request::get("/v1/auth/methods").public(),
             Self::Admin(Admin::Products(products)) => products.prepare()?,
             Self::Admin(Admin::Keys(keys)) => keys.prepare(product_path("keys")?)?,
+            Self::Admin(Admin::Webhook(cmd)) => cmd.prepare(product_path("webhook")?),
         };
         Ok(Action::Call(request))
+    }
+}
+
+impl WebhookCmd {
+    fn prepare(self, path: String) -> Request {
+        match self {
+            Self::Get => Request::get(path),
+            Self::Set {
+                webhook_url,
+                cooldown_secs,
+                max_per_hour,
+                disabled,
+            } => Request::put(
+                path,
+                json!({
+                    "enabled": !disabled, "url": webhook_url,
+                    "cooldown_secs": cooldown_secs, "max_per_hour": max_per_hour,
+                }),
+            ),
+            Self::Delete => Request::delete(path),
+        }
     }
 }
 
