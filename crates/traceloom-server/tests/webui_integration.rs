@@ -964,3 +964,268 @@ async fn overview_saturation_is_immediate_and_after_authentication_and_validatio
     assert_eq!(recovered["total_authorized"], 1);
     server.shutdown().await
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn overview_releases_permit_under_registry_contention() -> Test {
+    use axum::extract::FromRef;
+    use seallink_sdk::SsoState;
+    use std::sync::{Arc, Mutex, mpsc};
+    use tokio::sync::Notify;
+
+    let keys = [(
+        "id/root",
+        SigningKey::generate(SigAlg::Ed25519).map_err(SdkError::from)?,
+    )];
+    let entered = Arc::new(Notify::new());
+    let signal = Arc::clone(&entered);
+    let (resume_tx, resume_rx) = mpsc::channel::<()>();
+    let wait = Arc::new(Mutex::new(resume_rx));
+
+    let dir = tempfile::tempdir()?;
+    let mut cfg = config(&dir)?;
+    cfg.allow_insecure_cookies = true;
+    let id_path = dir.path().join("identities.json");
+    fs::write(
+        &id_path,
+        serde_json::to_vec(
+            &json!({"identities":[{"name":keys[0].0,"alg":"ed25519","public_key_hex":keys[0].1.public_key_hex()}]}),
+        )?,
+    )?;
+    cfg.loopback_static_identities_file = Some(id_path);
+    let state = AppState::open(&cfg)
+        .await?
+        .with_overview_timeout(Duration::from_millis(80))
+        .with_clock_ns(move || {
+            signal.notify_one();
+            tokio::task::block_in_place(|| {
+                if let Ok(rx) = wait.lock() {
+                    let _ = rx.recv_timeout(Duration::from_secs(5));
+                }
+            });
+            NOW
+        });
+    let listener = TcpListener::bind(cfg.listen).await?;
+    let base = format!("http://{}", listener.local_addr()?);
+    let (stop, shutdown) = oneshot::channel();
+    let task = tokio::spawn({
+        let app = router(state.clone());
+        async move {
+            axum::serve(guarded_listener(listener), app)
+                .with_graceful_shutdown(async move {
+                    let _ = shutdown.await;
+                })
+                .await
+        }
+    });
+    let server = Server {
+        base,
+        state,
+        stop,
+        task,
+        dir,
+        http: Client::builder()
+            .no_proxy()
+            .redirect(reqwest::redirect::Policy::none())
+            .timeout(Duration::from_secs(10))
+            .build()?,
+    };
+    server
+        .state
+        .store()
+        .create_product("prod-a", "Alpha", 1)
+        .await?;
+    let root = login(&server, keys[0].0, &keys[0].1, false).await?;
+
+    // Pause request inside overview() AFTER auth & permit acquisition, right before build_auth_snapshot.
+    let req = tokio::spawn(server.get(OVERVIEW).header(header::COOKIE, &root).send());
+    tokio::time::timeout(Duration::from_secs(3), entered.notified()).await?;
+    assert_eq!(server.state.overview_permits_available(), 0);
+
+    // Hold sso_store write lock so build_auth_snapshot contends on the async store read lock.
+    let sso = SsoState::from_ref(&server.state);
+    let store = sso.sdk.store().clone();
+    let (locked_tx, locked_rx) = oneshot::channel::<()>();
+    let (unlock_tx, unlock_rx) = mpsc::channel::<()>();
+    let blocker = tokio::spawn(async move {
+        let mut tx = Some(locked_tx);
+        let _ = store
+            .mutate(move |_| {
+                if let Some(t) = tx.take() {
+                    let _ = t.send(());
+                }
+                let _ = unlock_rx.recv_timeout(Duration::from_secs(5));
+                Ok(())
+            })
+            .await;
+    });
+    tokio::time::timeout(Duration::from_secs(2), locked_rx).await??;
+
+    // Release clock pause -> overview enters build_auth_snapshot -> hits 80ms timeout -> releases permit immediately!
+    let started = std::time::Instant::now();
+    resume_tx.send(())?;
+    drop(resume_tx);
+    let resp = req.await??;
+    assert_eq!(resp.status(), StatusCode::SERVICE_UNAVAILABLE);
+    assert!(started.elapsed() < Duration::from_millis(400));
+    assert_eq!(resp.json::<Value>().await?["code"], "OVERLOADED");
+    // Permit MUST already be reclaimed while sso_store.mutate is STILL holding the lock.
+    assert_eq!(server.state.overview_permits_available(), 1);
+
+    // Release registry contention -> subsequent overview succeeds cleanly.
+    let _ = unlock_tx.send(());
+    blocker.await?;
+    let ok = checked(server.get(OVERVIEW).header(header::COOKIE, &root), 200)
+        .await?
+        .json::<Value>()
+        .await?;
+    assert_eq!(ok["total_authorized"], 1);
+    server.shutdown().await
+}
+
+#[tokio::test]
+async fn overview_ignores_noncanonical_seallink_project_grants() -> Test {
+    use axum::extract::FromRef;
+    use seallink_sdk::{SsoState, model::ProjectScope};
+
+    let keys = [
+        (
+            "id/root",
+            SigningKey::generate(SigAlg::Ed25519).map_err(SdkError::from)?,
+        ),
+        (
+            "id/mixed",
+            SigningKey::generate(SigAlg::Ed25519).map_err(SdkError::from)?,
+        ),
+    ];
+    let server = Server::start(true, vec![], &keys).await?;
+    server
+        .state
+        .store()
+        .create_product("prod-a", "Alpha", 1)
+        .await?;
+    let root = login(&server, keys[0].0, &keys[0].1, false).await?;
+    checked(
+        server
+            .post("/v1/sso/approve")
+            .header(header::COOKIE, &root)
+            .header(header::ORIGIN, &server.base)
+            .json(&json!({"name":"id/mixed","project_id":"prod-a","level":"viewer"})),
+        200,
+    )
+    .await?;
+    // Inject a printable SealLink project ID that is non-canonical in TraceLoom ("legacy.project").
+    let sso = SsoState::from_ref(&server.state);
+    sso.sdk
+        .store()
+        .mutate(|st| {
+            let rec = st
+                .records
+                .values_mut()
+                .find(|r| r.name == "id/mixed")
+                .ok_or_else(|| SdkError::not_found("mixed"))?;
+            rec.scopes.push(ProjectScope {
+                project_id: "legacy.project".into(),
+                level: "read".into(),
+                preset: "viewer".into(),
+                dimensions: None,
+            });
+            Ok(())
+        })
+        .await?;
+    let mixed = login(&server, keys[1].0, &keys[1].1, false).await?;
+    let overview = checked(server.get(OVERVIEW).header(header::COOKIE, &mixed), 200)
+        .await?
+        .json::<Value>()
+        .await?;
+    assert_eq!(overview["total_authorized"], 1);
+    assert_eq!(overview["products"][0]["product_id"], "prod-a");
+    let products = checked(server.get(PRODUCTS).header(header::COOKIE, &mixed), 200)
+        .await?
+        .json::<Value>()
+        .await?;
+    assert_eq!(products["products"].as_array().ok_or("products")?.len(), 1);
+    assert_eq!(products["products"][0]["product_id"], "prod-a");
+    server.shutdown().await
+}
+
+#[tokio::test]
+async fn spec_006_overview_fixture_matches_live_schema() -> Test {
+    use std::collections::BTreeSet;
+
+    let spec = include_str!("../../../.spec/specs/SPEC-006.md");
+    let start = spec.find("```json\n").ok_or("missing json block")? + "```json\n".len();
+    let end = spec[start..]
+        .find("\n```")
+        .ok_or("unterminated json block")?
+        + start;
+    let fixture: Value = serde_json::from_str(&spec[start..end])?;
+
+    // Arithmetic parity on the normative fixture itself.
+    let f_prod = &fixture["products"][0];
+    let buckets = f_prod["hourly_24h"].as_array().ok_or("hourly_24h")?;
+    assert_eq!(buckets.len(), 24);
+    let sum: u64 = buckets.iter().filter_map(Value::as_u64).sum();
+    assert_eq!(sum, f_prod["events_24h"].as_u64().ok_or("events_24h")?);
+    assert_eq!(
+        sum,
+        fixture["fleet_totals"]["events_24h"]
+            .as_u64()
+            .ok_or("fleet events_24h")?
+    );
+
+    // Compare key sets at every level against a real serialized /v1/ui/overview response.
+    let keys = [(
+        "id/root",
+        SigningKey::generate(SigAlg::Ed25519).map_err(SdkError::from)?,
+    )];
+    let server = Server::start(true, vec![], &keys).await?;
+    server
+        .state
+        .store()
+        .create_product("orders-core", "Orders Core", 1)
+        .await?;
+    let root = login(&server, keys[0].0, &keys[0].1, false).await?;
+    let key = checked(
+        server
+            .post("/v1/products/orders-core/keys")
+            .header(header::COOKIE, &root)
+            .header(header::ORIGIN, &server.base)
+            .json(&json!({"env":"prod"})),
+        201,
+    )
+    .await?
+    .json::<Value>()
+    .await?;
+    let secret = key["plaintext_key"].as_str().ok_or("plaintext_key")?;
+    checked(
+        server
+            .post("/v1/ingest/envelope")
+            .bearer_auth(secret)
+            .json(&json!({
+                "schema":"traceloom-envelope/v1","event_id":"evt-schema-1","timestamp_ns":NOW,
+                "service":"orders-api","level":"error","error_type":"CheckoutPanicError",
+                "message":"schema parity","release_sha":"434fb2683eda8f96dccd3169da13be55215977d1"
+            })),
+        202,
+    )
+    .await?;
+    let live = checked(server.get(OVERVIEW).header(header::COOKIE, &root), 200)
+        .await?
+        .json::<Value>()
+        .await?;
+
+    let keys_of = |v: &Value| -> Test<BTreeSet<String>> {
+        Ok(v.as_object().ok_or("object")?.keys().cloned().collect())
+    };
+    assert_eq!(keys_of(&fixture)?, keys_of(&live)?);
+    assert_eq!(
+        keys_of(&fixture["fleet_totals"])?,
+        keys_of(&live["fleet_totals"])?
+    );
+    assert_eq!(keys_of(f_prod)?, keys_of(&live["products"][0])?);
+    assert_eq!(
+        keys_of(&f_prod["top_issue"])?,
+        keys_of(&live["products"][0]["top_issue"])?
+    );
+    server.shutdown().await
+}

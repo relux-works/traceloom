@@ -833,18 +833,27 @@ async fn provider_refuses_insecure_seat_or_leaf_without_chmod() -> TestResult {
 #[tokio::test]
 async fn provider_enforces_bounded_deadline_for_https_healthcheck() -> TestResult {
     warm_cli_binary().await?;
-    // Cover HTTPS probe setup, non-TLS rejection, and hung-socket deadline end-to-end.
+    // Cover HTTPS TCP connect, TLS ClientHello initiation, non-TLS rejection, and hung-socket deadline.
     for hang in [true, false] {
         let listener = TcpListener::bind("127.0.0.1:0").await?;
         let addr = listener.local_addr()?;
         let https_url = format!("https://{addr}");
+        let (hello_tx, hello_rx) = tokio::sync::oneshot::channel::<(bool, Instant)>();
         let server = tokio::spawn(async move {
-            if let Ok((mut sock, _)) = listener.accept().await {
-                if hang {
-                    tokio::time::sleep(Duration::from_secs(2)).await;
-                } else {
-                    let _ = sock.write_all(b"HTTP/1.1 200 OK\r\n\r\n").await;
-                }
+            let Ok((mut sock, _)) = listener.accept().await else {
+                return;
+            };
+            let mut buf = [0u8; 64];
+            let read_ok = timeout(Duration::from_millis(500), sock.read(&mut buf))
+                .await
+                .ok()
+                .and_then(Result::ok)
+                .is_some_and(|n| n >= 3 && buf[0] == 0x16 && buf[1] == 0x03);
+            let _ = hello_tx.send((read_ok, Instant::now()));
+            if hang {
+                tokio::time::sleep(Duration::from_secs(2)).await;
+            } else {
+                let _ = sock.write_all(b"HTTP/1.1 200 OK\r\n\r\n").await;
             }
         });
         let mut req = attachment();
@@ -855,16 +864,27 @@ async fn provider_enforces_bounded_deadline_for_https_healthcheck() -> TestResul
             stdin.write_all(&serde_json::to_vec(&req)?).await?;
         }
         let out = timeout(Duration::from_secs(2), child.wait_with_output()).await??;
-        let elapsed = started.elapsed();
+        let finished = Instant::now();
+        let (saw_client_hello, hello_at) = timeout(Duration::from_secs(1), hello_rx).await??;
         server.abort();
+        assert!(saw_client_hello, "expected TLS ClientHello for hang={hang}");
+        let total_elapsed = finished.duration_since(started);
+        let post_hello = finished.saturating_duration_since(hello_at);
         let value = response(&out)?;
         assert_eq!(value["status"], "unavailable");
         assert_eq!(value["env"], json!({}));
         assert_eq!(value["error"]["code"], "collector_unreachable");
         assert!(
-            elapsed < Duration::from_millis(250),
-            "https hang={hang} elapsed {elapsed:?}"
+            total_elapsed < Duration::from_millis(250),
+            "https hang={hang} total elapsed {total_elapsed:?}"
         );
+        if hang {
+            // Confirm the hung probe waited near the 85ms budget rather than failing pre-connect.
+            assert!(
+                post_hello >= Duration::from_millis(40) && post_hello < Duration::from_millis(200),
+                "https hang post-hello elapsed {post_hello:?}"
+            );
+        }
     }
     Ok(())
 }

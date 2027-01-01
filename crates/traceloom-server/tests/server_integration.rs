@@ -1575,6 +1575,38 @@ async fn paired_sqlite_and_seallink_backup_restore_drill() -> Test {
     .await?;
     response(s.post(INGEST).bearer_auth(secret).json(&evt("e2", 20)), 202).await?;
 
+    // Also seed two pending-creator products before backup so restore exercises BOTH
+    // receipt-present (do not re-grant) and receipt-absent (grant on replay) reconciliation!
+    let src_sso = SsoState::from_ref(&s.state);
+    let actor = src_sso.admin.principal(&admin).await?.actor_id;
+    s.state
+        .store()
+        .begin_admin_product_create("prod-pending", "Pending Restored", 100, &actor)
+        .await?;
+    s.state
+        .store()
+        .begin_admin_product_create(
+            "prod-revoked-pending",
+            "Revoked Pending Restored",
+            101,
+            &actor,
+        )
+        .await?;
+    src_sso
+        .sdk
+        .store()
+        .mutate(|st| {
+            let receipts = st
+                .system_state
+                .entry("traceloom_creator_grants_v1".into())
+                .or_insert_with(|| json!({}));
+            if let Some(map) = receipts.as_object_mut() {
+                map.insert("prod-revoked-pending".into(), Value::Bool(true));
+            }
+            Ok(())
+        })
+        .await?;
+
     // Preserve paths before cleanly stopping the source instance.
     let root_token = s.root.clone();
     let src_root = s.dir.path().canonicalize()?;
@@ -1645,6 +1677,37 @@ async fn paired_sqlite_and_seallink_backup_restore_drill() -> Test {
         dir: dst,
     };
 
+    // Directly assert restored receipt and exact product_admin preset in seallink-auth store.
+    let dst_sso = SsoState::from_ref(&restored.state);
+    let (has_receipt_a, has_receipt_revoked, has_product_admin_a) = dst_sso
+        .sdk
+        .store()
+        .try_read(|st| {
+            let receipts = st
+                .system_state
+                .get("traceloom_creator_grants_v1")
+                .and_then(Value::as_object);
+            let ra = receipts.and_then(|m| m.get("prod-a")) == Some(&Value::Bool(true));
+            let rr =
+                receipts.and_then(|m| m.get("prod-revoked-pending")) == Some(&Value::Bool(true));
+            let pa = st.records.get(&actor).is_some_and(|rec| {
+                rec.scopes.iter().any(|sc| {
+                    sc.project_id == "prod-a" && sc.preset == "product_admin" && sc.level == "admin"
+                })
+            });
+            (ra, rr, pa)
+        })
+        .await?;
+    assert!(has_receipt_a, "restored creator receipt missing for prod-a");
+    assert!(
+        has_receipt_revoked,
+        "restored creator receipt missing for prod-revoked-pending"
+    );
+    assert!(
+        has_product_admin_a,
+        "restored product_admin preset missing for prod-a"
+    );
+
     // Restored admin retains product_admin on prod-a, regressed issue survives, archive still 403, prod-b still 404.
     let overview = response(restored.get("/v1/ui/overview").bearer_auth(&admin), 200).await?;
     assert_eq!(overview["total_authorized"], 1);
@@ -1664,22 +1727,48 @@ async fn paired_sqlite_and_seallink_backup_restore_drill() -> Test {
     )
     .await?;
 
-    // Revoking admin's grant on the restored instance and replaying create MUST NOT restore product_admin (receipt survived restore).
+    // Exercise pending reconciliation against restored state:
+    // 1) prod-revoked-pending has creator_grant_pending=1 AND a restored receipt -> clears pending WITHOUT re-granting!
     response(
         restored
-            .as_root("/v1/sso/revoke")
-            .json(&json!({"name":"id/triage","project_id":"prod-a"})),
-        200,
+            .post(PRODUCTS)
+            .bearer_auth(&admin)
+            .json(&json!({"product_id":"prod-revoked-pending"})),
+        201,
+    )
+    .await?;
+    refusal(
+        restored
+            .get("/v1/products/prod-revoked-pending/keys")
+            .bearer_auth(&admin),
+        NotFound,
     )
     .await?;
     refusal(
         restored
             .post(PRODUCTS)
             .bearer_auth(&admin)
-            .json(&json!({"product_id":"prod-a"})),
+            .json(&json!({"product_id":"prod-revoked-pending"})),
         ProductExists,
     )
     .await?;
-    refusal(restored.get(KEYS).bearer_auth(&admin), NotFound).await?;
+
+    // 2) prod-pending has creator_grant_pending=1 and NO receipt -> replay reconciles & grants product_admin!
+    response(
+        restored
+            .post(PRODUCTS)
+            .bearer_auth(&admin)
+            .json(&json!({"product_id":"prod-pending"})),
+        201,
+    )
+    .await?;
+    response(
+        restored
+            .get("/v1/products/prod-pending/keys")
+            .bearer_auth(&admin),
+        200,
+    )
+    .await?;
+
     restored.shutdown().await
 }

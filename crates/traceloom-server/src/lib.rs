@@ -14,7 +14,7 @@ pub mod webui;
 
 use std::{
     sync::Arc,
-    time::{SystemTime, UNIX_EPOCH},
+    time::{Duration, SystemTime, UNIX_EPOCH},
 };
 
 use axum::extract::FromRef;
@@ -37,6 +37,7 @@ pub struct AppState {
     product_domain_mask: u64,
     sso_store: Arc<seallink_sdk::Store>,
     overview_permits: Arc<Semaphore>,
+    overview_timeout: Duration,
     now_ns: Arc<dyn Fn() -> u64 + Send + Sync>,
     admission: Arc<Admission>,
     loopback: bool,
@@ -77,6 +78,7 @@ impl AppState {
             roles,
             sso_store,
             overview_permits: Arc::new(Semaphore::new(1)),
+            overview_timeout: Duration::from_secs(5),
             now_ns: Arc::new(|| {
                 let ns = SystemTime::now()
                     .duration_since(UNIX_EPOCH)
@@ -99,6 +101,17 @@ impl AppState {
     pub fn with_clock_ns(mut self, clock: impl Fn() -> u64 + Send + Sync + 'static) -> Self {
         self.now_ns = Arc::new(clock);
         self
+    }
+
+    #[must_use]
+    pub fn with_overview_timeout(mut self, timeout: Duration) -> Self {
+        self.overview_timeout = timeout;
+        self
+    }
+
+    #[must_use]
+    pub fn overview_permits_available(&self) -> usize {
+        self.overview_permits.available_permits()
     }
 
     #[must_use]

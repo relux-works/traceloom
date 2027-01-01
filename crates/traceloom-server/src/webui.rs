@@ -3,7 +3,7 @@
 use std::{
     collections::HashSet,
     net::{IpAddr, Ipv6Addr},
-    time::{Duration, Instant},
+    time::Instant,
 };
 
 use axum::{
@@ -13,14 +13,16 @@ use axum::{
     routing::get,
 };
 use http::{HeaderValue, Method, header, request::Parts, uri::Authority};
-use seallink_sdk::{AuthenticatedCaller, model::Principal};
+use seallink_sdk::{AuthenticatedCaller, RoleRegistry, model::Principal};
 use serde_json::json;
 use traceloom_core::{
-    AuthorizedProductScope, CoreError, CoreError::Forbidden, rbac::CAP_ISSUES_READ,
-    scope::validate_env,
+    AuthorizedProductScope, CoreError,
+    CoreError::Forbidden,
+    rbac::CAP_ISSUES_READ,
+    scope::{validate_env, validate_product_id},
 };
 
-use crate::{AppState, rbac::authorize_visible_checked, router::single};
+use crate::{AppState, rbac::authorization_error, router::single};
 
 pub const CSP_VALUE: &str = "default-src 'self'; script-src 'self'; style-src 'self'; object-src 'none'; frame-ancestors 'none'; base-uri 'none'";
 
@@ -84,18 +86,6 @@ pub(crate) async fn secure_response(mut response: Response) -> Response {
     response
 }
 
-fn readable(
-    state: &AppState,
-    caller: &AuthenticatedCaller,
-    id: &str,
-) -> Result<Option<AuthorizedProductScope>, CoreError> {
-    match authorize_visible_checked(state, caller, id, CAP_ISSUES_READ) {
-        Ok(scope) => Ok(Some(scope)),
-        Err(Forbidden) => Ok(None),
-        Err(err) => Err(err),
-    }
-}
-
 pub(crate) async fn products(
     state: &AppState,
     parts: &Parts,
@@ -104,11 +94,14 @@ pub(crate) async fn products(
     if parts.uri.query().is_some() {
         return Err(CoreError::InvalidQuery);
     }
+    let deadline = Instant::now() + state.overview_timeout;
+    let snapshot = build_auth_snapshot(state, caller, deadline).await?;
     let mut products = Vec::new();
     for row in state.store.list_products().await? {
         if !row.archived
-            && let Some(scope) = readable(state, caller, &row.product_id)?
+            && (snapshot.all_products || snapshot.allowed_ids.contains(&row.product_id))
         {
+            let scope = AuthorizedProductScope::from_verified_rbac(&row.product_id)?;
             products
                 .push(json!({"product_id": scope.product_id(), "display_name": row.display_name}));
         }
@@ -140,20 +133,43 @@ struct OverviewAuthSnapshot {
     allowed_ids: HashSet<String>,
 }
 
-fn build_overview_auth_snapshot(
+async fn build_auth_snapshot(
     state: &AppState,
     caller: &AuthenticatedCaller,
     deadline: Instant,
 ) -> Result<OverviewAuthSnapshot, CoreError> {
-    if Instant::now() >= deadline {
-        return Err(CoreError::Overloaded);
+    // Acquire ONE consistent preset revision asynchronously under the shared deadline.
+    // On timeout, dropping the future cancels the async lock wait so the caller releases
+    // its overview permit immediately without stranding a blocking thread.
+    let custom_presets = tokio::time::timeout_at(
+        deadline.into(),
+        state.sso_store.try_read(|st| st.role_presets.clone()),
+    )
+    .await
+    .map_err(|_| CoreError::Overloaded)?
+    .map_err(authorization_error)?;
+
+    let catalog = state.roles.catalog().clone();
+    let snapshot_roles = RoleRegistry::new(catalog.clone()).map_err(authorization_error)?;
+    for mut preset in custom_presets.into_values() {
+        if Instant::now() >= deadline {
+            return Err(CoreError::Overloaded);
+        }
+        if catalog.is_builtin(&preset.slug) {
+            continue;
+        }
+        preset.builtin = false;
+        preset.capabilities = catalog.canonical_capabilities(&preset.capabilities);
+        let _ = snapshot_roles.save_preset(preset).await;
     }
+
     let mut wildcard_scopes = Vec::new();
     let mut specific_ids = HashSet::new();
     for scope in &caller.principal.scopes {
         if scope.project_id == "*" {
             wildcard_scopes.push(scope.clone());
-        } else {
+        } else if validate_product_id(&scope.project_id).is_ok() {
+            // Skip non-canonical SealLink project IDs so unrelated grants never abort overview.
             specific_ids.insert(scope.project_id.clone());
         }
     }
@@ -161,7 +177,7 @@ fn build_overview_auth_snapshot(
         scopes: wildcard_scopes,
         ..caller.principal.clone()
     };
-    let all_products = match state.roles.authorize_project_access(
+    let all_products = match snapshot_roles.authorize_project_access(
         &base_principal,
         "wildcard-probe",
         CAP_ISSUES_READ,
@@ -186,8 +202,12 @@ fn build_overview_auth_snapshot(
         if Instant::now() >= deadline {
             return Err(CoreError::Overloaded);
         }
-        if readable(state, caller, &id)?.is_some() {
-            allowed_ids.insert(id);
+        match snapshot_roles.authorize_project_access(&caller.principal, &id, CAP_ISSUES_READ, "") {
+            Ok(()) => {
+                allowed_ids.insert(id);
+            }
+            Err(err) if err.http_status().is_server_error() => return Err(CoreError::Overloaded),
+            Err(_) => {}
         }
     }
     Ok(OverviewAuthSnapshot {
@@ -207,19 +227,9 @@ pub(crate) async fn overview(
         .clone()
         .try_acquire_owned()
         .map_err(|_| CoreError::Overloaded)?;
-    let deadline = Instant::now() + Duration::from_secs(5);
+    let deadline = Instant::now() + state.overview_timeout;
     let now_ns = (state.now_ns)();
-    // Resolve caller capabilities once before entering SQLite so the SQLite snapshot
-    // never blocks on synchronous RoleRegistry locks inside the per-product scan.
-    let auth_state = state.clone();
-    let auth_task = tokio::task::spawn_blocking(move || {
-        let snapshot = build_overview_auth_snapshot(&auth_state, &caller, deadline)?;
-        Ok::<_, CoreError>((permit, snapshot))
-    });
-    let (permit, snapshot) = tokio::time::timeout_at(deadline.into(), auth_task)
-        .await
-        .map_err(|_| CoreError::Overloaded)?
-        .map_err(|_| CoreError::Overloaded)??;
+    let snapshot = build_auth_snapshot(state, &caller, deadline).await?;
     let data = state
         .store
         .read_overview_with_deadline(env, now_ns, permit, deadline, move |id| {
