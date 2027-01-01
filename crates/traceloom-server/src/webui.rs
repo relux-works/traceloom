@@ -24,6 +24,7 @@ const INDEX: &str = include_str!("../../../webui/index.html");
 const JS: &str = include_str!("../../../webui/app.js");
 const TOKENS: &str = include_str!("../../../webui/tokens.css");
 const CSS: &str = include_str!("../../../webui/styles.css");
+const FAVICON: &str = include_str!("../../../webui/favicon.svg");
 
 pub(crate) fn assets() -> Router<AppState> {
     // All other asset paths go to the router's NOT_FOUND problem response.
@@ -47,6 +48,15 @@ pub(crate) fn assets() -> Router<AppState> {
         .route(
             "/assets/styles.css",
             get(|| async { ([(header::CONTENT_TYPE, "text/css; charset=utf-8")], CSS) }),
+        )
+        .route(
+            "/assets/favicon.svg",
+            get(|| async {
+                (
+                    [(header::CONTENT_TYPE, "image/svg+xml; charset=utf-8")],
+                    FAVICON,
+                )
+            }),
         )
 }
 

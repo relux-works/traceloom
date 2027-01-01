@@ -33,6 +33,12 @@
       "path": "/assets/tokens.css",
       "expected_status": 200,
       "expected_content_type": "text/css; charset=utf-8"
+    },
+    {
+      "id": "ui006-favicon-svg",
+      "path": "/assets/favicon.svg",
+      "expected_status": 200,
+      "expected_content_type": "image/svg+xml; charset=utf-8"
     }
   ],
   "origin_cookie_cases": [

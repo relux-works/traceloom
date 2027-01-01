@@ -34,7 +34,7 @@ const OTHER: &str = "https://other.example.test";
 #[derive(Deserialize)]
 struct Suite {
     expected_csp: String,
-    csp_header_cases: [Asset; 5],
+    csp_header_cases: [Asset; 6],
     origin_cookie_cases: [Origin; 8],
     host_allowlist_cases: [Host; 7],
     static_asset_hygiene_cases: [Hygiene; 5],
@@ -244,6 +244,7 @@ async fn conf_006_embedded_assets_and_hygiene() -> Test {
             "/assets/app.js" => include_str!("../../../webui/app.js"),
             "/assets/tokens.css" => include_str!("../../../webui/tokens.css"),
             "/assets/styles.css" => include_str!("../../../webui/styles.css"),
+            "/assets/favicon.svg" => include_str!("../../../webui/favicon.svg"),
             _ => return Err("unexpected asset vector".into()),
         };
         assert_eq!(response.bytes().await?.as_ref(), source.as_bytes());
