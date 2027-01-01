@@ -17,6 +17,7 @@ use obs_kit_rs::{problem::ProblemDetails, trace::TraceId};
 use reqwest::{Client, RequestBuilder};
 use seallink_sdk::{
     SdkError, SigAlg, SigningKey, SsoState,
+    axum::{MAX_JSON_BODY, MAX_VERIFY_BODY},
     model::ApproveInput,
     seallink_wire::schema::{AuthChallengePayload, ChallengeResponse},
     sso::sign_auth_challenge,
@@ -70,8 +71,18 @@ async fn response(req: RequestBuilder, code: u16) -> Test<Value> {
 
 async fn refusal(req: RequestBuilder, error: CoreError) -> Test {
     let response = req.send().await?;
-    assert_eq!(response.status().as_u16(), error.http_status());
-    let headers = response.headers();
+    let status = response.status();
+    let headers = response.headers().clone();
+    check_refusal(status, &headers, &response.bytes().await?, error)
+}
+
+fn check_refusal(
+    status: StatusCode,
+    headers: &http::HeaderMap,
+    bytes: &[u8],
+    error: CoreError,
+) -> Test {
+    assert_eq!(status.as_u16(), error.http_status());
     assert_eq!(headers[header::CONTENT_TYPE], "application/problem+json");
     assert_eq!(headers[header::CACHE_CONTROL], "no-store");
     if error.requires_retry_after() {
@@ -79,10 +90,9 @@ async fn refusal(req: RequestBuilder, error: CoreError) -> Test {
     } else {
         assert!(!headers.contains_key(header::RETRY_AFTER));
     }
-    let trace = headers["x-trace-id"].to_str()?.to_owned();
-    let request = headers["x-request-id"].to_str()?.to_owned();
-    let bytes = response.bytes().await?;
-    let problem = ProblemDetails::from_json_bytes(&bytes)?;
+    let trace = headers["x-trace-id"].to_str()?;
+    let request = headers["x-request-id"].to_str()?;
+    let problem = ProblemDetails::from_json_bytes(bytes)?;
     assert_eq!(problem.code().as_str(), error.error_code());
     let detail = if error.http_status() >= 500 {
         obs_kit_rs::problem::MASKED_5XX_DETAIL
@@ -90,7 +100,7 @@ async fn refusal(req: RequestBuilder, error: CoreError) -> Test {
         error.safe_message()
     };
     assert_eq!(
-        serde_json::from_slice::<Value>(&bytes)?,
+        serde_json::from_slice::<Value>(bytes)?,
         json!({
             "type": "about:blank", "title": StatusCode::from_u16(error.http_status())?.canonical_reason(),
             "status": error.http_status(), "code": error.error_code(), "detail": detail,
@@ -655,30 +665,22 @@ async fn rich_rust_client_envelope_is_accepted() -> Test {
     s.shutdown().await
 }
 
-#[tokio::test]
-async fn pending_spans_exhaust_the_shared_ingest_and_api_budget() -> Test {
+async fn hold_bodies(
+    address: std::net::SocketAddr,
+    request: String,
+    count: usize,
+) -> Test<Vec<std::net::TcpStream>> {
     use std::{
         io::{Read, Write},
         net::TcpStream,
     };
 
-    let (s, _, _) = Server::start(2000, 32 << 20).await?;
-    let created = s.key().await?;
-    let key = string(&created, "plaintext_key")?.to_owned();
-    let address = s
-        .base
-        .strip_prefix("http://")
-        .ok_or("loopback URL")?
-        .parse()?;
-    let request = format!(
-        "POST {SPANS} HTTP/1.1\r\nHost: {address}\r\nAuthorization: Bearer {key}\r\nContent-Type: application/json\r\nContent-Length: {MAX_SPANS_BYTES}\r\nExpect: 100-continue\r\n\r\n"
-    );
     // Hyper sends Continue only after the handler has reserved the body and
     // polled its first frame. No timing sleeps or test-only server hooks.
     let held = tokio::task::spawn_blocking(move || -> std::io::Result<Vec<TcpStream>> {
         let mut held = Vec::new();
         let deadline = Duration::from_secs(2);
-        for _ in 0..8 {
+        for _ in 0..count {
             let mut stream = TcpStream::connect_timeout(&address, deadline)?;
             stream.set_read_timeout(Some(deadline))?;
             stream.set_write_timeout(Some(deadline))?;
@@ -692,17 +694,93 @@ async fn pending_spans_exhaust_the_shared_ingest_and_api_budget() -> Test {
         Ok(held)
     })
     .await??;
-    refusal(
-        s.post(INGEST).bearer_auth(&key).json(&event("overload")),
-        CoreError::Overloaded,
-    )
-    .await?;
-    refusal(
-        s.as_root(QUERY).json(&json!({"dsl":"issues() take 1"})),
-        CoreError::Overloaded,
-    )
-    .await?;
-    drop(held);
+    Ok(held)
+}
+
+// Exercise ambiguous headers directly because the HTTP transport can reject them before routing.
+async fn sdk_framing_under_load(s: &Server) -> Test {
+    use CoreError::{InvalidJson, Overloaded, PayloadTooLarge};
+    use axum::body::{Body, to_bytes};
+    use tower::ServiceExt;
+
+    let app = router(s.state.clone());
+    let challenge = || http::Request::post("/auth/challenge");
+    let length = |len: &str| challenge().header(header::CONTENT_LENGTH, len);
+    for (request, error) in [
+        (length(""), InvalidJson),
+        (length("+1"), InvalidJson),
+        (length("1").header(header::CONTENT_LENGTH, "1"), InvalidJson),
+        (
+            length("1").header(header::TRANSFER_ENCODING, "chunked"),
+            InvalidJson,
+        ),
+        (
+            challenge().header(header::CONTENT_LENGTH, MAX_JSON_BODY + 1),
+            PayloadTooLarge,
+        ),
+        (
+            http::Request::post("/auth/verify").header(header::CONTENT_LENGTH, MAX_VERIFY_BODY + 1),
+            PayloadTooLarge,
+        ),
+        (challenge(), Overloaded),
+        (
+            challenge().header(header::TRANSFER_ENCODING, "chunked"),
+            Overloaded,
+        ),
+    ] {
+        let response = app.clone().oneshot(request.body(Body::empty())?).await?;
+        let (parts, body) = response.into_parts();
+        assert_eq!(parts.headers[header::CONNECTION], "close");
+        let bytes = to_bytes(body, 4096).await?;
+        check_refusal(parts.status, &parts.headers, &bytes, error)?;
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn pending_spans_exhaust_the_shared_ingest_and_api_budget() -> Test {
+    let (s, _, _) = Server::start(2000, 32 << 20).await?;
+    let created = s.key().await?;
+    let key = string(&created, "plaintext_key")?;
+    let address = s
+        .base
+        .strip_prefix("http://")
+        .ok_or("loopback URL")?
+        .parse()?;
+    let spans = format!(
+        "POST {SPANS} HTTP/1.1\r\nHost: {address}\r\nAuthorization: Bearer {key}\r\nContent-Type: application/json\r\nContent-Length: {MAX_SPANS_BYTES}\r\nExpect: 100-continue\r\n\r\n"
+    );
+    let verify = format!(
+        "POST /auth/verify HTTP/1.1\r\nHost: {address}\r\nContent-Type: application/json\r\nContent-Length: {MAX_VERIFY_BODY}\r\nExpect: 100-continue\r\n\r\n"
+    );
+    let challenge = || {
+        s.post("/auth/challenge")
+            .json(&json!({"audience":"traceloom"}))
+    };
+    for (request, count) in [(spans, 8), (verify, 16)] {
+        let held = hold_bodies(address, request, count).await?;
+        for request in [
+            s.post(INGEST).bearer_auth(key).json(&event("overload")),
+            s.as_root(QUERY).json(&json!({"dsl":"issues() take 1"})),
+            challenge(),
+            s.post("/auth/verify").json(&json!({})),
+        ] {
+            refusal(request, CoreError::Overloaded).await?;
+        }
+        response(s.get("/v1/auth/methods"), 200).await?;
+        sdk_framing_under_load(&s).await?;
+
+        // Wait for the peer to observe each abandoned body before testing recovery.
+        tokio::task::spawn_blocking(move || -> std::io::Result<()> {
+            for mut stream in held {
+                stream.shutdown(std::net::Shutdown::Write)?;
+                std::io::copy(&mut stream, &mut std::io::sink())?;
+            }
+            Ok(())
+        })
+        .await??;
+        response(challenge(), 200).await?;
+    }
     s.shutdown().await
 }
 

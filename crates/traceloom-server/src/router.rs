@@ -1,4 +1,4 @@
-use std::time::Duration;
+use std::{sync::Arc, time::Duration};
 
 use axum::{
     Extension, Json, Router,
@@ -8,16 +8,18 @@ use axum::{
     response::{IntoResponse, Response},
     routing::{get, post},
 };
-use http::{HeaderMap, HeaderValue, header, request::Parts};
+use http::{HeaderMap, HeaderValue, Method, header, request::Parts};
 use http_body_util::BodyExt;
 use obs_kit_rs::{axum::ObsTraceLayer, trace::RequestContext};
-use seallink_sdk::axum::{admin_router, auth_router, normalize_error_response};
+use seallink_sdk::axum::{
+    MAX_JSON_BODY, MAX_VERIFY_BODY, admin_router, auth_router, normalize_error_response,
+};
 use serde_json::json;
 use tokio::time::timeout;
 use tower_http::set_header::SetResponseHeaderLayer;
 use traceloom_core::{CoreError, envelope::validate_transport_headers};
 
-use crate::{AppState, api, ingest};
+use crate::{AppState, admission::Admission, api, ingest};
 
 #[derive(Clone, Copy)]
 pub(crate) enum Route {
@@ -40,6 +42,10 @@ pub fn router(state: AppState) -> Router {
     let sessions = auth_router()
         .merge(admin_router())
         .layer(middleware::map_response(normalize_error_response))
+        .layer(middleware::from_fn_with_state(
+            Arc::clone(&state.admission),
+            admit_sdk_body,
+        ))
         .with_state(state.sso.clone());
     let send = |op: Route| post(handle).layer(Extension(op));
     let read = |op: Route| get(handle).layer(Extension(op));
@@ -87,6 +93,35 @@ pub fn router(state: AppState) -> Router {
             HeaderValue::from_static("nosniff"),
         ))
         .with_state(state)
+}
+
+async fn admit_sdk_body(
+    State(admission): State<Arc<Admission>>,
+    ctx: RequestContext,
+    request: Request,
+    next: Next,
+) -> Response {
+    if matches!(
+        *request.method(),
+        Method::GET | Method::HEAD | Method::OPTIONS
+    ) {
+        return next.run(request).await;
+    }
+    let cap = if request.uri().path() == "/auth/verify" {
+        MAX_VERIFY_BODY
+    } else {
+        MAX_JSON_BODY
+    };
+    let limit = body_reservation(request.headers(), cap);
+    let _permit = match limit.and_then(|limit| admission.reserve(limit)) {
+        Ok(permit) => permit,
+        Err(error) => {
+            let mut response = problem(&ctx, error);
+            close(&mut response);
+            return response;
+        }
+    };
+    next.run(request).await
 }
 
 async fn check_host(
@@ -178,6 +213,26 @@ pub(crate) fn single<'a>(
     first.map(|v| v.to_str().map_err(|_| error)).transpose()
 }
 
+fn body_reservation(headers: &HeaderMap, cap: usize) -> Result<usize, CoreError> {
+    if headers.contains_key(header::TRANSFER_ENCODING) {
+        if headers.contains_key(header::CONTENT_LENGTH) {
+            return Err(CoreError::InvalidJson);
+        }
+        return Ok(cap);
+    }
+    let Some(length) = single(headers, "content-length", CoreError::InvalidJson)? else {
+        return Ok(cap);
+    };
+    if length.is_empty() || !length.bytes().all(|b| b.is_ascii_digit()) {
+        return Err(CoreError::InvalidJson);
+    }
+    length
+        .parse::<usize>()
+        .ok()
+        .filter(|n| *n <= cap)
+        .ok_or(CoreError::PayloadTooLarge)
+}
+
 impl Input {
     /// Return the reservation needed before polling the first frame.
     pub fn body_limit(&self, cap: usize) -> Result<usize, CoreError> {
@@ -189,20 +244,7 @@ impl Input {
         )?;
         let media = single(headers, "content-type", CoreError::UnsupportedMediaType);
         validate_transport_headers(encoding, media.unwrap_or(None))?;
-        let Some(length) = single(headers, "content-length", CoreError::InvalidJson)? else {
-            return Ok(cap);
-        };
-        if headers.contains_key(header::TRANSFER_ENCODING)
-            || length.is_empty()
-            || !length.bytes().all(|b| b.is_ascii_digit())
-        {
-            return Err(CoreError::InvalidJson);
-        }
-        length
-            .parse::<usize>()
-            .ok()
-            .filter(|n| *n <= cap)
-            .ok_or(CoreError::PayloadTooLarge)
+        body_reservation(headers, cap)
     }
 
     pub async fn read(&mut self, limit: usize) -> Result<Vec<u8>, CoreError> {

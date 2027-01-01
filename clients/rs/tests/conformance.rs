@@ -277,7 +277,7 @@ fn overflow_loopback(
 
 fn panic_capture(reentrant: bool, expected_drops: u64) -> TestResult {
     type Hook = Box<dyn Fn(&PanicHookInfo<'_>) + Send + Sync>;
-    let server = Mock::start(vec![Reply::new(202)])?;
+    let server = Mock::start(vec![Reply::new(202), Reply::new(202)])?;
     let first = TraceLoomClient::new(config(&server))?;
     let client = TraceLoomClient::new(config(&server))?;
     let chained = Arc::new(AtomicUsize::new(0));
@@ -301,6 +301,7 @@ fn panic_capture(reentrant: bool, expected_drops: u64) -> TestResult {
     }));
     install_panic_hook(Arc::clone(&first));
     install_panic_hook(Arc::clone(&client));
+    let first_count = Arc::strong_count(&first);
     if hook.set(panic::take_hook()).is_err() {
         panic::set_hook(original);
         return Err("could not retain installed hook".into());
@@ -311,8 +312,11 @@ fn panic_capture(reentrant: bool, expected_drops: u64) -> TestResult {
         }
     }));
     #[allow(clippy::panic)]
-    let caught = panic::catch_unwind(|| panic::panic_any("captured test panic"));
+    let trigger = |message: &'static str| panic::catch_unwind(|| panic::panic_any(message));
+    let caught = trigger("captured test panic");
     panic::set_hook(original);
+    assert_eq!(Arc::strong_count(&client), 1);
+    assert_eq!(first_count, 1);
     assert!(caught.is_err());
     assert_eq!(chained.load(Ordering::Relaxed), 1);
     assert!(first.shutdown(WAIT));
@@ -326,6 +330,28 @@ fn panic_capture(reentrant: bool, expected_drops: u64) -> TestResult {
     assert_eq!(event["level"], "fatal");
     assert_eq!(event["message"], "captured test panic");
     assert!(event["frames"][0]["line"].is_u64());
+
+    let reinstalled = TraceLoomClient::new(config(&server))?;
+    let original = panic::take_hook();
+    panic::set_hook(Box::new({
+        let chained = Arc::clone(&chained);
+        move |_| {
+            if thread::current().id() == calling_thread {
+                chained.fetch_add(1, Ordering::Relaxed);
+            }
+        }
+    }));
+    install_panic_hook(Arc::clone(&reinstalled));
+    let caught = trigger("reinstalled test panic");
+    panic::set_hook(original);
+    assert_eq!(Arc::strong_count(&reinstalled), 1);
+    assert!(caught.is_err());
+    assert_eq!(chained.load(Ordering::Relaxed), 2);
+    assert!(reinstalled.shutdown(WAIT));
+    assert_eq!(reinstalled.stats().enqueued, 1);
+    let event = server.request()?.body;
+    assert_eq!(event["error_type"], "Panic");
+    assert_eq!(event["message"], "reinstalled test panic");
     server.finish()
 }
 

@@ -425,6 +425,81 @@ async fn issue_bytes_cover_inserts_updates_and_mutations() -> Test {
 }
 
 #[tokio::test]
+async fn over_cap_migrated_issues_allow_shrinking_updates_only() -> Test {
+    let dir = tempdir()?;
+    let mut cfg = config(dir.path());
+    let path = cfg.data_dir.join("traceloom.db");
+    let store = Store::open(cfg.clone()).await?;
+    let (p, prod) = provision(&store, "alpha").await?;
+    let dev = key(&store, &p, "dev").await?;
+    let message = "connection pool deadline";
+    let first = ingest(&store, &prod, "a", message, 1).await?;
+    store.shutdown().await?;
+
+    let issue_bytes = |db: &Connection| {
+        db.query_row(
+            "SELECT issue_bytes FROM product_usage WHERE product_id='alpha'",
+            [],
+            |r| r.get::<_, u64>(0),
+        )
+    };
+    let db = Connection::open(&path)?;
+    let original = issue_bytes(&db)?;
+    // Restore the row-only schema so Store::open must backfill all three counters.
+    db.execute_batch(
+        "DROP TRIGGER event_added;
+         DROP TRIGGER event_removed;
+         DROP TRIGGER event_updated;
+         DROP TRIGGER span_added;
+         DROP TRIGGER span_removed;
+         DROP TRIGGER span_updated;
+         ALTER TABLE event_dedup DROP COLUMN key_bytes;
+         ALTER TABLE span_dedup DROP COLUMN key_bytes;
+         ALTER TABLE product_usage DROP COLUMN issue_bytes;
+         ALTER TABLE product_usage DROP COLUMN event_dedup_bytes;
+         ALTER TABLE product_usage DROP COLUMN span_dedup_bytes;",
+    )?;
+    drop(db);
+
+    let fixed = original - message.len() as u64;
+    let at_cap = "pool timeout";
+    cfg.max_issue_bytes_per_product = fixed + at_cap.len() as u64;
+    let store = Store::open(cfg.clone()).await?;
+    let db = Connection::open(&path)?;
+    let migrated = issue_bytes(&db)?;
+    assert_eq!(migrated, original);
+    assert!(migrated > cfg.max_issue_bytes_per_product);
+
+    // A different environment creates a new issue. The same frames in prod update the first.
+    for (scope, text) in [
+        (&dev, "new"),
+        (&prod, message),
+        (&prod, "connection pool deadline exceeded"),
+    ] {
+        assert_eq!(
+            store
+                .ingest_envelope(scope, event("b", text)?, 512, 2)
+                .await,
+            Err(RateLimited)
+        );
+        assert_eq!(issue_bytes(&db)?, migrated);
+    }
+    let smaller = ingest(&store, &prod, "b", "pool unavailable", 3).await?;
+    assert_eq!(smaller.issue_id, first.issue_id);
+    assert_eq!((smaller.server_seq, smaller.issue_version), (2, 2));
+    let reduced = issue_bytes(&db)?;
+    assert!(cfg.max_issue_bytes_per_product < reduced && reduced < migrated);
+
+    ingest(&store, &prod, "c", "pool", 4).await?;
+    assert_eq!(issue_bytes(&db)?, fixed + 4);
+    ingest(&store, &prod, "d", at_cap, 5).await?;
+    assert_eq!(issue_bytes(&db)?, cfg.max_issue_bytes_per_product);
+    drop(db);
+    store.shutdown().await?;
+    Ok(())
+}
+
+#[tokio::test]
 async fn dedup_byte_caps_preserve_hits_and_expire_on_writer_time() -> Test {
     use std::sync::{
         Arc,

@@ -720,7 +720,9 @@ impl Write<'_> {
             .checked_sub(previous)
             .ok_or(InsufficientStorage)?
             .checked_add(size)
-            .filter(|&total| total <= self.cfg.max_issue_bytes_per_product)
+            .filter(|&total| {
+                total <= self.cfg.max_issue_bytes_per_product || (old.is_some() && total < bytes)
+            })
             .ok_or(RateLimited)?;
         self.db.prepare_cached(
             "UPDATE product_usage SET issue_rows=issue_rows+?2,issue_bytes=?3 WHERE product_id=?1",

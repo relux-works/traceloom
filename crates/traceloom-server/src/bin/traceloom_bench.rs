@@ -39,6 +39,7 @@ const ADMIN: &str = "id/benchmark";
 const NORMAL: usize = 2048;
 const LARGE: usize = MAX_ENVELOPE_BYTES;
 const REPLAY: u64 = 50;
+const MIN_CAPACITY_STRESS_COMMITS: u64 = 200;
 
 #[derive(Parser, Serialize)]
 #[command(name = "traceloom-bench", version)]
@@ -52,7 +53,7 @@ struct Options {
     initial_events: u64,
     #[arg(long, default_value_t = 16, value_parser = clap::value_parser!(u32).range(1..=256))]
     concurrency: u32,
-    #[arg(long = "stress-256k-count", default_value_t = 200)]
+    #[arg(long = "stress-256k-count", default_value_t = MIN_CAPACITY_STRESS_COMMITS)]
     stress_256k_count: u64,
     #[arg(long, default_value_t = 10_000)]
     client_enqueue_count: u64,
@@ -740,9 +741,10 @@ struct Run {
 }
 
 fn stress_workload_met(stress_256k: &Value, stress_count: u64) -> bool {
-    stress_count > 0
+    stress_count >= MIN_CAPACITY_STRESS_COMMITS
         && stress_256k["payload_bytes"] == MAX_ENVELOPE_BYTES
         && stress_256k["ingest"]["committed_unique"] == stress_count
+        && stress_256k["ingest"]["rejected_http"] == 0
         && stress_256k["oversized_413"] == 5
 }
 
@@ -984,14 +986,24 @@ mod tests {
     #[test]
     fn stress_gate_requires_full_size_commits_and_all_refusals() {
         let mut profile = json!({
-            "payload_bytes":MAX_ENVELOPE_BYTES, "ingest":{"committed_unique":3}, "oversized_413":5
+            "payload_bytes":MAX_ENVELOPE_BYTES,
+            "ingest":{"committed_unique":200,"rejected_http":0},
+            "oversized_413":5
         });
-        assert!(stress_workload_met(&profile, 3));
-        assert!(!stress_workload_met(&profile, 4));
+        assert!(stress_workload_met(&profile, 200));
+        assert!(!stress_workload_met(&profile, 201));
+        for count in [3, 199] {
+            profile["ingest"]["committed_unique"] = json!(count);
+            assert!(!stress_workload_met(&profile, count));
+        }
+        profile["ingest"]["committed_unique"] = json!(200);
+        profile["ingest"]["rejected_http"] = json!(1);
+        assert!(!stress_workload_met(&profile, 200));
+        profile["ingest"]["rejected_http"] = json!(0);
         profile["oversized_413"] = json!(4);
-        assert!(!stress_workload_met(&profile, 3));
+        assert!(!stress_workload_met(&profile, 200));
         profile["oversized_413"] = json!(5);
         profile["payload_bytes"] = json!(MAX_ENVELOPE_BYTES - 1);
-        assert!(!stress_workload_met(&profile, 3));
+        assert!(!stress_workload_met(&profile, 200));
     }
 }
