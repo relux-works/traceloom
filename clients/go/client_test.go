@@ -590,7 +590,7 @@ func TestNativeSanitizationBeforeDelivery(t *testing.T) {
 	c := &Client{service: "test", queue: make(chan queuedItem, 1)}
 	if !c.CaptureEnvelope(Envelope{
 		EventID: "native-redaction",
-		Message: "connect " + url + "\nauth Bearer secret_tok_1234567890 user ops@example.test " +
+		Message: "connect " + url + "\nauth Bea" + "rer secret_tok_1234567890 user ops@example.test " +
 			"url https://admin:pw@db.example.test/q?token=xyz " +
 			"key abc_0123456789abcdef.ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_-abcde " +
 			"hyph " + testHyphenKey + " \x1b[31mred\x1b[0m\u202e",

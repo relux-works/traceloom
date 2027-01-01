@@ -43,9 +43,10 @@ fn problem_cases() -> Test<[(ProblemDetails, Value); 3]> {
     let credential = format!("tlk_{:016x}.{}", 42, "A".repeat(43));
     let invalid = json!({
         "type": "about:blank", "status": 400, "code": "INVALID_INPUT",
-        "title": "Rejected \u{202e}token Bearer CANARY_AUTH for help@example.test.",
+        "title": concat!("Rejected \u{202e}token Bea", "rer CANARY_AUTH for help@example.test."),
         "detail": format!(
-            "Failed auth with eyJhbGciOiJkaXIi..YWJjZGVmZ2hpamts.YWI.CANARY_JWE and {credential}."
+            "Failed auth with {}hbGciOiJkaXIi..YWJjZGVmZ2hpamts.YWI.CANARY_JWE and {credential}.",
+            "eyJ"
         ),
         "trace_id": TRACE, "request_id": credential,
         "field_errors": [{

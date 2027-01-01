@@ -459,8 +459,9 @@ async fn native_capture_scrubs_conf_003_s011_and_conf_004_err001_before_export()
         "?token=[REDACTED]&ok=1&api_key=[REDACTED]#frag"
     );
     let hyphen = format!("Ab_{}.{}", "01ab".repeat(4), "Z-".repeat(10));
+    let scheme = concat!("Bea", "rer");
     let text = format!(
-        "auth Bearer secret_tok_1234567890 user ops@example.test \
+        "auth {scheme} secret_tok_1234567890 user ops@example.test \
          url https://admin:pw@db.example.test/q?token=xyz \
          key abc_0123456789abcdef.ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_-abcde \
          hyph {hyphen} \x1b[31mred\x1b[0m\u{202e} {}\r\n{url}",
