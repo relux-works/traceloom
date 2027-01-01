@@ -1,0 +1,329 @@
+import assert from "node:assert/strict";
+import { randomBytes } from "node:crypto";
+import { once } from "node:events";
+import { createServer } from "node:http";
+import type { IncomingHttpHeaders } from "node:http";
+import { test } from "node:test";
+import type { TestContext } from "node:test";
+import { createBrowserRelayReporter, isTraceLoomRequest } from "../src/browser.js";
+import {
+  createTraceLoomClient, createTraceLoomReporter, ENVELOPE_SCHEMA, REDACTED_MARKER, SPANS_SCHEMA,
+} from "../src/index.js";
+import {
+  adaptClientToReporter, createBrowserRelayReporter as browserFactory, createReporterFromConfig,
+  DEFAULT_BROWSER_RELAY_PATH, FLEET_PILOT_QUEUE_CAPACITY,
+} from "../src/report.js";
+import type { Reporter, SafeErrorLike, SafeSpanLike, TraceLoomReporter } from "../src/report.js";
+
+const key = "tlk_" + randomBytes(8).toString("hex") + "." + randomBytes(32).toString("base64url");
+const config = { driver: "traceloom", url: "https://collector.example.test", service: "api", key };
+const origin = "https://app.example.test";
+const trace_id = "4bf92f3577b34da6a3ce929d0e0e4736";
+const span_id = "00f067aa0ba902b7";
+const event: SafeErrorLike = {
+  code: "BAD_INPUT", severity: "warn", message: "invalid", timestamp_ns: 1798761600000000000,
+  trace_id, span_id, request_id: "req-1", frames: [], tags: {}, fingerprint_hint: [],
+};
+const span: SafeSpanLike = {
+  trace_id, span_id, operation: "query", start_ns: 10, end_ns: 15, status: "ok", attributes: {},
+};
+const accept: typeof globalThis.fetch = () => Promise.resolve(new Response(null, { status: 202 }));
+
+interface Post {
+  method?: string;
+  url?: string;
+  headers: IncomingHttpHeaders;
+  body: string;
+}
+
+async function loopback(t: TestContext) {
+  const posts: Post[] = [];
+  const server = createServer((req, res) => {
+    let body = "";
+    req.setEncoding("utf8");
+    req.on("data", (chunk: string) => { body += chunk; });
+    req.on("end", () => {
+      posts.push({ method: req.method, url: req.url, headers: req.headers, body });
+      res.writeHead(202).end();
+    });
+  });
+  server.listen(0, "127.0.0.1");
+  await once(server, "listening");
+  t.after(() => new Promise<void>((resolve, reject) => {
+    server.close(error => error ? reject(error) : resolve());
+    server.closeAllConnections();
+  }));
+  const address = server.address();
+  assert.ok(address && typeof address === "object");
+  return { posts, url: "http://127.0.0.1:" + address.port };
+}
+
+test("disabled and unsupported drivers never read credentials or transport options", () => {
+  const unused = (driver: string) => ({
+    driver,
+    get key(): never { throw new Error("unused key"); },
+    get url(): never { throw new Error("unused URL"); },
+  });
+  const options = { get fetch(): never { throw new Error("unused transport"); } };
+  assert.equal(createReporterFromConfig(null, options), null);
+  assert.equal(createReporterFromConfig(undefined, options), null);
+  for (const driver of ["noop", " NoOp "]) {
+    assert.equal(createReporterFromConfig(unused(driver), options), null);
+  }
+  for (const driver of ["", "other", "TRACELOOM", " traceloom "]) {
+    assert.throws(() => createReporterFromConfig(unused(driver), options), TypeError);
+  }
+});
+
+test("active configs require a valid key, service and explicit loopback opt-in", () => {
+  for (const invalid of [undefined, "", key.slice(1), key + "x", { exposeSecret: () => "invalid" }]) {
+    assert.throws(() => createReporterFromConfig({ ...config, key: invalid }), TypeError);
+  }
+  assert.throws(() => createReporterFromConfig({ ...config, service: undefined }), TypeError);
+  assert.throws(() => createReporterFromConfig({ ...config, service: "" }, { defaultService: "fallback" }), TypeError);
+  assert.throws(() => createReporterFromConfig({ ...config, queue_capacity: 0 }), RangeError);
+  assert.throws(() => createReporterFromConfig({ ...config, url: "http://127.0.0.1" }), TypeError);
+  for (const url of ["http://127.1", "http://example.test"]) {
+    assert.throws(() => createReporterFromConfig({ ...config, url, allow_insecure_loopback_http: true }), TypeError);
+  }
+});
+
+async function checkCapacity(reporter: TraceLoomReporter, capacity: number) {
+  // All admissions happen before the queue's first drain microtask.
+  for (let i = 0; i < capacity; i++) assert.equal(reporter.tryError(event), true);
+  assert.equal(reporter.tryError(event), false);
+  assert.equal(reporter.stats().enqueued, capacity);
+  assert.equal(reporter.stats().droppedQueueFull, 1);
+  assert.equal(await reporter.shutdown(5000), true);
+  assert.equal(reporter.stats().sent, capacity);
+  assert.equal(reporter.tryError(event), false);
+  assert.equal(reporter.trySpans([span]), false);
+}
+
+test("Node and browser reporters use the pilot queue limit and preserve explicit limits", async () => {
+  assert.equal(FLEET_PILOT_QUEUE_CAPACITY, 64);
+  for (const queueCapacity of [undefined, 16]) {
+    const node = createReporterFromConfig({ ...config, queue_capacity: queueCapacity }, { fetch: accept });
+    assert.ok(node);
+    await checkCapacity(node, queueCapacity ?? 64);
+    await checkCapacity(createBrowserRelayReporter({ origin, queueCapacity, fetch: accept }), queueCapacity ?? 64);
+  }
+});
+
+test("Node keeps the configured service and honors a zero retry budget", async () => {
+  const services: string[] = [];
+  const reporter = createReporterFromConfig(config, {
+    defaultService: "fallback", maxRetries: 0,
+    fetch: (_input, init) => {
+      services.push(JSON.parse(String(init?.body)).service);
+      return Promise.resolve(new Response(null, { status: 503 }));
+    },
+  });
+  assert.ok(reporter);
+  assert.equal(reporter.tryError(event), true);
+  assert.equal(await reporter.shutdown(5000), true);
+  assert.deepEqual(services, [config.service]);
+  assert.equal(reporter.stats().droppedTransportFailed, 1);
+});
+
+test("Node delivers a scrubbed error and 129 spans in two ordered batches over HTTP", async t => {
+  const { posts, url } = await loopback(t);
+  let exposures = 0;
+  const active = Object.freeze({
+    driver: "traceloom", url, key: { exposeSecret() { exposures++; return key; } },
+    release: "build-1", allow_insecure_loopback_http: true,
+  });
+  const node = createReporterFromConfig(active, { defaultService: "fallback", maxRetries: 0 });
+  assert.ok(node);
+  const reporter: Reporter = node;
+  assert.ok(!JSON.stringify(node).includes(key));
+  const problem = {
+    type: "about:blank", title: "Invalid input", status: 400, detail: "Try again",
+    code: event.code, trace_id, request_id: "req-1",
+  };
+  const extended = { ...problem, field_errors: [{ field: "form", code: "BAD", message: "private" }] };
+  const tags = Object.freeze({ OBS_KEY: "private", OBS_KEY_FILE: "private", ingestKey: "private", region: "west" });
+  const bearer = ["Bearer", randomBytes(16).toString("hex")].join(" ");
+  const input = Object.freeze({
+    ...event, problem: extended, tags, message: ["ops@example.test", bearer, key].join(" "),
+    frames: [{ column: 3 }, { module: "app", function: "run", path: "/src/app", line: 5, column: 9, col: 0, in_app: true }],
+    fingerprint_hint: ["", "a", " ", "b", "c", "d", "e"],
+  });
+  assert.equal(reporter.tryError(input), true);
+  const spans = Array.from({ length: 129 }, (_, i) => ({
+    ...span, span_id: (i + 1).toString(16).padStart(16, "0"), parent_span_id: span_id,
+    service: i === 0 ? "" : i === 1 ? "worker" : i === 2 ? "later" : undefined,
+    attributes: { OBS_KEY_FILE: "private", contact: "ops@example.test", region: "west" },
+  }));
+  assert.equal(reporter.trySpans(spans), true);
+  spans[0].attributes.region = "changed";
+  assert.equal(node.stats().enqueued, 3);
+  assert.equal(await node.flush(5000), true);
+  assert.equal(await node.shutdown(0), true);
+  assert.equal(node.stats().sent, 3);
+  assert.equal(exposures, 1);
+  assert.deepEqual(posts.map(p => p.url), ["/v1/ingest/envelope", "/v1/ingest/spans", "/v1/ingest/spans"]);
+  for (const post of posts) {
+    assert.equal(post.method, "POST");
+    assert.equal(post.headers["content-type"], "application/json");
+    assert.ok(post.headers.authorization === ["Bearer", key].join(" "));
+    assert.ok(!post.body.includes(key) && !post.body.includes(bearer));
+    assert.doesNotMatch(post.body, /private|field_errors|ops@|changed/);
+  }
+  const [envelope, batch, tail] = posts.map(p => JSON.parse(p.body));
+  assert.match(envelope.event_id, /^[a-f0-9]{32}$/);
+  assert.deepEqual(envelope, {
+    schema: ENVELOPE_SCHEMA, event_id: envelope.event_id, timestamp_ns: event.timestamp_ns,
+    service: "fallback", release_sha: "build-1", trace_id, span_id, level: "warn", error_type: event.code,
+    message: "[REDACTED] Bearer [REDACTED] [REDACTED]", problem,
+    frames: [
+      { module: "", function: "", path: "", col: 3, in_app: false },
+      { module: "app", function: "run", path: "/src/app", line: 5, col: 0, in_app: true },
+    ],
+    tags: { OBS_KEY: REDACTED_MARKER, OBS_KEY_FILE: REDACTED_MARKER, ingestKey: REDACTED_MARKER,
+      region: "west", request_id: "req-1" },
+    fingerprint_hint: ["a", "b", "c", "d"],
+  });
+  assert.deepEqual([batch.schema, tail.schema], [SPANS_SCHEMA, SPANS_SCHEMA]);
+  assert.deepEqual([batch.service, tail.service], ["worker", "fallback"]);
+  assert.deepEqual([batch.spans.length, tail.spans.length], [128, 1]);
+  assert.deepEqual([...batch.spans, ...tail.spans], spans.map(s => ({
+    trace_id, span_id: s.span_id, parent_span_id: span_id, name: "query", status: "ok", start_ns: 10, end_ns: 15,
+    attributes: { OBS_KEY_FILE: REDACTED_MARKER, contact: REDACTED_MARKER, region: "west" },
+  })));
+});
+
+test("adapting an existing client projects only wire fields and respects request ID tag limits", async t => {
+  const client = createTraceLoomClient({
+    endpoint: config.url, service: "app", releaseSha: "v1", ingestKey: key, fetch: accept,
+  });
+  const capture = t.mock.method(client, "captureEnvelope");
+  const reporter = createTraceLoomReporter(client);
+  assert.equal(reporter.client, client);
+  const problem = {
+    type: "about:blank", title: "Invalid input", status: 400, detail: "Try again",
+    code: event.code, trace_id, request_id: "req-1",
+    get field_errors(): never { throw new Error("extension must not be read"); },
+  };
+  const tags = Object.freeze({ request_id: "existing" });
+  assert.equal(reporter.tryError({ ...event, code: "", problem, tags, service: "worker", release: "v2" }), true);
+  const full = Object.fromEntries(Array.from({ length: 32 }, (_, i) => ["tag-" + i, "value"]));
+  assert.equal(adaptClientToReporter(client).tryError({ ...event, tags: full }), true);
+  const [first, second] = capture.mock.calls.map(call => call.arguments[0]);
+  assert.deepEqual([first.service, first.release_sha, first.error_type], ["worker", "v2", "INTERNAL_ERROR"]);
+  assert.equal(Object.keys(first.problem ?? {}).length, 7);
+  assert.notEqual(first.tags, tags);
+  assert.deepEqual(first.tags, tags);
+  assert.deepEqual([second.service, second.release_sha], ["app", "v1"]);
+  assert.deepEqual(second.tags, full);
+  assert.equal(await reporter.shutdown(1000), true);
+  assert.equal(client.stats().sent, 2);
+});
+
+test("malformed input declines admission and one refused chunk does not suppress later chunks", async () => {
+  const reporter = createTraceLoomReporter({
+    endpoint: config.url, service: "api", ingestKey: key, fetch: accept,
+  });
+  assert.equal(reporter.tryError({ ...event, timestamp_ns: -1 }), false);
+  assert.equal(reporter.tryError({ ...event, get frames(): never { throw new Error("unavailable"); } }), false);
+  assert.equal(reporter.trySpans([]), false);
+  // @ts-expect-error JavaScript callers may pass non-arrays.
+  assert.equal(reporter.trySpans(null), false);
+  const invalid = { ...span, end_ns: 0 };
+  assert.equal(reporter.trySpans([invalid, ...Array<SafeSpanLike>(128).fill(span)]), false);
+  assert.equal(reporter.stats().enqueued, 1);
+  assert.equal(await reporter.shutdown(1000), true);
+  assert.equal(reporter.stats().sent, 1);
+});
+
+test("browser reporter refuses unsafe destinations and credentials before creating a queue", () => {
+  assert.equal(browserFactory, createBrowserRelayReporter);
+  for (const relayUrl of ["https://other.example.test/relay", "//app.example.test/relay", "/\\other.test/relay"]) {
+    assert.throws(() => browserFactory({ origin, relayUrl, fetch: accept }), /same-origin/);
+  }
+  const structured = "app_" + randomBytes(8).toString("hex") + "." + "z".repeat(20);
+  const forbidden: object[] = [
+    { OBS_KEY: undefined }, { OBS_KEY_FILE: "" }, { ingestKey: undefined }, { nested: { key } },
+    { headers: { Authorization: "unused" } }, { headers: [["OBS_KEY", "unused"]] },
+    { headers: new Headers({ "X-Note": "OBS_KEY_FILE" }) }, { headers: { "X-Note": key } },
+    { headers: { "X-Note": structured } }, { service: key }, { release: structured },
+    { relayUrl: "/relay?OBS_KEY_FILE=unused" }, { relayUrl: "/relay?api%4Bey=unused" },
+    { relayUrl: "/relay/" + structured.replace("_", "%5F") },
+  ];
+  for (const extra of forbidden) {
+    assert.throws(() => browserFactory({ origin, fetch: accept, ...extra }), {
+      name: "TypeError", message: "Ingest credentials are forbidden in browser relay configuration",
+    });
+  }
+  class Options {
+    get origin() { return origin; }
+    get fetch() { return accept; }
+    get OBS_KEY_FILE() { return undefined; }
+  }
+  assert.throws(() => browserFactory(new Options()), /credentials are forbidden/);
+  const hidden = Object.defineProperty({ origin, fetch: accept }, "OBS_KEY", { value: undefined });
+  assert.throws(() => browserFactory(hidden), /credentials are forbidden/);
+});
+
+test("without async context the browser reporter requires an explicit fetch", async t => {
+  t.mock.method(process, "getBuiltinModule", () => undefined);
+  assert.throws(() => createBrowserRelayReporter({ origin }), /requires an explicit/);
+  const parsed = Object.freeze({
+    relayUrl: origin + "/custom", headers: new Headers(), service: "app", release: "v3",
+  });
+  let body = "";
+  const reporter = createBrowserRelayReporter({
+    ...parsed, origin,
+    fetch: (_input, init) => {
+      body = String(init?.body);
+      return Promise.resolve(new Response(null, { status: 202 }));
+    },
+  });
+  assert.equal(reporter.relayUrl, parsed.relayUrl);
+  assert.equal(reporter.tryError(event), true);
+  assert.equal(await reporter.shutdown(1000), true);
+  const envelope = JSON.parse(body);
+  assert.equal(envelope.service, parsed.service);
+  assert.equal(envelope.release_sha, parsed.release);
+});
+
+test("browser sends both reports to the default same-origin HTTP relay without ingest credentials", async t => {
+  const { url, posts } = await loopback(t);
+  const calls: RequestInit[] = [];
+  const reporter = createBrowserRelayReporter({
+    origin: url, headers: { "X-CSRF-Token": "app-csrf" }, maxRetries: 0,
+    fetch: (input, init) => {
+      if (init && isTraceLoomRequest(input, init)) calls.push(init);
+      return globalThis.fetch(input, init);
+    },
+  });
+  assert.equal(DEFAULT_BROWSER_RELAY_PATH, "/api/v1/diagnostics");
+  assert.equal(reporter.relayUrl, url + DEFAULT_BROWSER_RELAY_PATH);
+  assert.equal(Reflect.set(reporter, "relayUrl", "/other"), false);
+  const message = ["OBS_KEY", "OBS_KEY_FILE", "ingestKey"].map(name => name + "=private").join(" ");
+  assert.equal(reporter.tryError({ ...event, message }), true);
+  assert.equal(reporter.trySpans([span]), true);
+  assert.equal(await reporter.shutdown(5000), true);
+  assert.equal(reporter.stats().sent, 2);
+  assert.equal(calls.length, 2);
+  for (const init of calls) {
+    assert.equal(init.mode, "same-origin");
+    assert.equal(init.credentials, "same-origin");
+    assert.equal(init.redirect, "error");
+  }
+  assert.equal(posts.length, 2);
+  for (const post of posts) {
+    assert.equal(post.url, DEFAULT_BROWSER_RELAY_PATH);
+    assert.equal(post.method, "POST");
+    assert.equal(post.headers.authorization, undefined);
+    assert.equal(post.headers["x-traceloom-key"], undefined);
+    assert.equal(post.headers["x-csrf-token"], "app-csrf");
+    assert.equal(post.headers["content-type"], "application/json");
+    assert.equal(JSON.parse(post.body).service, "browser");
+  }
+  const [envelope, batch] = posts.map(p => JSON.parse(p.body));
+  assert.equal(envelope.schema, ENVELOPE_SCHEMA);
+  assert.equal(envelope.message, "OBS_KEY=[REDACTED] OBS_KEY_FILE=[REDACTED] ingestKey=[REDACTED]");
+  assert.equal(batch.schema, SPANS_SCHEMA);
+  assert.equal(batch.spans[0].name, span.operation);
+});

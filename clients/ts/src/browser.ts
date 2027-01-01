@@ -1,3 +1,6 @@
+import { isSensitiveKey } from "./redact.js";
+import { adaptClientToReporter, DEFAULT_BROWSER_RELAY_PATH, FLEET_PILOT_QUEUE_CAPACITY } from "./report-common.js";
+import type { TraceLoomReporter } from "./report-common.js";
 import { createQueuedClient } from "./retry.js";
 import type { ClientOptions, TraceLoomClient } from "./retry.js";
 
@@ -30,10 +33,20 @@ export interface BrowserRelayConfig extends Omit<ClientOptions, "service"> {
   fetch?: typeof globalThis.fetch;
 }
 
+export interface BrowserRelayReporterConfig extends Omit<BrowserRelayConfig, "relayUrl"> {
+  relayUrl?: string;
+  /** obs-kit-ts/report's release label. An explicit releaseSha takes precedence. */
+  release?: string;
+}
+
+export interface BrowserRelayReporter extends TraceLoomReporter {
+  readonly relayUrl: string;
+}
+
 const relayConfigKeys = new Set<string>([
-  "relayUrl", "origin", "service", "releaseSha", "headers", "fetch",
+  "relayUrl", "origin", "service", "releaseSha", "release", "headers", "fetch",
   "queueCapacity", "maxRetries", "baseBackoffMs", "maxBackoffMs", "requestTimeoutMs",
-] satisfies (keyof BrowserRelayConfig)[]);
+] satisfies (keyof BrowserRelayReporterConfig)[]);
 
 interface ExportContext {
   run<T>(active: boolean, callback: () => T): T;
@@ -49,7 +62,12 @@ function exportContext(): ExportContext | undefined {
 }
 
 function checkString(value: string, field = false): void {
-  if (/tlk_|x-traceloom-key/i.test(value) || (field && /^(?:ingest[_-]?key|api[_-]?key|token)$/i.test(value))) {
+  // Application relays may require a CSRF header, but never an ingest credential.
+  const credential = field && !/^x-(?:csrf|xsrf)-token$/i.test(value)
+    && (isSensitiveKey(value) || /^(?:key|sig|signature|x-.+-key)$/i.test(value));
+  if (credential || /tlk_|x-traceloom-key|OBS_KEY(?:_FILE)?/i.test(value)
+    || /[a-z]{2,8}_[0-9a-f]{16}\.[A-Za-z0-9_-]{20,}/i.test(value)
+    || /\b(?:bearer|basic)\s+/i.test(value)) {
     throw new TypeError("Ingest credentials are forbidden in browser relay configuration");
   }
 }
@@ -92,26 +110,37 @@ function rejectCredentials(value: unknown, seen = new WeakSet<object>()): void {
   }
 }
 
+function checkParams(params: URLSearchParams): void {
+  params.forEach((value, name) => {
+    checkString(name, true);
+    checkString(value);
+  });
+}
+
 function sameOriginUrl(relay: string, origin: string | undefined): string {
   const invalid = new TypeError("Expected a same-origin HTTP(S) relay URL");
   if (!origin || typeof relay !== "string" || /[\\\x00-\x20\x7f]/.test(relay)
     || !/^(?:\/(?!\/)|https?:\/\/[^/])/i.test(relay)) throw invalid;
   let base: URL;
   let url: URL;
+  let decoded: string;
   try {
     base = new URL(origin);
     url = new URL(relay, base);
+    decoded = decodeURIComponent(relay);
   } catch {
     throw invalid;
   }
   if ((base.protocol !== "https:" && base.protocol !== "http:") || url.origin !== base.origin
     || base.username || base.password || url.username || url.password) throw invalid;
+  checkString(decoded);
+  checkParams(url.searchParams);
+  if (url.hash.includes("=")) checkParams(new URLSearchParams(url.hash.slice(1)));
   return url.href;
 }
 
-export function createBrowserRelayClient(config: BrowserRelayConfig): BrowserRelayClient & { readonly relayUrl: string } {
-  rejectCredentials(config);
-  const options: ClientOptions = {
+function relayOptions(config: BrowserRelayReporterConfig): ClientOptions {
+  return {
     service: config.service ?? "browser",
     releaseSha: config.releaseSha,
     queueCapacity: config.queueCapacity,
@@ -120,6 +149,11 @@ export function createBrowserRelayClient(config: BrowserRelayConfig): BrowserRel
     maxBackoffMs: config.maxBackoffMs,
     requestTimeoutMs: config.requestTimeoutMs,
   };
+}
+
+export function createBrowserRelayClient(config: BrowserRelayConfig): BrowserRelayClient & { readonly relayUrl: string } {
+  rejectCredentials(config);
+  const options = relayOptions(config);
   const url = sameOriginUrl(config.relayUrl, config.origin ?? globalThis.location?.origin);
   const headers = new Headers(config.headers);
   // Validate the effective values too, including normalized tuple headers.
@@ -151,6 +185,23 @@ export function createBrowserRelayClient(config: BrowserRelayConfig): BrowserRel
     return exporting ? exporting.run(true, send) : send();
   }, exporting ? () => exporting.getStore() === true : undefined);
   return Object.defineProperty(client, "relayUrl", { value: url }) as BrowserRelayClient & { readonly relayUrl: string };
+}
+
+export function createBrowserRelayReporter(config: BrowserRelayReporterConfig = {}): BrowserRelayReporter {
+  // Inspect the original object before projecting options so hidden or inherited
+  // credentials cannot disappear when applying reporter defaults.
+  rejectCredentials(config);
+  const options = relayOptions(config);
+  const client = createBrowserRelayClient({
+    ...options,
+    releaseSha: options.releaseSha ?? config.release,
+    queueCapacity: options.queueCapacity ?? FLEET_PILOT_QUEUE_CAPACITY,
+    relayUrl: config.relayUrl ?? DEFAULT_BROWSER_RELAY_PATH,
+    origin: config.origin,
+    headers: config.headers,
+    fetch: config.fetch,
+  });
+  return { ...adaptClientToReporter(client), get relayUrl() { return client.relayUrl; } };
 }
 
 export function installBrowserErrorHandlers(

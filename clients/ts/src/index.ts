@@ -1,4 +1,5 @@
 export * from "./node.js";
+export * from "./report.js";
 export { isTraceLoomRequest, TRACELOOM_INTERNAL_REQUEST } from "./browser.js";
 export * from "./wire.js";
 export * from "./redact.js";

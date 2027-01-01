@@ -4,7 +4,7 @@ const encoder = new TextEncoder();
 export function isSensitiveKey(key: string): boolean {
   const compact = key.toLowerCase().replace(/[^a-z0-9]/g, "");
   return /password|passwd|passphrase|secret|token|apikey|authorization|cookie|privatekey|signingkey|encryptionkey|masterkey|credential|ingestkey|traceloomkey|sessionid|creditcard|cardnumber|email|phone/.test(compact)
-    || /^(?:pwd|auth|bearer|session|ssn|cvv|cvc|pin|iban)$/.test(compact);
+    || /^(?:obskey(?:file)?|pwd|auth|bearer|session|ssn|cvv|cvc|pin|iban)$/.test(compact);
 }
 
 /** Drop terminal/format controls before matching, then truncate only scrubbed UTF-8. */
@@ -21,7 +21,7 @@ export function scrubString(raw: string, maxBytes = 4096, singleLine = false): s
     .replace(/\b(Bearer|Basic)\s+[^\s,;"']+/gi, "$1 [REDACTED]")
     .replace(/\beyJ[\w-]+\.[\w-]*\.[\w-]+/g, REDACTED_MARKER)
     .replace(/([?&](?:key|auth|sig|signature|session)=)[^&#\s]*/gi, "$1[REDACTED]")
-    .replace(/(\b(?:password|passwd|secret|(?:access[_-]?|refresh[_-]?|id[_-]?)?token|api[_-]?key|private[_-]?key|cookie)\s*[:=]\s*)(?:"[^"]*"|'[^']*'|[^\s,;&]+)/gi, "$1[REDACTED]")
+    .replace(/(\b(?:password|passwd|secret|(?:access[_-]?|refresh[_-]?|id[_-]?)?token|(?:api|private|ingest)[_-]?key|obs[_-]?key(?:[_-]?file)?|cookie)\s*[:=]\s*)(?:"[^"]*"|'[^']*'|[^\s,;&]+)/gi, "$1[REDACTED]")
     .replace(/[\w.%+-]{1,64}@[\w.-]+\.[A-Za-z]{2,}/g, REDACTED_MARKER)
     .replace(/(?:\/(?:home|Users)\/|[a-z]:\\Users\\)[^/\\\s]+/gi, "<HOME>");
   const text = singleLine ? clean.replace(/\s+/g, " ").trim() : clean;
