@@ -561,8 +561,18 @@ fn health_reply(variant: &str) -> Reply {
     }
 }
 
+async fn warm_cli_binary() -> TestResult {
+    // Prime macOS first-exec Mach-O verification so invocation timing measures CLI work, not syspolicyd.
+    let mut cmd = cli();
+    cmd.arg("--version");
+    let out = timeout(Duration::from_secs(5), cmd.output()).await??;
+    assert!(out.status.success());
+    Ok(())
+}
+
 #[tokio::test]
 async fn attachment_wire_limits_custody_and_health() -> TestResult {
+    warm_cli_binary().await?;
     for case in vectors("attach_request_cases")? {
         let (listener, url) = fixture().await?;
         let tmp = tempfile::tempdir()?;
@@ -589,13 +599,21 @@ async fn attachment_wire_limits_custody_and_health() -> TestResult {
         } else {
             vec![]
         };
+        let started = Instant::now();
         let (out, requests) = invoke(&mut cmd, &input, &listener, replies).await?;
+        let total_elapsed = started.elapsed();
         if probes {
             let sent = requests.first().ok_or("missing probe")?;
             assert!(
                 sent.received.elapsed() < Duration::from_millis(100),
                 "{}",
                 case["id"]
+            );
+            assert!(
+                total_elapsed < Duration::from_millis(250),
+                "{} total elapsed {:?}",
+                case["id"],
+                total_elapsed
             );
             assert_eq!(sent.route, "GET /healthz HTTP/1.1");
             assert_eq!(sent.host, listener.local_addr()?.to_string());
@@ -808,6 +826,45 @@ async fn provider_refuses_insecure_seat_or_leaf_without_chmod() -> TestResult {
             assert_eq!(value["env"], json!({}));
             assert!(!leaf.exists());
         }
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn provider_enforces_bounded_deadline_for_https_healthcheck() -> TestResult {
+    warm_cli_binary().await?;
+    // Cover HTTPS probe setup, non-TLS rejection, and hung-socket deadline end-to-end.
+    for hang in [true, false] {
+        let listener = TcpListener::bind("127.0.0.1:0").await?;
+        let addr = listener.local_addr()?;
+        let https_url = format!("https://{addr}");
+        let server = tokio::spawn(async move {
+            if let Ok((mut sock, _)) = listener.accept().await {
+                if hang {
+                    tokio::time::sleep(Duration::from_secs(2)).await;
+                } else {
+                    let _ = sock.write_all(b"HTTP/1.1 200 OK\r\n\r\n").await;
+                }
+            }
+        });
+        let mut req = attachment();
+        req["params"] = json!({"url": https_url});
+        let started = Instant::now();
+        let mut child = provider().spawn()?;
+        if let Some(mut stdin) = child.stdin.take() {
+            stdin.write_all(&serde_json::to_vec(&req)?).await?;
+        }
+        let out = timeout(Duration::from_secs(2), child.wait_with_output()).await??;
+        let elapsed = started.elapsed();
+        server.abort();
+        let value = response(&out)?;
+        assert_eq!(value["status"], "unavailable");
+        assert_eq!(value["env"], json!({}));
+        assert_eq!(value["error"]["code"], "collector_unreachable");
+        assert!(
+            elapsed < Duration::from_millis(250),
+            "https hang={hang} elapsed {elapsed:?}"
+        );
     }
     Ok(())
 }

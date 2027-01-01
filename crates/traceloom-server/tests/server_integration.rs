@@ -1537,3 +1537,149 @@ async fn lifecycle_capabilities_alone_do_not_make_a_global_admin() -> Test {
     refusal(s.get(KEYS).bearer_auth(&user), CoreError::NotFound).await?;
     s.shutdown().await
 }
+
+#[tokio::test]
+async fn paired_sqlite_and_seallink_backup_restore_drill() -> Test {
+    use CoreError::{Forbidden, NotFound, ProductExists};
+    let (s, admin, _) = Server::with_admin().await?;
+    let post = |path: &str| s.post(path).bearer_auth(&admin);
+    response(
+        post(PRODUCTS).json(&json!({"product_id":"prod-a","display_name":"Alpha Restored"})),
+        201,
+    )
+    .await?;
+    let key = response(post(KEYS).json(&json!({"env":"prod"})), 201).await?;
+    let secret = string(&key, "plaintext_key")?;
+    let evt = |id: &str, ts: u64| {
+        json!({
+            "schema":"traceloom-envelope/v1","event_id":id,"timestamp_ns":ts,
+            "service":"api","level":"error","error_type":"DrillErr","message":"restore check"
+        })
+    };
+    response(s.post(INGEST).bearer_auth(secret).json(&evt("e1", 10)), 202).await?;
+    let q = response(
+        post("/v1/products/prod-a/query").json(&json!({"dsl":"issues() take 5"})),
+        200,
+    )
+    .await?;
+    let issue_id = q["data"][0]["issue_id"]
+        .as_str()
+        .ok_or("issue_id")?
+        .to_owned();
+    let version = q["data"][0]["issue_version"].as_u64().ok_or("version")?;
+    response(
+        post("/v1/products/prod-a/mutate")
+            .json(&json!({"dsl": format!("resolve(issue_id=\"{issue_id}\", expected_version={version})")})),
+        200,
+    )
+    .await?;
+    response(s.post(INGEST).bearer_auth(secret).json(&evt("e2", 20)), 202).await?;
+
+    // Preserve paths before cleanly stopping the source instance.
+    let root_token = s.root.clone();
+    let src_root = s.dir.path().canonicalize()?;
+    let src_collector = src_root.join("collector");
+    let src_ids = src_root.join("identities.json");
+    let _ = s.stop.send(());
+    s.task.await??;
+    s.state.store().shutdown().await?;
+
+    // Restore BOTH SQLite database and SealLink identity store into an isolated 0700 directory.
+    let dst = tempfile::tempdir()?;
+    let dst_root = dst.path().canonicalize()?;
+    let dst_collector = dst_root.join("collector");
+    let dst_auth = dst_collector.join("seallink-auth");
+    fs::create_dir(&dst_collector)?;
+    fs::set_permissions(&dst_collector, fs::Permissions::from_mode(0o700))?;
+    fs::create_dir(&dst_auth)?;
+    fs::set_permissions(&dst_auth, fs::Permissions::from_mode(0o700))?;
+    fs::copy(&src_ids, dst_root.join("identities.json"))?;
+    for file in ["traceloom.db", "traceloom.db-wal", "traceloom.db-shm"] {
+        let from = src_collector.join(file);
+        if from.exists() {
+            let to = dst_collector.join(file);
+            fs::copy(&from, &to)?;
+            fs::set_permissions(&to, fs::Permissions::from_mode(0o600))?;
+        }
+    }
+    for entry in fs::read_dir(src_collector.join("seallink-auth"))? {
+        let entry = entry?;
+        if entry.file_type()?.is_file() {
+            let to = dst_auth.join(entry.file_name());
+            fs::copy(entry.path(), &to)?;
+            fs::set_permissions(&to, fs::Permissions::from_mode(0o600))?;
+        }
+    }
+    drop(s.dir);
+
+    // Boot a fresh Server against the restored paired state.
+    let mut cfg = config(&dst)?;
+    cfg.rate_events_per_sec = 2000;
+    cfg.rate_bytes_per_sec = 32 << 20;
+    let state = AppState::open(&cfg).await?;
+    let listener = TcpListener::bind(cfg.listen).await?;
+    let base = format!("http://{}", listener.local_addr()?);
+    let (stop, shutdown) = oneshot::channel();
+    let task = tokio::spawn({
+        let app = router(state.clone());
+        async move {
+            axum::serve(guarded_listener(listener), app)
+                .with_graceful_shutdown(async move {
+                    let _ = shutdown.await;
+                })
+                .await
+        }
+    });
+    let restored = Server {
+        state,
+        ingest_status: Arc::new(AtomicU16::new(0)),
+        base,
+        http: Client::builder()
+            .no_proxy()
+            .redirect(reqwest::redirect::Policy::none())
+            .timeout(Duration::from_secs(10))
+            .build()?,
+        root: root_token,
+        stop,
+        task,
+        dir: dst,
+    };
+
+    // Restored admin retains product_admin on prod-a, regressed issue survives, archive still 403, prod-b still 404.
+    let overview = response(restored.get("/v1/ui/overview").bearer_auth(&admin), 200).await?;
+    assert_eq!(overview["total_authorized"], 1);
+    assert_eq!(overview["products"][0]["product_id"], "prod-a");
+    assert_eq!(overview["products"][0]["regressed_count"], 1);
+    refusal(
+        restored
+            .post(&format!("{PRODUCTS}/prod-a/archive"))
+            .bearer_auth(&admin)
+            .json(&json!({})),
+        Forbidden,
+    )
+    .await?;
+    refusal(
+        restored.get("/v1/products/prod-b/keys").bearer_auth(&admin),
+        NotFound,
+    )
+    .await?;
+
+    // Revoking admin's grant on the restored instance and replaying create MUST NOT restore product_admin (receipt survived restore).
+    response(
+        restored
+            .as_root("/v1/sso/revoke")
+            .json(&json!({"name":"id/triage","project_id":"prod-a"})),
+        200,
+    )
+    .await?;
+    refusal(
+        restored
+            .post(PRODUCTS)
+            .bearer_auth(&admin)
+            .json(&json!({"product_id":"prod-a"})),
+        ProductExists,
+    )
+    .await?;
+    refusal(restored.get(KEYS).bearer_auth(&admin), NotFound).await?;
+    restored.shutdown().await
+}

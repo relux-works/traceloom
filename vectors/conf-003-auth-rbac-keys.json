@@ -184,6 +184,77 @@
       "capability": "issues.read",
       "expected_status": 404,
       "expected_code": "NOT_FOUND"
+    },
+    {
+      "id": "rb017-admin-roles-manage-403",
+      "role": "admin",
+      "grant_product": null,
+      "target_product": "prod_b",
+      "capability": "roles.manage",
+      "expected_status": 403,
+      "expected_code": "FORBIDDEN"
+    },
+    {
+      "id": "rb018-admin-sso-approve-200",
+      "role": "admin",
+      "grant_product": null,
+      "target_product": "prod_b",
+      "capability": "sso.approve",
+      "expected_status": 200
+    },
+    {
+      "id": "rb019-admin-sso-invite-200",
+      "role": "admin",
+      "grant_product": null,
+      "target_product": "prod_b",
+      "capability": "sso.invite",
+      "expected_status": 200
+    },
+    {
+      "id": "rb020-admin-users-manage-200",
+      "role": "admin",
+      "grant_product": null,
+      "target_product": "prod_b",
+      "capability": "users.manage",
+      "expected_status": 200
+    },
+    {
+      "id": "rb021-admin-granted-product-keys-manage-200",
+      "role": "admin",
+      "grant_product": "prod_a",
+      "grant_role": "product_admin",
+      "target_product": "prod_a",
+      "capability": "keys.manage",
+      "expected_status": 200
+    },
+    {
+      "id": "rb022-admin-granted-product-issues-read-200",
+      "role": "admin",
+      "grant_product": "prod_a",
+      "grant_role": "product_admin",
+      "target_product": "prod_a",
+      "capability": "issues.read",
+      "expected_status": 200
+    },
+    {
+      "id": "rb023-admin-granted-product-archive-403",
+      "role": "admin",
+      "grant_product": "prod_a",
+      "grant_role": "product_admin",
+      "target_product": "prod_a",
+      "capability": "products.archive",
+      "expected_status": 403,
+      "expected_code": "FORBIDDEN"
+    },
+    {
+      "id": "rb024-admin-ungranted-product-keys-manage-404",
+      "role": "admin",
+      "grant_product": "prod_a",
+      "grant_role": "product_admin",
+      "target_product": "prod_b",
+      "capability": "keys.manage",
+      "expected_status": 404,
+      "expected_code": "NOT_FOUND"
     }
   ],
   "lifecycle_cases": [

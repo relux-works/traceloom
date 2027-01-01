@@ -1,9 +1,9 @@
-use crate::{CoreError::*, DbResult, Store, types::*};
+use crate::{CoreError::*, DbResult, Readers, Store, metrics::Counters, types::*};
 use rusqlite::{Connection, Error, OptionalExtension, Params, Row, params};
 use std::{
     cmp::{Ordering, Reverse},
     collections::BinaryHeap,
-    sync::atomic::Ordering::Relaxed,
+    sync::{TryLockError, atomic::Ordering::Relaxed},
     time::{Duration, Instant},
 };
 use tokio::sync::OwnedSemaphorePermit;
@@ -255,13 +255,14 @@ impl Store {
         &self,
         op: impl FnOnce(&Connection) -> DbResult<T> + Send + 'static,
     ) -> Result<T, CoreError> {
-        self.with_reader(None, move |db| read_transaction(db, op))
+        self.with_reader(None, None, move |db| read_transaction(db, op))
             .await
     }
 
     async fn with_reader<T: Send + 'static>(
         &self,
         permit: Option<OwnedSemaphorePermit>,
+        deadline: Option<Instant>,
         op: impl FnOnce(&mut Connection) -> DbResult<T> + Send + 'static,
     ) -> Result<T, CoreError> {
         let pool = self.readers.clone();
@@ -271,11 +272,16 @@ impl Store {
             // Cancellation of the awaiting HTTP task cannot release admission
             // while the worker still owns a pooled connection or snapshot.
             let _permit = permit;
-            let guard = pool.read().map_err(|_| Overloaded)?;
-            let mut db = guard.as_ref().ok_or(Overloaded)?[slot]
-                .lock()
-                .map_err(|_| Overloaded)?;
-            op(&mut db).map_err(|e| counters.error(e))
+            match deadline {
+                None => {
+                    let guard = pool.read().map_err(|_| Overloaded)?;
+                    let mut db = guard.as_ref().ok_or(Overloaded)?[slot]
+                        .lock()
+                        .map_err(|_| Overloaded)?;
+                    op(&mut db).map_err(|e| counters.error(e))
+                }
+                Some(deadline) => run_with_reader_deadline(&pool, slot, deadline, &counters, op),
+            }
         })
         .await
         .map_err(|_| Overloaded)?
@@ -291,11 +297,31 @@ impl Store {
         + Send
         + 'static,
     ) -> Result<OverviewResponse, CoreError> {
+        self.read_overview_with_deadline(
+            env,
+            now_ns,
+            permit,
+            Instant::now() + Duration::from_secs(5),
+            authorize,
+        )
+        .await
+    }
+
+    /// Authorize and aggregate active products in one WAL snapshot bounded by `deadline`.
+    pub async fn read_overview_with_deadline(
+        &self,
+        env: Option<String>,
+        now_ns: u64,
+        permit: OwnedSemaphorePermit,
+        deadline: Instant,
+        authorize: impl FnMut(&str) -> Result<Option<AuthorizedProductScope>, CoreError>
+        + Send
+        + 'static,
+    ) -> Result<OverviewResponse, CoreError> {
         if let Some(env) = env.as_deref() {
             validate_env(env).map_err(|_| InvalidQuery)?;
         }
-        let deadline = Instant::now() + Duration::from_secs(5);
-        let worker = self.with_reader(Some(permit), move |db| {
+        let worker = self.with_reader(Some(permit), Some(deadline), move |db| {
             check_deadline(deadline)?;
             let guard = ProgressGuard::install(db, deadline)?;
             let result =
@@ -303,8 +329,6 @@ impl Store {
             check_deadline(deadline)?;
             Ok(result)
         });
-        // Bound the response even if the worker is still waiting for the
-        // reader mutex or inside a synchronous registry call.
         tokio::time::timeout_at(deadline.into(), worker)
             .await
             .map_err(|_| Overloaded)?
@@ -492,6 +516,40 @@ impl PartialOrd for Ranked {
     }
 }
 
+fn run_with_reader_deadline<T>(
+    pool: &Readers,
+    start_slot: usize,
+    deadline: Instant,
+    counters: &Counters,
+    op: impl FnOnce(&mut Connection) -> DbResult<T>,
+) -> Result<T, CoreError> {
+    loop {
+        if Instant::now() >= deadline {
+            return Err(Overloaded);
+        }
+        match pool.try_read() {
+            Ok(guard) => {
+                let readers = guard.as_ref().ok_or(Overloaded)?;
+                for offset in 0..readers.len() {
+                    let idx = (start_slot + offset) % readers.len();
+                    match readers[idx].try_lock() {
+                        Ok(mut db) => return op(&mut db).map_err(|e| counters.error(e)),
+                        Err(TryLockError::WouldBlock) => continue,
+                        Err(TryLockError::Poisoned(_)) => return Err(Overloaded),
+                    }
+                }
+            }
+            Err(TryLockError::WouldBlock) => {}
+            Err(TryLockError::Poisoned(_)) => return Err(Overloaded),
+        }
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            return Err(Overloaded);
+        }
+        std::thread::sleep(remaining.min(Duration::from_millis(5)));
+    }
+}
+
 fn overview(
     db: &Connection,
     env: Option<String>,
@@ -657,5 +715,74 @@ mod tests {
             utc_seconds(4_107_542_400_000_000_000),
             "2100-03-01T00:00:00Z"
         );
+    }
+
+    #[tokio::test]
+    async fn overview_worker_exits_and_releases_permit_under_reader_contention()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use std::sync::Arc;
+        use tokio::sync::Semaphore;
+
+        let dir = tempfile::tempdir()?;
+        let cfg = crate::StoreConfig {
+            data_dir: dir.path().join("collector"),
+            min_free_disk_bytes: 0,
+            ..crate::StoreConfig::default()
+        };
+        let store = Store::open(cfg).await?;
+        store.create_product("alpha", "Alpha", 1).await?;
+
+        // Hold both pooled reader mutexes on a separate thread so checkout contends.
+        let pool = store.readers.clone();
+        let (locked_tx, locked_rx) = tokio::sync::oneshot::channel();
+        let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
+        let holder = std::thread::spawn(move || -> Result<(), &'static str> {
+            let guard = pool.read().map_err(|_| "poison")?;
+            let readers = guard.as_ref().ok_or("closed")?;
+            let _r0 = readers[0].lock().map_err(|_| "poison0")?;
+            let _r1 = readers[1].lock().map_err(|_| "poison1")?;
+            let _ = locked_tx.send(());
+            let _ = release_rx.recv_timeout(Duration::from_secs(5));
+            Ok(())
+        });
+        tokio::time::timeout(Duration::from_secs(2), locked_rx).await??;
+
+        let semaphore = Arc::new(Semaphore::new(1));
+        let permit = semaphore.clone().try_acquire_owned()?;
+        let started = Instant::now();
+        let result = store
+            .read_overview_with_deadline(
+                None,
+                0,
+                permit,
+                Instant::now() + Duration::from_millis(80),
+                |id| AuthorizedProductScope::from_verified_rbac(id).map(Some),
+            )
+            .await;
+        assert!(matches!(result, Err(Overloaded)));
+        assert!(started.elapsed() < Duration::from_millis(500));
+        // The blocking worker must already have exited and released the sole permit
+        // while both reader connections are STILL contended.
+        let reclaimed = tokio::time::timeout(
+            Duration::from_millis(200),
+            semaphore.clone().acquire_owned(),
+        )
+        .await??;
+        drop(reclaimed);
+        let _ = release_tx.send(());
+        holder
+            .join()
+            .map_err(|_| "holder panicked")?
+            .map_err(std::io::Error::other)?;
+
+        let permit = semaphore.try_acquire_owned()?;
+        let ok = store
+            .read_overview(None, 0, permit, |id| {
+                AuthorizedProductScope::from_verified_rbac(id).map(Some)
+            })
+            .await?;
+        assert_eq!(ok.total_authorized, 1);
+        store.shutdown().await?;
+        Ok(())
     }
 }

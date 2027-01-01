@@ -23,7 +23,10 @@ use traceloom_core::{
         parse_ingest_key, verify_secret_sha256,
     },
     query::{FtsLiteralQuery, ReadQuery, parse_mutation_dsl, parse_read_dsl},
-    rbac::{authorize_preset, evaluate_product_rbac, preset_capabilities},
+    rbac::{
+        authorize_scoped_preset, evaluate_product_rbac, evaluate_scoped_product_rbac,
+        preset_capabilities,
+    },
     sanitize::sanitize_text,
     scope::{validate_env, validate_product_id},
 };
@@ -431,16 +434,19 @@ fn conf_003_rbac() -> TestResult {
     ] {
         assert_eq!(evaluate_product_rbac("admin", None, "", cap), status);
     }
-    for case in cases(&suite, "rbac_cases", 16)? {
+    for case in cases(&suite, "rbac_cases", 24)? {
         let role = field(case, "role")?;
         let grant = case["grant_product"].as_str();
+        let grant_role = case.get("grant_role").and_then(Value::as_str);
         let target = field(case, "target_product")?;
         let cap = field(case, "capability")?;
         assert_eq!(
             case["expected_status"],
-            evaluate_product_rbac(role, grant, target, cap)
+            evaluate_scoped_product_rbac(role, grant, grant_role, target, cap),
+            "{}",
+            case["id"]
         );
-        match authorize_preset(role, grant, target, cap) {
+        match authorize_scoped_preset(role, grant, grant_role, target, cap) {
             Err(err) => refusal(case, err)?,
             Ok(()) => assert_eq!(case["expected_status"], 200),
         }

@@ -945,10 +945,11 @@ function durationLabel(ns) {
   return (Number(ns) / 1e9).toPrecision(4) + "s";
 }
 
-function waterfall(traceId, spans) {
+function waterfall(traceId, spans, truncated = false) {
   const card = region("trace-card", "Correlated trace span waterfall");
   const meta = element("div", null, "trace-meta-row tabular");
-  meta.append(element("span", traceId), element("span", `${spans.length} spans`));
+  const countLabel = truncated ? `${spans.length}+ spans (truncated)` : `${spans.length} spans`;
+  meta.append(element("span", traceId), element("span", countLabel));
   card.append(meta);
   if (!spans.length) {
     card.append(element("p", "No retained spans."));
@@ -965,7 +966,10 @@ function waterfall(traceId, spans) {
   const scale = 310 / Math.max(1, Number(duration));
   const height = spans.length * 28 + 36;
   const svg = chart("trace-svg", 604, height, "Trace span durations in start order");
-  meta.append(element("span", "Duration " + durationLabel(duration)));
+  const durText = truncated
+    ? `Partial duration ${durationLabel(duration)} (first ${spans.length} spans)`
+    : "Duration " + durationLabel(duration);
+  meta.append(element("span", durText));
   for (let i = 0; i < 4; i++) {
     const x = 196 + 310 * i / 3;
     svg.append(svgNode("line", "trace-gridline", { x1: x, y1: 16, x2: x, y2: height - 6 }),
@@ -1022,9 +1026,11 @@ function selectIssue(id, control, focus = false) {
         target = section(body, "Correlated trace span waterfall");
         const status = element("p", "Loading spans…");
         target.append(status);
-        const spans = await query(`trace(trace_id=${JSON.stringify(event.trace_id)})`, signal, gen);
+        const rawSpans = await query(`trace(trace_id=${JSON.stringify(event.trace_id)}) take 51`, signal, gen);
         if (gen !== authGeneration || signal.aborted) return;
-        status.replaceWith(waterfall(event.trace_id, spans));
+        const truncated = rawSpans.length > 50;
+        const spans = truncated ? rawSpans.slice(0, 50) : rawSpans;
+        status.replaceWith(waterfall(event.trace_id, spans, truncated));
       }
     }
     detail.setAttribute("aria-busy", "false");

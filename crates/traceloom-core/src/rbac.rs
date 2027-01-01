@@ -87,7 +87,17 @@ pub fn authorize_preset(
     target_product: &str,
     capability: &str,
 ) -> Result<(), CoreError> {
-    let caps = preset_capabilities(role);
+    authorize_scoped_preset(role, grant_product, None, target_product, capability)
+}
+
+pub fn authorize_scoped_preset(
+    role: &str,
+    grant_product: Option<&str>,
+    grant_role: Option<&str>,
+    target_product: &str,
+    capability: &str,
+) -> Result<(), CoreError> {
+    let global_caps = preset_capabilities(role);
     // Global operations are decided before any product lookup.
     if matches!(
         capability,
@@ -100,20 +110,36 @@ pub fn authorize_preset(
             | CAP_USERS_MANAGE
             | CAP_ROLES_MANAGE
     ) {
-        return if role == ROLE_SUPERADMIN || (role == ROLE_ADMIN && caps.contains(&capability)) {
+        return if role == ROLE_SUPERADMIN
+            || (role == ROLE_ADMIN && global_caps.contains(&capability))
+        {
             Ok(())
         } else {
             Err(CoreError::Forbidden)
         };
     }
-    if validate_product_id(target_product).is_err()
-        || caps.is_empty()
-        || (role != ROLE_SUPERADMIN && grant_product != Some(target_product))
+    if validate_product_id(target_product).is_err() {
+        return Err(CoreError::NotFound);
+    }
+    if role == ROLE_SUPERADMIN {
+        return if PRODUCT_DOMAIN_CAPABILITIES.contains(&capability) {
+            Ok(())
+        } else {
+            Err(CoreError::Forbidden)
+        };
+    }
+    let effective_role = grant_role.unwrap_or(role);
+    let scoped_caps = preset_capabilities(effective_role);
+    if grant_product != Some(target_product)
+        || scoped_caps.is_empty()
+        || !scoped_caps
+            .iter()
+            .any(|cap| PRODUCT_DOMAIN_CAPABILITIES.contains(cap))
     {
         return Err(CoreError::NotFound);
     }
     if PRODUCT_DOMAIN_CAPABILITIES.contains(&capability)
-        && (caps.contains(&"*") || caps.contains(&capability))
+        && (scoped_caps.contains(&"*") || scoped_caps.contains(&capability))
     {
         Ok(())
     } else {
@@ -129,5 +155,17 @@ pub fn evaluate_product_rbac(
     capability: &str,
 ) -> u16 {
     authorize_preset(role, grant_product, target_product, capability)
+        .map_or_else(|e| e.http_status(), |()| 200)
+}
+
+#[must_use]
+pub fn evaluate_scoped_product_rbac(
+    role: &str,
+    grant_product: Option<&str>,
+    grant_role: Option<&str>,
+    target_product: &str,
+    capability: &str,
+) -> u16 {
+    authorize_scoped_preset(role, grant_product, grant_role, target_product, capability)
         .map_or_else(|e| e.http_status(), |()| 200)
 }

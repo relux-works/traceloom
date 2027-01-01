@@ -1,6 +1,10 @@
 //! Embedded read-only UI and the HTTP authority checks shared by all routes.
 
-use std::net::{IpAddr, Ipv6Addr};
+use std::{
+    collections::HashSet,
+    net::{IpAddr, Ipv6Addr},
+    time::{Duration, Instant},
+};
 
 use axum::{
     Json, Router,
@@ -9,7 +13,7 @@ use axum::{
     routing::get,
 };
 use http::{HeaderValue, Method, header, request::Parts, uri::Authority};
-use seallink_sdk::AuthenticatedCaller;
+use seallink_sdk::{AuthenticatedCaller, model::Principal};
 use serde_json::json;
 use traceloom_core::{
     AuthorizedProductScope, CoreError, CoreError::Forbidden, rbac::CAP_ISSUES_READ,
@@ -131,6 +135,67 @@ fn overview_env(parts: &Parts) -> Result<Option<String>, CoreError> {
     Ok(Some(env))
 }
 
+struct OverviewAuthSnapshot {
+    all_products: bool,
+    allowed_ids: HashSet<String>,
+}
+
+fn build_overview_auth_snapshot(
+    state: &AppState,
+    caller: &AuthenticatedCaller,
+    deadline: Instant,
+) -> Result<OverviewAuthSnapshot, CoreError> {
+    if Instant::now() >= deadline {
+        return Err(CoreError::Overloaded);
+    }
+    let mut wildcard_scopes = Vec::new();
+    let mut specific_ids = HashSet::new();
+    for scope in &caller.principal.scopes {
+        if scope.project_id == "*" {
+            wildcard_scopes.push(scope.clone());
+        } else {
+            specific_ids.insert(scope.project_id.clone());
+        }
+    }
+    let base_principal = Principal {
+        scopes: wildcard_scopes,
+        ..caller.principal.clone()
+    };
+    let all_products = match state.roles.authorize_project_access(
+        &base_principal,
+        "wildcard-probe",
+        CAP_ISSUES_READ,
+        "",
+    ) {
+        Ok(()) => true,
+        Err(err) => {
+            if err.http_status().is_server_error() {
+                return Err(CoreError::Overloaded);
+            }
+            false
+        }
+    };
+    if all_products {
+        return Ok(OverviewAuthSnapshot {
+            all_products: true,
+            allowed_ids: HashSet::new(),
+        });
+    }
+    let mut allowed_ids = HashSet::with_capacity(specific_ids.len());
+    for id in specific_ids {
+        if Instant::now() >= deadline {
+            return Err(CoreError::Overloaded);
+        }
+        if readable(state, caller, &id)?.is_some() {
+            allowed_ids.insert(id);
+        }
+    }
+    Ok(OverviewAuthSnapshot {
+        all_products: false,
+        allowed_ids,
+    })
+}
+
 pub(crate) async fn overview(
     state: &AppState,
     parts: &Parts,
@@ -142,11 +207,28 @@ pub(crate) async fn overview(
         .clone()
         .try_acquire_owned()
         .map_err(|_| CoreError::Overloaded)?;
+    let deadline = Instant::now() + Duration::from_secs(5);
     let now_ns = (state.now_ns)();
-    let auth = state.clone();
+    // Resolve caller capabilities once before entering SQLite so the SQLite snapshot
+    // never blocks on synchronous RoleRegistry locks inside the per-product scan.
+    let auth_state = state.clone();
+    let auth_task = tokio::task::spawn_blocking(move || {
+        let snapshot = build_overview_auth_snapshot(&auth_state, &caller, deadline)?;
+        Ok::<_, CoreError>((permit, snapshot))
+    });
+    let (permit, snapshot) = tokio::time::timeout_at(deadline.into(), auth_task)
+        .await
+        .map_err(|_| CoreError::Overloaded)?
+        .map_err(|_| CoreError::Overloaded)??;
     let data = state
         .store
-        .read_overview(env, now_ns, permit, move |id| readable(&auth, &caller, id))
+        .read_overview_with_deadline(env, now_ns, permit, deadline, move |id| {
+            if snapshot.all_products || snapshot.allowed_ids.contains(id) {
+                AuthorizedProductScope::from_verified_rbac(id).map(Some)
+            } else {
+                Ok(None)
+            }
+        })
         .await?;
     Ok(Json(data).into_response())
 }
