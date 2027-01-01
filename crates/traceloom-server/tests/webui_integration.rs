@@ -1229,3 +1229,157 @@ async fn spec_006_overview_fixture_matches_live_schema() -> Test {
     );
     server.shutdown().await
 }
+
+#[tokio::test]
+async fn overview_preserves_legacy_digit_leading_preset_parity() -> Test {
+    use axum::extract::FromRef;
+    use seallink_sdk::{RolePreset, SsoState, model::ProjectScope};
+
+    let keys = [
+        (
+            "id/root",
+            SigningKey::generate(SigAlg::Ed25519).map_err(SdkError::from)?,
+        ),
+        (
+            "id/legacy",
+            SigningKey::generate(SigAlg::Ed25519).map_err(SdkError::from)?,
+        ),
+    ];
+    let server = Server::start(true, vec![], &keys).await?;
+    server
+        .state
+        .store()
+        .create_product("prod-a", "Alpha", 1)
+        .await?;
+    let root = login(&server, keys[0].0, &keys[0].1, false).await?;
+    checked(
+        server
+            .post("/v1/sso/approve")
+            .header(header::COOKIE, &root)
+            .header(header::ORIGIN, &server.base)
+            .json(&json!({"name":"id/legacy","role":"user"})),
+        200,
+    )
+    .await?;
+    // Seed a stored legacy digit-leading preset ("9legacy") directly as in SDK store_concurrency.
+    let sso = SsoState::from_ref(&server.state);
+    sso.sdk
+        .store()
+        .mutate(|st| {
+            st.role_presets.insert(
+                "9legacy".into(),
+                RolePreset {
+                    slug: "9legacy".into(),
+                    scope: "project".into(),
+                    description: "legacy stored preset".into(),
+                    capabilities: vec!["issues.read".into()],
+                    builtin: false,
+                },
+            );
+            let rec = st
+                .records
+                .values_mut()
+                .find(|r| r.name == "id/legacy")
+                .ok_or_else(|| SdkError::not_found("legacy"))?;
+            rec.scopes.push(ProjectScope {
+                project_id: "prod-a".into(),
+                level: "read".into(),
+                preset: "9legacy".into(),
+                dimensions: None,
+            });
+            Ok(())
+        })
+        .await?;
+    let legacy = login(&server, keys[1].0, &keys[1].1, false).await?;
+    let overview = checked(server.get(OVERVIEW).header(header::COOKIE, &legacy), 200)
+        .await?
+        .json::<Value>()
+        .await?;
+    assert_eq!(overview["total_authorized"], 1);
+    assert_eq!(overview["products"][0]["product_id"], "prod-a");
+    let products = checked(server.get(PRODUCTS).header(header::COOKIE, &legacy), 200)
+        .await?
+        .json::<Value>()
+        .await?;
+    assert_eq!(products["products"].as_array().ok_or("products")?.len(), 1);
+    assert_eq!(products["products"][0]["product_id"], "prod-a");
+    server.shutdown().await
+}
+
+#[tokio::test]
+async fn overview_scales_linearly_with_large_role_registry() -> Test {
+    use axum::extract::FromRef;
+    use seallink_sdk::{RolePreset, SsoState, model::ProjectScope};
+
+    let keys = [
+        (
+            "id/root",
+            SigningKey::generate(SigAlg::Ed25519).map_err(SdkError::from)?,
+        ),
+        (
+            "id/scale",
+            SigningKey::generate(SigAlg::Ed25519).map_err(SdkError::from)?,
+        ),
+    ];
+    let server = Server::start(true, vec![], &keys).await?;
+    server
+        .state
+        .store()
+        .create_product("prod-a", "Alpha", 1)
+        .await?;
+    let root = login(&server, keys[0].0, &keys[0].1, false).await?;
+    checked(
+        server
+            .post("/v1/sso/approve")
+            .header(header::COOKIE, &root)
+            .header(header::ORIGIN, &server.base)
+            .json(&json!({"name":"id/scale","role":"user"})),
+        200,
+    )
+    .await?;
+    let sso = SsoState::from_ref(&server.state);
+    sso.sdk
+        .store()
+        .mutate(|st| {
+            for i in 0..1024u32 {
+                let slug = format!("custom_{i:04}");
+                st.role_presets.insert(
+                    slug.clone(),
+                    RolePreset {
+                        slug,
+                        scope: "project".into(),
+                        description: "bulk preset".into(),
+                        capabilities: vec!["issues.read".into()],
+                        builtin: false,
+                    },
+                );
+            }
+            let rec = st
+                .records
+                .values_mut()
+                .find(|r| r.name == "id/scale")
+                .ok_or_else(|| SdkError::not_found("scale"))?;
+            rec.scopes.push(ProjectScope {
+                project_id: "prod-a".into(),
+                level: "read".into(),
+                preset: "custom_1023".into(),
+                dimensions: None,
+            });
+            Ok(())
+        })
+        .await?;
+    let scale = login(&server, keys[1].0, &keys[1].1, false).await?;
+    let started = std::time::Instant::now();
+    let overview = checked(server.get(OVERVIEW).header(header::COOKIE, &scale), 200)
+        .await?
+        .json::<Value>()
+        .await?;
+    assert!(
+        started.elapsed() < Duration::from_secs(1),
+        "1024-preset overview took {:?}",
+        started.elapsed()
+    );
+    assert_eq!(overview["total_authorized"], 1);
+    assert_eq!(overview["products"][0]["product_id"], "prod-a");
+    server.shutdown().await
+}

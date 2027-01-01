@@ -2,7 +2,10 @@
 
 use std::{
     collections::HashSet,
+    future::Future,
     net::{IpAddr, Ipv6Addr},
+    pin::Pin,
+    sync::{Arc, Mutex},
     time::Instant,
 };
 
@@ -13,8 +16,11 @@ use axum::{
     routing::get,
 };
 use http::{HeaderValue, Method, header, request::Parts, uri::Authority};
-use seallink_sdk::{AuthenticatedCaller, RoleRegistry, model::Principal};
-use serde_json::json;
+use seallink_sdk::{
+    AuthenticatedCaller, KvStore, RoleRegistry, SdkError, SdkResult,
+    model::{Principal, ROLE_PRESETS_KV_KEY},
+};
+use serde_json::{Value, json};
 use traceloom_core::{
     AuthorizedProductScope, CoreError,
     CoreError::Forbidden,
@@ -133,6 +139,45 @@ struct OverviewAuthSnapshot {
     allowed_ids: HashSet<String>,
 }
 
+struct SnapshotKv(Mutex<Option<Value>>);
+
+impl KvStore for SnapshotKv {
+    fn get_system_state<'life0, 'life1, 'async_trait>(
+        &'life0 self,
+        key: &'life1 str,
+    ) -> Pin<Box<dyn Future<Output = SdkResult<Option<Value>>> + Send + 'async_trait>>
+    where
+        'life0: 'async_trait,
+        'life1: 'async_trait,
+        Self: 'async_trait,
+    {
+        let out = if key == ROLE_PRESETS_KV_KEY {
+            self.0
+                .lock()
+                .map_err(|_| SdkError::storage("snapshot lock poisoned"))
+                .map(|mut slot| slot.take())
+        } else {
+            Ok(None)
+        };
+        Box::pin(std::future::ready(out))
+    }
+
+    fn put_system_state<'life0, 'life1, 'async_trait>(
+        &'life0 self,
+        _key: &'life1 str,
+        _value: Value,
+    ) -> Pin<Box<dyn Future<Output = SdkResult<()>> + Send + 'async_trait>>
+    where
+        'life0: 'async_trait,
+        'life1: 'async_trait,
+        Self: 'async_trait,
+    {
+        Box::pin(std::future::ready(Err(SdkError::storage(
+            "read-only snapshot",
+        ))))
+    }
+}
+
 async fn build_auth_snapshot(
     state: &AppState,
     caller: &AuthenticatedCaller,
@@ -141,26 +186,26 @@ async fn build_auth_snapshot(
     // Acquire ONE consistent preset revision asynchronously under the shared deadline.
     // On timeout, dropping the future cancels the async lock wait so the caller releases
     // its overview permit immediately without stranding a blocking thread.
-    let custom_presets = tokio::time::timeout_at(
+    let presets_json = tokio::time::timeout_at(
         deadline.into(),
-        state.sso_store.try_read(|st| st.role_presets.clone()),
+        state
+            .sso_store
+            .try_read(|st| serde_json::to_value(&st.role_presets)),
     )
     .await
     .map_err(|_| CoreError::Overloaded)?
-    .map_err(authorization_error)?;
+    .map_err(authorization_error)?
+    .map_err(|_| CoreError::Overloaded)?;
 
-    let catalog = state.roles.catalog().clone();
-    let snapshot_roles = RoleRegistry::new(catalog.clone()).map_err(authorization_error)?;
-    for mut preset in custom_presets.into_values() {
-        if Instant::now() >= deadline {
-            return Err(CoreError::Overloaded);
-        }
-        if catalog.is_builtin(&preset.slug) {
-            continue;
-        }
-        preset.builtin = false;
-        preset.capabilities = catalog.canonical_capabilities(&preset.capabilities);
-        let _ = snapshot_roles.save_preset(preset).await;
+    // Bulk-load the overlay once through SDK read-time normalization (preserving legacy stored
+    // presets in O(N) time); SnapshotKv::role_presets_snapshot returns Ok(None) so subsequent
+    // authorize_project_access calls read the normalized map directly in O(1).
+    let kv: Arc<dyn KvStore> = Arc::new(SnapshotKv(Mutex::new(Some(presets_json))));
+    let snapshot_roles = RoleRegistry::new_with_kv(state.roles.catalog().clone(), kv)
+        .await
+        .map_err(authorization_error)?;
+    if Instant::now() >= deadline {
+        return Err(CoreError::Overloaded);
     }
 
     let mut wildcard_scopes = Vec::new();
