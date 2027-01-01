@@ -18,6 +18,10 @@
       "types": "./dist/react.d.ts",
       "import": "./dist/react.js"
     },
+    "./report": {
+      "types": "./dist/report.d.ts",
+      "import": "./dist/report.js"
+    },
     "./wire": {
       "types": "./dist/wire.d.ts",
       "import": "./dist/wire.js"
