@@ -53,7 +53,9 @@ async fn ingest(
         "level":"error", "message":"private", "error_type":kind, "event_id":id
     }))?;
     let event = SanitizedEnvelope::parse_and_sanitize(&bytes)?;
-    Ok(store.ingest_envelope(scope, event, bytes.len(), now).await?)
+    Ok(store
+        .ingest_envelope(scope, event, bytes.len(), now)
+        .await?)
 }
 
 #[tokio::test]
@@ -71,7 +73,11 @@ async fn only_open_and_regression_enqueue_and_wake_after_commit() -> Test {
     store.put_webhook(&p, hook(), 2).await?;
     let first = ingest(&store, &s, "first", "Timeout", 2).await?;
     timeout(Duration::from_secs(1), notify.notified()).await?;
-    assert!(ingest(&store, &s, "first", "Timeout", 3).await?.deduplicated);
+    assert!(
+        ingest(&store, &s, "first", "Timeout", 3)
+            .await?
+            .deduplicated
+    );
     let same = ingest(&store, &s, "again", "Timeout", 4).await?;
     let id = &first.issue_id;
     let resolved = store
@@ -135,7 +141,9 @@ async fn failed_outbox_insert_rolls_back_issue_dedup_sequence_and_budget() -> Te
             .await
             .is_err()
     );
-    let count: u64 = db.query_row("SELECT window_count FROM product_webhooks", [], |r| r.get(0))?;
+    let count: u64 = db.query_row("SELECT window_count FROM product_webhooks", [], |r| {
+        r.get(0)
+    })?;
     assert_eq!(count, 0);
     db.execute_batch("DROP TRIGGER refuse")?;
     drop(db);
@@ -153,10 +161,22 @@ async fn cooldown_hourly_budget_and_config_validation() -> Test {
     let store = Store::open(config(&dir)?).await?;
     let (p, s) = provision(&store, "demo").await?;
     for bad in [
-        WebhookUpdate { max_per_hour: 0, ..hook() },
-        WebhookUpdate { max_per_hour: 10_001, ..hook() },
-        WebhookUpdate { cooldown_secs: 86_401, ..hook() },
-        WebhookUpdate { url: "https://10.1.0.1".into(), ..hook() },
+        WebhookUpdate {
+            max_per_hour: 0,
+            ..hook()
+        },
+        WebhookUpdate {
+            max_per_hour: 10_001,
+            ..hook()
+        },
+        WebhookUpdate {
+            cooldown_secs: 86_401,
+            ..hook()
+        },
+        WebhookUpdate {
+            url: "https://10.1.0.1".into(),
+            ..hook()
+        },
     ] {
         assert!(matches!(
             store.put_webhook(&p, bad, 0).await,
@@ -170,8 +190,12 @@ async fn cooldown_hourly_budget_and_config_validation() -> Test {
     };
     store.put_webhook(&p, policy, 100).await?;
     for (kind, now, expected) in [
-        ("One", 100, 1), ("Two", 109, 1), ("Three", 110, 2),
-        ("Four", 120, 2), ("Five", 3699, 2), ("Six", 3700, 2),
+        ("One", 100, 1),
+        ("Two", 109, 1),
+        ("Three", 110, 2),
+        ("Four", 120, 2),
+        ("Five", 3699, 2),
+        ("Six", 3700, 2),
     ] {
         ingest(&store, &s, kind, kind, now).await?;
         assert_eq!(store.due_outbox(now, 20).await?.len(), expected, "{kind}");
@@ -211,7 +235,11 @@ async fn cap_and_cancellation_are_product_local_and_invalidate_due_snapshots() -
         .ok_or("missing dispatch guard")?;
     let delete = store.delete_webhook(&a, 2);
     tokio::pin!(delete);
-    assert!(timeout(Duration::from_millis(20), &mut delete).await.is_err());
+    assert!(
+        timeout(Duration::from_millis(20), &mut delete)
+            .await
+            .is_err()
+    );
     // The active delivery on alpha must not serialize beta's administration.
     timeout(Duration::from_secs(1), store.put_webhook(&b, hook(), 2)).await??;
     drop(gate);

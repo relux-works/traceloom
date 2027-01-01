@@ -121,7 +121,10 @@ impl Server {
                 })
                 .collect();
             let path = dir.path().join("identities.json");
-            fs::write(&path, serde_json::to_vec(&json!({"identities": identities}))?)?;
+            fs::write(
+                &path,
+                serde_json::to_vec(&json!({"identities": identities}))?,
+            )?;
             cfg.loopback_static_identities_file = Some(path);
         }
         let state = AppState::open(&cfg).await?;
@@ -384,7 +387,12 @@ fn strict_authorities_and_effective_ports() -> Test {
     let hosts = ["UI.Example.Test:443".to_owned(), "[::1]:8080".to_owned()];
     validate_host_header(Some("ui.example.test:443"), false, &hosts)?;
     validate_host_header(Some("[0:0:0:0:0:0:0:1]:8080"), false, &hosts)?;
-    for host in ["localhost", "ui.example.test", "ui.example.test:80", "[::1]"] {
+    for host in [
+        "localhost",
+        "ui.example.test",
+        "ui.example.test:80",
+        "[::1]",
+    ] {
         assert_eq!(
             validate_host_header(Some(host), true, &hosts),
             Err(Forbidden)
@@ -630,7 +638,12 @@ async fn live_product_isolation_and_cookie_origin() -> Test {
             ("/v1/products/prod-a/grep", json!({"query": "timeout"})),
             ("/auth/logout", json!({})),
         ] {
-            let post = || server.post(path).header(header::COOKIE, &cookie).json(&body);
+            let post = || {
+                server
+                    .post(path)
+                    .header(header::COOKIE, &cookie)
+                    .json(&body)
+            };
             refusal(post(), Forbidden).await?;
             refusal(post().bearer_auth("probe"), Forbidden).await?;
             refusal(post().header(header::ORIGIN, OTHER), Forbidden).await?;

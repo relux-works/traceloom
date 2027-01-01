@@ -319,8 +319,12 @@ fn run(db: &mut Connection, c: &StoreConfig, stats: &Counters, rx: &mut mpsc::Re
             }
         };
         stats.events_evicted.fetch_add(effects.evicted, Relaxed);
-        stats.outbox_dropped_total.fetch_add(effects.dropped, Relaxed);
-        stats.outbox_delivered_total.fetch_add(effects.delivered, Relaxed);
+        stats
+            .outbox_dropped_total
+            .fetch_add(effects.dropped, Relaxed);
+        stats
+            .outbox_delivered_total
+            .fetch_add(effects.delivered, Relaxed);
         if effects.enqueued {
             stats.outbox_notify.notify_one();
         }
@@ -528,11 +532,12 @@ impl Store {
                     "DELETE FROM notification_outbox WHERE expires_at<=?1 AND status!='pending'",
                 )?
                 .execute([now])?;
-                let dropped = w.db.prepare_cached(
-                    "UPDATE notification_outbox SET status='dropped'
+                let dropped =
+                    w.db.prepare_cached(
+                        "UPDATE notification_outbox SET status='dropped'
                      WHERE status='pending' AND expires_at<=?1",
-                )?
-                .execute([now])?;
+                    )?
+                    .execute([now])?;
                 w.effects.dropped += dropped as u64;
                 let mut select = w.db.prepare_cached(
                     "SELECT id,product_id,notification_id,url,payload_json,attempts,expires_at
@@ -564,9 +569,8 @@ impl Store {
     ) -> Result<(), CoreError> {
         self.writer
             .submit(Kind::Admin, 1, move |w| {
-                let pending = w
-                    .db
-                    .prepare_cached(
+                let pending =
+                    w.db.prepare_cached(
                         "SELECT attempts,expires_at FROM notification_outbox
                          WHERE id=?1 AND status='pending'",
                     )?
@@ -1028,31 +1032,33 @@ impl Write<'_> {
             .max_outbox_rows_per_product
             .saturating_sub(1)
             .min(i64::MAX as u64);
-        let evicted = db.prepare_cached(
-            "DELETE FROM notification_outbox WHERE id IN (
+        let evicted = db
+            .prepare_cached(
+                "DELETE FROM notification_outbox WHERE id IN (
                 SELECT id FROM notification_outbox WHERE product_id=?1 AND status='pending'
                 ORDER BY id DESC LIMIT -1 OFFSET ?2)
              AND NOT EXISTS (SELECT 1 FROM notification_outbox
                 WHERE product_id=?1 AND notification_id=?3)",
-        )?
-        .execute(params![p, keep, payload.notification_id])?;
+            )?
+            .execute(params![p, keep, payload.notification_id])?;
         self.effects.dropped += evicted as u64;
-        let inserted = db.prepare_cached(
-            "INSERT OR IGNORE INTO notification_outbox(product_id,notification_id,issue_id,
+        let inserted = db
+            .prepare_cached(
+                "INSERT OR IGNORE INTO notification_outbox(product_id,notification_id,issue_id,
                 transition_gen,payload_json,url,status,attempts,next_attempt_at,
                 expires_at,created_at)
              VALUES(?1,?2,?3,?4,?5,?6,'pending',0,?7,?8,?7)",
-        )?
-        .execute(params![
-            p,
-            payload.notification_id,
-            id,
-            generation,
-            json,
-            url,
-            now,
-            expires
-        ])?;
+            )?
+            .execute(params![
+                p,
+                payload.notification_id,
+                id,
+                generation,
+                json,
+                url,
+                now,
+                expires
+            ])?;
         if inserted == 0 {
             return Ok(());
         }
@@ -1060,7 +1066,12 @@ impl Write<'_> {
             "UPDATE product_webhooks SET next_eligible_at=?2,window_start=?3,window_count=?4
              WHERE product_id=?1",
         )?
-        .execute(params![p, now.saturating_add_unsigned(cooldown), start, count + 1])?;
+        .execute(params![
+            p,
+            now.saturating_add_unsigned(cooldown),
+            start,
+            count + 1
+        ])?;
         self.effects.enqueued = true;
         Ok(())
     }

@@ -231,7 +231,13 @@ async fn sends_exact_product_and_admin_requests() -> TestResult {
             None,
         ),
         (
-            &["admin", "webhook", "set", "--url", "https://hooks.example.test/one"],
+            &[
+                "admin",
+                "webhook",
+                "set",
+                "--url",
+                "https://hooks.example.test/one",
+            ],
             "PUT /v1/products/demo/webhook",
             Some(json!({
                 "enabled":true, "url":"https://hooks.example.test/one",
@@ -240,8 +246,15 @@ async fn sends_exact_product_and_admin_requests() -> TestResult {
         ),
         (
             &[
-                "admin", "webhook", "set", "--url=https://hooks.example.test/two",
-                "--cooldown-secs", "0", "--max-per-hour", "7", "--disabled",
+                "admin",
+                "webhook",
+                "set",
+                "--url=https://hooks.example.test/two",
+                "--cooldown-secs",
+                "0",
+                "--max-per-hour",
+                "7",
+                "--disabled",
             ],
             "PUT /v1/products/demo/webhook",
             Some(json!({

@@ -126,7 +126,10 @@ fn expand_prefixes(suite: &Value, input: &str) -> TestResult<String> {
     if let Some(map) = suite.get("path_prefixes").and_then(Value::as_object) {
         for (token, parts) in map {
             let mut value = String::new();
-            for part in parts.as_array().ok_or("path_prefixes parts must be array")? {
+            for part in parts
+                .as_array()
+                .ok_or("path_prefixes parts must be array")?
+            {
                 value.push_str(part.as_str().ok_or("path_prefixes part must be string")?);
             }
             expanded = expanded.replace(token, &value);
@@ -787,7 +790,12 @@ fn conf_007_webhook() -> TestResult {
     for row in cases(&suite, "ssrf_ip_cases", 14)? {
         let ip = field(row, "ip")?.parse()?;
         let allow = row["allow_loopback"].as_bool().ok_or("flag")?;
-        assert_eq!(is_ip_allowed(ip, allow), row["expect_allow"], "{}", row["id"]);
+        assert_eq!(
+            is_ip_allowed(ip, allow),
+            row["expect_allow"],
+            "{}",
+            row["id"]
+        );
     }
     for row in cases(&suite, "retry_and_payload_cases", 6)? {
         match field(row, "kind")? {
@@ -845,22 +853,53 @@ fn webhook_destination_boundaries() -> TestResult {
     use traceloom_core::webhook::*;
 
     for ip in [
-        "0.1.2.3", "192.0.0.1", "192.0.2.1", "198.18.1.1", "198.19.0.1",
-        "198.51.100.1", "203.0.113.1", "224.0.0.1", "255.255.255.255", "::",
-        "ff02::1", "2001:db8::1", "100::2", "::10.0.0.1", "::ffff:192.168.1.1",
-        "64:ff9b::169.254.169.254", "64:ff9b:1::10.1.2.3", "64:ff9b:1:a9fe:a9:fe00::",
+        "0.1.2.3",
+        "192.0.0.1",
+        "192.0.2.1",
+        "198.18.1.1",
+        "198.19.0.1",
+        "198.51.100.1",
+        "203.0.113.1",
+        "224.0.0.1",
+        "255.255.255.255",
+        "::",
+        "ff02::1",
+        "2001:db8::1",
+        "100::2",
+        "::10.0.0.1",
+        "::ffff:192.168.1.1",
+        "64:ff9b::169.254.169.254",
+        "64:ff9b:1::10.1.2.3",
+        "64:ff9b:1:a9fe:a9:fe00::",
     ] {
         assert!(!is_ip_allowed(ip.parse()?, true), "{ip}");
     }
-    for ip in ["::8.8.8.8", "::ffff:8.8.8.8", "64:ff9b::8.8.8.8", "64:ff9b:1::8.8.8.8"] {
+    for ip in [
+        "::8.8.8.8",
+        "::ffff:8.8.8.8",
+        "64:ff9b::8.8.8.8",
+        "64:ff9b:1::8.8.8.8",
+    ] {
         assert!(is_ip_allowed(ip.parse()?, false), "{ip}");
     }
     for raw in [
-        "", "https://", "https:///example.org", "https://localhost.", "https://a.localhost",
-        "https://[::1]", "https://[::ffff:169.254.169.254]", "https://127.1/",
-        "https://2130706433", "https://0x7f000001", "https://%31%32%37.0.0.1",
-        "https://example.org:0", "https://example.org:65536", "https://example.org:",
-        "https://example.org/a b", "https://example.org/\n", "https://example.org\\path",
+        "",
+        "https://",
+        "https:///example.org",
+        "https://localhost.",
+        "https://a.localhost",
+        "https://[::1]",
+        "https://[::ffff:169.254.169.254]",
+        "https://127.1/",
+        "https://2130706433",
+        "https://0x7f000001",
+        "https://%31%32%37.0.0.1",
+        "https://example.org:0",
+        "https://example.org:65536",
+        "https://example.org:",
+        "https://example.org/a b",
+        "https://example.org/\n",
+        "https://example.org\\path",
     ] {
         assert_eq!(
             validate_webhook_url(raw, false),

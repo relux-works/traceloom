@@ -1059,7 +1059,9 @@ async fn stored_fingerprints_match_conformance_vectors() -> Test {
         let scope = key(&store, &p, env).await?;
         let mut frames = case["frames"].clone();
         if let (Some(prefixes), Some(items)) = (
-            vectors.get("path_prefixes").and_then(serde_json::Value::as_object),
+            vectors
+                .get("path_prefixes")
+                .and_then(serde_json::Value::as_object),
             frames.as_array_mut(),
         ) {
             for item in items {

@@ -58,7 +58,10 @@ impl Fixture {
             }));
             keys.push((name, key));
         }
-        fs::write(&file, serde_json::to_vec(&json!({"identities":identities}))?)?;
+        fs::write(
+            &file,
+            serde_json::to_vec(&json!({"identities":identities}))?,
+        )?;
         let mut args = vec![
             "traceloom-server".into(),
             "--listen=127.0.0.1:0".into(),
@@ -320,9 +323,14 @@ async fn live_roles_closed_body_and_configuration_refusals() -> Test {
     bad["extra"] = json!(true);
     refusal(put().json(&bad), UnknownField).await?;
     for url in [
-        "http://hooks.example.test", "http://127.0.0.1", "https://localhost",
-        "https://[::1]", "https://169.254.169.254", "https://10.0.0.1",
-        "https://[::ffff:169.254.169.254]", "https://user@hooks.example.test",
+        "http://hooks.example.test",
+        "http://127.0.0.1",
+        "https://localhost",
+        "https://[::1]",
+        "https://169.254.169.254",
+        "https://10.0.0.1",
+        "https://[::ffff:169.254.169.254]",
+        "https://user@hooks.example.test",
         "https://hooks.example.test/path#fragment",
     ] {
         refusal(put().json(&policy(url)), ValidationFailed).await?;
@@ -404,7 +412,14 @@ impl Receiver {
         assert!(!post.headers.contains_key(header::AUTHORIZATION));
         assert!(!post.headers.contains_key("x-traceloom-key"));
         let text = std::str::from_utf8(&post.body)?;
-        for forbidden in ["private-", "message", "frames", "tags", "debug_meta", "tlk_"] {
+        for forbidden in [
+            "private-",
+            "message",
+            "frames",
+            "tags",
+            "debug_meta",
+            "tlk_",
+        ] {
             assert!(!text.contains(forbidden));
         }
         Ok(serde_json::from_slice(&post.body)?)
@@ -581,7 +596,11 @@ impl Process {
         let (addr, stderr) = timeout(WAIT, announcement).await???;
         process.0.stderr = Some(stderr);
         let api = Api::new(addr)?;
-        let health = api.client.get(format!("{}/healthz", api.base)).send().await?;
+        let health = api
+            .client
+            .get(format!("{}/healthz", api.base))
+            .send()
+            .await?;
         assert_eq!(health.status(), StatusCode::OK);
         Ok((process, api))
     }

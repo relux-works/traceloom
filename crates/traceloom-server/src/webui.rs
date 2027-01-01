@@ -29,7 +29,12 @@ pub(crate) fn assets() -> Router<AppState> {
         .route("/ui", index)
         .route(
             "/assets/app.js",
-            get(|| async { ([(header::CONTENT_TYPE, "text/javascript; charset=utf-8")], JS) }),
+            get(|| async {
+                (
+                    [(header::CONTENT_TYPE, "text/javascript; charset=utf-8")],
+                    JS,
+                )
+            }),
         )
         .route(
             "/assets/styles.css",
@@ -111,7 +116,9 @@ fn parse_authority(raw: &str) -> Result<(String, Option<u16>), CoreError> {
             !(1..=63).contains(&label.len())
                 || label.starts_with('-')
                 || label.ends_with('-')
-                || !label.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')
+                || !label
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b == b'-')
         })
     {
         return Err(Forbidden);
