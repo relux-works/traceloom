@@ -2,13 +2,33 @@ import { createQueuedClient } from "./retry.js";
 import type { ClientOptions, TraceLoomClient } from "./retry.js";
 
 export type { ClientStats } from "./retry.js";
-export type BrowserRelayClient = TraceLoomClient;
+
+export interface BrowserRelayClient extends TraceLoomClient {
+  readonly relayUrl: string;
+}
+
+export const TRACELOOM_INTERNAL_REQUEST = Symbol.for("traceloom.internalRequest");
+
+function hasInternalMarker(value: unknown): boolean {
+  try {
+    return typeof value === "object" && value !== null && Object.hasOwn(value, TRACELOOM_INTERNAL_REQUEST)
+      && Reflect.get(value, TRACELOOM_INTERNAL_REQUEST) === true;
+  } catch {
+    return false;
+  }
+}
+
+/** Check the original fetch arguments before cloning the request or attaching hooks. */
+export function isTraceLoomRequest(input: unknown, init?: unknown): boolean {
+  return hasInternalMarker(init) || hasInternalMarker(input);
+}
 
 export interface BrowserRelayConfig extends Omit<ClientOptions, "service"> {
   relayUrl: string;
   origin?: string;
   service?: string;
   headers?: HeadersInit;
+  /** Unwrapped transport. Defaults to the global fetch at client creation. */
   fetch?: typeof globalThis.fetch;
 }
 
@@ -42,7 +62,17 @@ function rejectCredentials(value: unknown, seen = new WeakSet<object>()): void {
     });
     return;
   }
-  for (const name of Object.getOwnPropertyNames(value)) {
+  // Read inherited accessors on the instance, including non-enumerable class
+  // getters. Shared prototypes may expose different values on each instance.
+  const names = new Set<string>();
+  const chain = new Set<object>();
+  for (let owner: object | null = value; owner && owner !== Object.prototype && owner !== Array.prototype;
+    owner = Object.getPrototypeOf(owner)) {
+    if (chain.has(owner)) break;
+    chain.add(owner);
+    for (const name of Object.getOwnPropertyNames(owner)) names.add(name);
+  }
+  for (const name of names) {
     checkString(name, true);
     rejectCredentials(Reflect.get(value, name), seen);
   }
@@ -67,19 +97,28 @@ function sameOriginUrl(relay: string, origin: string | undefined): string {
 
 export function createBrowserRelayClient(config: BrowserRelayConfig): BrowserRelayClient {
   rejectCredentials(config);
-  const options = { ...config, service: config.service ?? "browser" };
-  const url = sameOriginUrl(options.relayUrl, options.origin ?? globalThis.location?.origin);
-  const headers = new Headers(options.headers);
+  const options: ClientOptions = {
+    service: config.service ?? "browser",
+    releaseSha: config.releaseSha,
+    queueCapacity: config.queueCapacity,
+    maxRetries: config.maxRetries,
+    baseBackoffMs: config.baseBackoffMs,
+    maxBackoffMs: config.maxBackoffMs,
+    requestTimeoutMs: config.requestTimeoutMs,
+  };
+  const url = sameOriginUrl(config.relayUrl, config.origin ?? globalThis.location?.origin);
+  const headers = new Headers(config.headers);
   // Validate the effective values too, including normalized tuple headers.
   rejectCredentials(url);
   rejectCredentials(options.service);
   rejectCredentials(options.releaseSha);
   rejectCredentials(headers);
   headers.set("Content-Type", "application/json");
+  const transportFetch = config.fetch ?? globalThis.fetch;
   const exporting = exportContext();
-  return createQueuedClient(options, (_kind, body, signal) => {
-    const fetchFn = options.fetch ?? globalThis.fetch;
-    const send = () => fetchFn(url, {
+  const client = createQueuedClient(options, (_kind, body, signal) => {
+    if (typeof transportFetch !== "function") throw new TypeError("Browser fetch unavailable");
+    const init: RequestInit = {
       method: "POST",
       headers,
       body,
@@ -87,9 +126,12 @@ export function createBrowserRelayClient(config: BrowserRelayConfig): BrowserRel
       mode: "same-origin",
       credentials: "same-origin",
       redirect: "error",
-    });
+    };
+    Object.defineProperty(init, TRACELOOM_INTERNAL_REQUEST, { value: true });
+    const send = () => transportFetch.call(globalThis, url, init);
     return exporting ? exporting.run(true, send) : send();
   }, exporting ? () => exporting.getStore() === true : undefined);
+  return Object.defineProperty(client, "relayUrl", { value: url }) as BrowserRelayClient;
 }
 
 export function installBrowserErrorHandlers(
