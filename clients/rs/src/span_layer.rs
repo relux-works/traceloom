@@ -90,18 +90,25 @@ impl SpanLayerConfig {
 
     fn accepts(&self, metadata: &Metadata<'_>) -> bool {
         let target = metadata.target();
-        !["traceloom_rs", "reqwest", "hyper", "h2", "rustls"]
-            .iter()
-            .any(|prefix| {
-                target == *prefix
-                    || target
-                        .strip_prefix(prefix)
-                        .is_some_and(|rest| rest.starts_with("::"))
-            })
-            && self
-                .span_filter
-                .as_ref()
-                .is_none_or(|filter| filter(metadata))
+        ![
+            "traceloom_rs",
+            "reqwest",
+            "hyper",
+            "hyper_util",
+            "hyper_rustls",
+            "h2",
+            "rustls",
+        ]
+        .iter()
+        .any(|prefix| {
+            target == *prefix
+                || target
+                    .strip_prefix(prefix)
+                    .is_some_and(|rest| rest.starts_with("::"))
+        }) && self
+            .span_filter
+            .as_ref()
+            .is_none_or(|filter| filter(metadata))
     }
 
     fn allows_attribute(&self, name: &str) -> bool {
