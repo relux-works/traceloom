@@ -3,7 +3,11 @@
 use std::{
     collections::BTreeMap,
     error::Error,
-    sync::{Arc, Mutex},
+    fmt, panic,
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicUsize, Ordering},
+    },
     time::Duration,
 };
 
@@ -186,10 +190,16 @@ impl Collector {
     }
 
     async fn receive(&self, endpoint: &str) -> TestResult<Value> {
+        Ok(serde_json::from_slice(
+            &self.receive_bytes(endpoint).await?,
+        )?)
+    }
+
+    async fn receive_bytes(&self, endpoint: &str) -> TestResult<Vec<u8>> {
         tokio::time::timeout(WAIT, self.exchange(endpoint)).await?
     }
 
-    async fn exchange(&self, endpoint: &str) -> TestResult<Value> {
+    async fn exchange(&self, endpoint: &str) -> TestResult<Vec<u8>> {
         let (socket, _) = self.listener.accept().await?;
         let mut stream = BufReader::new(socket);
         let mut line = String::new();
@@ -220,7 +230,7 @@ impl Collector {
             .write_all(b"HTTP/1.1 202 Accepted\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}")
             .await?;
         assert!(!std::str::from_utf8(&body)?.contains(&key()));
-        Ok(serde_json::from_slice(&body)?)
+        Ok(body)
     }
 
     fn finish(self, count: u64) {
@@ -434,6 +444,103 @@ async fn pre_queue_refusal_and_scrubbing_on_native_capture() -> TestResult {
         assert_eq!(batch["spans"][0]["attributes"][name], "[REDACTED]");
     }
     server.finish(2);
+    Ok(())
+}
+
+#[tokio::test]
+async fn native_capture_scrubs_conf_003_s011_and_conf_004_err001_before_export() -> TestResult {
+    let server = Collector::start().await?;
+    let url = concat!(
+        "connect https://alice:CANARY_PASS@db.example.test:5432/app",
+        "?token=CANARY_TOK&ok=1&api_key=CANARY_KEY#frag"
+    );
+    let expected_url = concat!(
+        "connect https://[REDACTED]@db.example.test:5432/app",
+        "?token=[REDACTED]&ok=1&api_key=[REDACTED]#frag"
+    );
+    let hyphen = format!("Ab_{}.{}", "01ab".repeat(4), "Z-".repeat(10));
+    let text = format!(
+        "auth Bearer secret_tok_1234567890 user ops@example.test \
+         url https://admin:pw@db.example.test/q?token=xyz \
+         key abc_0123456789abcdef.ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_-abcde \
+         hyph {hyphen} \x1b[31mred\x1b[0m\u{202e} {}\r\n{url}",
+        key()
+    );
+    let mut env = Envelope::new("svc", "DB_TIMEOUT", &text);
+    env.tags = [
+        ("password", "hidden_password"),
+        ("authorization", "hidden_auth"),
+        ("x-api-key", "hidden_api"),
+        ("region", "eu-west-1"),
+    ]
+    .map(|(k, v)| (k.to_owned(), v.to_owned()))
+    .into();
+    assert!(server.client.capture_envelope(env));
+    let mut span = SpanRecord::from(&safe_span()?);
+    span.trace_id = trace_number(1);
+    span.attributes.insert("note".into(), text.clone());
+    assert!(
+        server
+            .client
+            .capture_spans(SpanBatch::new("svc", vec![span]))
+    );
+    let subscriber =
+        tracing_subscriber::registry().with(TraceLoomLayer::new(server.client.clone()));
+    tracing::subscriber::with_default(subscriber, || tracing::error!(message = text.as_str()));
+
+    // The exporter sends the queued byte vector unchanged. Check JSON escapes
+    // as well as literal controls, then verify the surviving text.
+    for (endpoint, error_type) in [
+        ("envelope", Some("DB_TIMEOUT")),
+        ("spans", None),
+        ("envelope", Some("TracingError")),
+    ] {
+        let bytes = server.receive_bytes(endpoint).await?;
+        let raw = std::str::from_utf8(&bytes)?;
+        for forbidden in [
+            "CANARY_PASS",
+            "CANARY_TOK",
+            "CANARY_KEY",
+            "secret_tok_1234567890",
+            "ops@example.test",
+            "admin:pw",
+            "xyz",
+            "0123456789abcdef",
+            "ABCDEFGHIJKLMNOPQRSTUVWXYZ",
+            "01ab01ab01ab01ab",
+            "Z-Z-Z-Z-Z-Z-Z-Z-Z-Z-",
+            "hidden_password",
+            "hidden_auth",
+            "hidden_api",
+            "\x1b",
+            "\u{202e}",
+            r"\u001b",
+            r"\u202e",
+            "tlk_",
+        ] {
+            assert!(!raw.contains(forbidden), "unscrubbed {endpoint} payload");
+        }
+        let body: Value = serde_json::from_slice(&bytes)?;
+        let message = if let Some(expected) = error_type {
+            assert_eq!(body["error_type"], expected);
+            &body["message"]
+        } else {
+            &body["spans"][0]["attributes"]["note"]
+        };
+        let message = message.as_str().ok_or("missing scrubbed text")?;
+        assert!(message.contains("hyph [REDACTED] red [REDACTED]"));
+        assert!(message.ends_with(expected_url));
+        if error_type == Some("DB_TIMEOUT") {
+            assert_eq!(
+                body["tags"],
+                json!({
+                    "password":"[REDACTED]", "authorization":"[REDACTED]",
+                    "x-api-key":"[REDACTED]", "region":"eu-west-1"
+                })
+            );
+        }
+    }
+    server.finish(3);
     Ok(())
 }
 
@@ -672,8 +779,6 @@ fn sample_rate_edges_and_explicit_context() -> TestResult {
 
 #[test]
 fn reporter_instrumentation_cannot_reenter_span_collection() {
-    use std::sync::atomic::{AtomicUsize, Ordering};
-
     #[derive(Default)]
     struct Instrumented(AtomicUsize);
 
@@ -695,4 +800,132 @@ fn reporter_instrumentation_cannot_reenter_span_collection() {
         tracing_subscriber::registry().with(TraceLoomSpanLayer::new(reporter.clone(), config));
     tracing::subscriber::with_default(subscriber, || drop(tracing::info_span!("application")));
     assert_eq!(reporter.0.load(Ordering::Relaxed), 1);
+}
+
+#[test]
+fn http_status_controls_sampling_even_when_excluded_from_attributes() {
+    let recorded = Arc::new(Recorded::default());
+    let config = SpanLayerConfig::default()
+        .with_ok_sample_rate(0.0)
+        .with_attribute_allowlist(["http.route"]);
+    let subscriber =
+        tracing_subscriber::registry().with(TraceLoomSpanLayer::new(recorded.clone(), config));
+    tracing::subscriber::with_default(subscriber, || {
+        drop(tracing::info_span!("legacy", http.status_code = 500_i64));
+        drop(tracing::info_span!(
+            "string",
+            http.response.status_code = "503"
+        ));
+        drop(tracing::info_span!("debug", http.response.status_code = ?502_u64));
+        drop(tracing::info_span!("display", http.status_code = %504_u64));
+        drop(tracing::info_span!(
+            "client",
+            http.response.status_code = 499_u64
+        ));
+        drop(tracing::info_span!("negative", http.status_code = -1_i64));
+        let corrected = tracing::info_span!("corrected", http.response.status_code = 503_u64);
+        corrected.record("http.response.status_code", 200_u64);
+    });
+    let spans = recorded.take();
+    assert_eq!(
+        spans.iter().map(SafeSpan::operation).collect::<Vec<_>>(),
+        ["legacy", "string", "debug", "display"]
+    );
+    assert!(
+        spans
+            .iter()
+            .all(|span| span.status() == SpanStatus::Error && span.attributes().is_empty())
+    );
+}
+
+#[test]
+fn panicking_filter_skips_only_the_affected_span() {
+    let recorded = Arc::new(Recorded::default());
+    let config = SpanLayerConfig::default()
+        .with_ok_sample_rate(1.0)
+        .with_span_filter(|meta| {
+            if meta.name() == "bad-filter" {
+                panic::resume_unwind(Box::new("filter failure"));
+            }
+            true
+        });
+    let subscriber =
+        tracing_subscriber::registry().with(TraceLoomSpanLayer::new(recorded.clone(), config));
+    tracing::subscriber::with_default(subscriber, || {
+        let parent = tracing::info_span!("bad-filter");
+        parent.in_scope(|| drop(tracing::info_span!("healthy")));
+    });
+    let spans = recorded.take();
+    assert_eq!(spans.len(), 1);
+    assert_eq!(spans[0].operation(), "healthy");
+}
+
+#[test]
+fn panicking_debug_at_creation_and_update_leaves_registry_usable() {
+    struct Broken(AtomicUsize);
+
+    impl fmt::Debug for Broken {
+        fn fmt(&self, _: &mut fmt::Formatter<'_>) -> fmt::Result {
+            self.0.fetch_add(1, Ordering::Relaxed);
+            panic::resume_unwind(Box::new("formatter failure"));
+        }
+    }
+
+    let broken = Broken(AtomicUsize::new(0));
+    let recorded = Arc::new(Recorded::default());
+    let config = SpanLayerConfig::default().with_ok_sample_rate(1.0);
+    let subscriber =
+        tracing_subscriber::registry().with(TraceLoomSpanLayer::new(recorded.clone(), config));
+    tracing::subscriber::with_default(subscriber, || {
+        drop(tracing::info_span!("bad-new", note = ?broken));
+        let span = tracing::info_span!("update", note = "before", other = tracing::field::Empty);
+        span.record("note", tracing::field::debug(&broken));
+        span.record("other", "after");
+        drop(span);
+        drop(tracing::info_span!("healthy"));
+    });
+    assert_eq!(broken.0.load(Ordering::Relaxed), 2);
+    let spans = recorded.take();
+    assert_eq!(spans.len(), 2);
+    assert_eq!(spans[0].operation(), "update");
+    assert_eq!(
+        json!(spans[0].attributes()),
+        json!({"note":"before", "other":"after"})
+    );
+    assert_eq!(spans[1].operation(), "healthy");
+}
+
+#[test]
+fn panicking_reporter_does_not_interrupt_later_exports() {
+    #[derive(Default)]
+    struct FailOnce {
+        calls: AtomicUsize,
+        recorded: Recorded,
+    }
+
+    impl Reporter for FailOnce {
+        fn try_error(&self, _: SafeError) -> bool {
+            false
+        }
+
+        fn try_spans(&self, spans: &[SafeSpan]) -> bool {
+            if self.calls.fetch_add(1, Ordering::Relaxed) == 0 {
+                panic::resume_unwind(Box::new("reporter failure"));
+            }
+            self.recorded.try_spans(spans)
+        }
+    }
+
+    let reporter = Arc::new(FailOnce::default());
+    let config = SpanLayerConfig::default().with_ok_sample_rate(1.0);
+    let subscriber =
+        tracing_subscriber::registry().with(TraceLoomSpanLayer::new(reporter.clone(), config));
+    tracing::subscriber::with_default(subscriber, || {
+        drop(tracing::info_span!("bad-close"));
+        drop(tracing::info_span!("healthy"));
+    });
+    assert_eq!(reporter.calls.load(Ordering::Relaxed), 2);
+    let spans = reporter.recorded.take();
+    assert_eq!(spans.len(), 1);
+    assert_eq!(spans[0].operation(), "healthy");
 }

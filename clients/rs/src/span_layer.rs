@@ -1,6 +1,13 @@
 //! Optional tracing span collection. The application owns the subscriber.
 
-use std::{cell::Cell, collections::BTreeMap, fmt, sync::Arc, time::Instant};
+use std::{
+    cell::Cell,
+    collections::BTreeMap,
+    fmt,
+    panic::{AssertUnwindSafe, catch_unwind},
+    sync::Arc,
+    time::Instant,
+};
 
 use obs_kit_rs::{
     report::{Reporter, SafeSpan, SpanStatus},
@@ -186,14 +193,17 @@ where
 {
     fn on_new_span(&self, attrs: &Attributes<'_>, id: &Id, ctx: Context<'_, S>) {
         let Some(_guard) = Guard::enter() else { return };
-        if !self.config.accepts(attrs.metadata()) {
+        if !catch_unwind(AssertUnwindSafe(|| self.config.accepts(attrs.metadata())))
+            .unwrap_or(false)
+        {
             return;
         }
         let Some(span) = ctx.span(id) else { return };
         let start_ns = timestamp_ns();
         let started = Instant::now();
-        let mut visitor = Visitor::new(&self.config);
-        attrs.record(&mut visitor);
+        let Some(visitor) = Visitor::collect(&self.config, |visitor| attrs.record(visitor)) else {
+            return;
+        };
         let parent = span.parent().and_then(|parent| {
             parent
                 .extensions()
@@ -228,10 +238,9 @@ where
             return;
         }
 
-        // Application Debug implementations can themselves use tracing. Run
-        // them outside the registry's extension lock.
-        let mut visitor = Visitor::new(&self.config);
-        values.record(&mut visitor);
+        let Some(visitor) = Visitor::collect(&self.config, |visitor| values.record(visitor)) else {
+            return;
+        };
         let mut extensions = span.extensions_mut();
         if let Some(state) = extensions.get_mut::<SpanState>() {
             state.trace_id = visitor.trace_id.unwrap_or(state.trace_id);
@@ -256,7 +265,8 @@ where
     fn on_close(&self, id: Id, ctx: Context<'_, S>) {
         let Some(_guard) = Guard::enter() else { return };
         let Some(span) = ctx.span(&id) else { return };
-        let Some(state) = span.extensions_mut().remove::<SpanState>() else {
+        let state = span.extensions_mut().remove::<SpanState>();
+        let Some(state) = state else {
             return;
         };
         let elapsed = u64::try_from(state.started.elapsed().as_nanos()).unwrap_or(u64::MAX);
@@ -287,7 +297,7 @@ where
         if let Some(release) = &self.config.release {
             safe = safe.with_release(release);
         }
-        self.reporter.try_spans(&[safe]);
+        let _ = catch_unwind(AssertUnwindSafe(|| self.reporter.try_spans(&[safe])));
     }
 }
 
@@ -328,19 +338,58 @@ struct Visitor<'a> {
     fields: Fields,
 }
 
+fn is_http_status(name: &str) -> bool {
+    matches!(name, "http.status_code" | "http.response.status_code")
+}
+
 impl<'a> Visitor<'a> {
-    fn new(config: &'a SpanLayerConfig) -> Self {
-        Self {
+    // Formatters may trace or unwind. Collect outside extension locks and
+    // discard the entire update if a formatter fails.
+    fn collect(config: &'a SpanLayerConfig, record: impl FnOnce(&mut Self)) -> Option<Self> {
+        let mut visitor = Self {
             config,
             trace_id: None,
             span_id: None,
             parent_span_id: None,
             fields: Fields::default(),
+        };
+        catch_unwind(AssertUnwindSafe(|| record(&mut visitor))).ok()?;
+        Some(visitor)
+    }
+
+    fn attribute(&mut self, name: &'static str, value: impl ToString) {
+        if self.config.allows_attribute(name) && self.fields.attributes.len() < 32 {
+            self.fields.attributes.insert(name, value.to_string());
+        }
+    }
+
+    fn record_integer(&mut self, field: &Field, value: i128) {
+        if is_http_status(field.name()) {
+            self.fields.http_status = Some(value >= 500);
+            self.attribute(field.name(), value);
+        } else {
+            self.record_debug(field, &value);
         }
     }
 }
 
 impl Visit for Visitor<'_> {
+    fn record_u64(&mut self, field: &Field, value: u64) {
+        self.record_integer(field, i128::from(value));
+    }
+
+    fn record_i64(&mut self, field: &Field, value: i64) {
+        self.record_integer(field, i128::from(value));
+    }
+
+    fn record_bool(&mut self, field: &Field, value: bool) {
+        if field.name() == "error" {
+            self.fields.error = Some(value);
+        } else {
+            self.record_str(field, if value { "true" } else { "false" });
+        }
+    }
+
     fn record_str(&mut self, field: &Field, value: &str) {
         let name = field.name();
         let value = if value.len() > FIELD_LIMIT {
@@ -358,13 +407,11 @@ impl Visit for Visitor<'_> {
                 self.fields.otel_status = Some(value.eq_ignore_ascii_case("error"))
             }
             _ => {
-                if name == "http.status_code" {
+                if is_http_status(name) {
                     self.fields.http_status =
                         Some(value.parse::<u64>().is_ok_and(|code| code >= 500));
                 }
-                if self.config.allows_attribute(name) && self.fields.attributes.len() < 32 {
-                    self.fields.attributes.insert(name, value.to_owned());
-                }
+                self.attribute(name, value);
             }
         }
     }
@@ -372,14 +419,9 @@ impl Visit for Visitor<'_> {
     fn record_debug(&mut self, field: &Field, value: &dyn fmt::Debug) {
         if !matches!(
             field.name(),
-            "trace_id"
-                | "span_id"
-                | "parent_span_id"
-                | "error"
-                | "status"
-                | "otel.status_code"
-                | "http.status_code"
-        ) && !self.config.allows_attribute(field.name())
+            "trace_id" | "span_id" | "parent_span_id" | "error" | "status" | "otel.status_code"
+        ) && !is_http_status(field.name())
+            && !self.config.allows_attribute(field.name())
         {
             return;
         }

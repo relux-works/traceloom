@@ -51,6 +51,7 @@ impl Reporter for TraceLoomClient {
         env.timestamp_ns = event.timestamp_ns();
         env.trace_id = event.trace_id().map(|id| id.to_string());
         env.span_id = event.span_id().map(|id| id.to_string());
+        // Envelope::into_json applies the collector's problem schema on both capture paths.
         env.problem = event.problem().cloned();
         env.frames = event.frames().iter().map(Frame::from).collect();
         env.tags = event.tags().clone();

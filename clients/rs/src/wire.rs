@@ -10,12 +10,12 @@ use std::{
 };
 
 use obs_kit_rs::{
-    problem::ProblemDetails,
-    redact::{REDACTED_MARKER, is_sensitive_key, scrub_string},
-    report::{SafeError, SafeFrame},
-    trace::{SpanId, TraceId},
+    problem::{ProblemBuilder, ProblemDetails},
+    redact::{REDACTED_MARKER, is_sensitive_key},
+    report::{SafeFrame, sanitize_report_text},
+    trace::{RequestId, SpanId, TraceId},
 };
-use serde::Serialize;
+use serde::{Serialize, ser::Error as _};
 
 use crate::config::ingest_key_shape;
 
@@ -196,13 +196,7 @@ impl Envelope {
         if let Some(release) = &mut self.release_sha {
             scrub(release, 64, true);
         }
-        if let Some(problem) = self.problem.take() {
-            // Apply the same request-ID and nested field scrub as the reporting port.
-            self.problem = SafeError::new(&self.error_type, "")
-                .with_problem(problem)
-                .problem()
-                .cloned();
-        }
+        self.problem = self.problem.as_ref().map(collector_problem).transpose()?;
         for frame in &mut self.frames {
             // SafeFrame also reduces Unix and Windows home prefixes before truncation.
             *frame = Frame::from(&SafeFrame::new(
@@ -232,13 +226,30 @@ impl Envelope {
             encode(map, DEBUG_META_LIMIT)?;
         }
         let body = encode(&self, ENVELOPE_LIMIT)?;
-        // ProblemDetails has private fields. Refuse a credential embedded in
-        // an identifier or text the generic reporting scrubber didn't recognize.
+        // Refuse any remaining credential embedded in an identifier.
         if self.problem.is_some() && body.windows(64).any(ingest_key_shape) {
             return Err(serde::ser::Error::custom("invalid problem metadata"));
         }
         Ok(body)
     }
+}
+
+// The collector uses the default type registry and requires exactly seven fields.
+fn collector_problem(p: &ProblemDetails) -> serde_json::Result<ProblemDetails> {
+    let id = p.request_id().as_str();
+    let safe_req_id =
+        if sanitize_report_text(id, 128, true) == id && !ingest_key_shape(id.as_bytes()) {
+            p.request_id().clone()
+        } else {
+            RequestId::parse("REDACTED").map_err(serde_json::Error::custom)?
+        };
+    let builder = ProblemBuilder::new(p.status(), p.code().clone(), p.trace_id(), safe_req_id);
+    if p.status().is_server_error() {
+        return Ok(builder.build());
+    }
+    let title = sanitize_report_text(&scrub_ingest_keys(p.title()), 256, true);
+    let detail = sanitize_report_text(&scrub_ingest_keys(p.detail()), 1024, true);
+    Ok(builder.title(&title).detail(&detail).build())
 }
 
 #[derive(Clone, Debug, Serialize)]
@@ -391,7 +402,7 @@ fn scrub_ingest_keys(value: &str) -> Cow<'_, str> {
 }
 
 fn scrub(value: &mut String, limit: usize, single_line: bool) {
-    *value = scrub_string(&scrub_ingest_keys(value), limit, single_line);
+    *value = sanitize_report_text(&scrub_ingest_keys(value), limit, single_line);
 }
 
 fn scrub_map(map: &mut BTreeMap<String, String>, limit: usize) {

@@ -1291,7 +1291,7 @@ dependencies = [
 [[package]]
 name = "obs-kit-rs"
 version = "0.1.0"
-source = "git+https://github.com/relux-works/obs-kit.git?rev=e9676905a3a4d09dbae9d0228dec981b6c4078e3#e9676905a3a4d09dbae9d0228dec981b6c4078e3"
+source = "git+https://github.com/relux-works/obs-kit.git?rev=45dabe45fd7a7b110e895fe492e1b5f87656f1e9#45dabe45fd7a7b110e895fe492e1b5f87656f1e9"
 dependencies = [
  "axum",
  "getrandom 0.3.4",
