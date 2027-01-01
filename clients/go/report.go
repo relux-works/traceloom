@@ -1,9 +1,9 @@
 package traceloom
 
 import (
+	"cmp"
 	"errors"
 	"maps"
-	"slices"
 	"strings"
 
 	obskit "github.com/relux-works/obs-kit/obs-kit-go"
@@ -77,8 +77,18 @@ func (c *Client) TryError(event obskit.SafeError) bool {
 		ErrorType: event.Code, Level: string(event.Severity), Message: event.Message,
 		TimestampNS: event.TimestampNS, Service: event.Service, ReleaseSHA: event.Release,
 		TraceID: event.TraceID.String(), SpanID: event.SpanID.String(),
-		Tags: maps.Clone(event.Tags), FingerprintHint: event.FingerprintHint,
+		Tags:   maps.Clone(event.Tags),
 		Frames: make([]Frame, len(event.Frames)),
+	}
+	for _, hint := range event.FingerprintHint[:min(len(event.FingerprintHint), 64)] {
+		clean := strings.TrimSpace(scrub(hint, 64))
+		if clean == "" {
+			continue
+		}
+		env.FingerprintHint = append(env.FingerprintHint, clean)
+		if len(env.FingerprintHint) == maxHints {
+			break
+		}
 	}
 	if _, exists := env.Tags["request_id"]; !exists && event.RequestID != "" && len(env.Tags) < 32 {
 		if env.Tags == nil {
@@ -87,10 +97,7 @@ func (c *Client) TryError(event obskit.SafeError) bool {
 		env.Tags["request_id"] = event.RequestID.String()
 	}
 	if p := event.Problem; p != nil {
-		env.Problem = &ProblemDetails{
-			Type: p.Type, Title: p.Title, Status: p.Status, Detail: p.Detail, Code: p.Code,
-			TraceID: p.TraceID.String(), RequestID: p.RequestID.String(),
-		}
+		env.Problem = collectorProblem(*p)
 	}
 	for i, f := range event.Frames {
 		env.Frames[i] = Frame{Module: f.Module, Function: f.Function, Path: f.Path, InApp: f.InApp}
@@ -115,12 +122,15 @@ func (c *Client) TrySpans(spans []obskit.SafeSpan) bool {
 		return false
 	}
 	admitted := true
-	for chunk := range slices.Chunk(spans, 128) {
-		batch := SpanBatch{Spans: make([]SpanRecord, len(chunk))}
-		for i, span := range chunk {
-			if batch.Service == "" {
-				batch.Service = span.Service
-			}
+	for len(spans) > 0 {
+		// The wire carries one service per batch. Keep adjacent runs in input order.
+		service := cmp.Or(spans[0].Service, c.service)
+		n := 1
+		for n < min(len(spans), maxSpans) && cmp.Or(spans[n].Service, c.service) == service {
+			n++
+		}
+		batch := SpanBatch{Service: service, Spans: make([]SpanRecord, n)}
+		for i, span := range spans[:n] {
 			batch.Spans[i] = SpanRecord{
 				TraceID: span.TraceID.String(), SpanID: span.SpanID.String(),
 				ParentSpanID: span.ParentSpanID.String(), Name: span.Operation,
@@ -131,6 +141,7 @@ func (c *Client) TrySpans(spans []obskit.SafeSpan) bool {
 		if !c.CaptureSpans(batch) {
 			admitted = false
 		}
+		spans = spans[n:]
 	}
 	return admitted
 }

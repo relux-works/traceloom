@@ -20,13 +20,14 @@ import (
 )
 
 const (
-	testTraceID = "4bf92f3577b34da6a3ce929d0e0e4736"
-	testSpanID  = "00f067aa0ba902b7"
-	testWait    = 5 * time.Second
+	testTraceID   = "4bf92f3577b34da6a3ce929d0e0e4736"
+	testSpanID    = "00f067aa0ba902b7"
+	testWait      = 5 * time.Second
+	testHyphenKey = "Ab_01ab01ab01ab01ab.Z-Z-Z-Z-Z-Z-Z-Z-Z-Z-"
 )
 
 func testKey() string {
-	return "tlk_" + strings.Repeat("ab", 8) + "." + strings.Repeat("Z", 41) + "_-"
+	return "tlk_" + strings.Repeat("ab", 8) + "." + strings.Repeat("Z", 40) + "_-A"
 }
 
 func testConfig(endpoint string) Config {
@@ -115,6 +116,18 @@ func decodeEnvelope(t *testing.T, req request) Envelope {
 		t.Fatal("invalid envelope framing or missing required field")
 	}
 	return env
+}
+
+// Use with a client that has no exporter so the snapshot is inspected before delivery.
+func queuedEnvelope(t *testing.T, c *Client) (Envelope, string) {
+	t.Helper()
+	select {
+	case item := <-c.queue:
+		return decodeEnvelope(t, request{path: item.path, body: item.body}), item.body
+	default:
+		t.Fatal("missing queued envelope")
+		return Envelope{}, ""
+	}
 }
 
 func TestStableRetry(t *testing.T) {
@@ -469,7 +482,7 @@ func TestConfig(t *testing.T) {
 		drain(t, c)
 	}
 	for _, key := range []string{"", "bad", testKey()[1:], testKey() + "=", strings.ToUpper(testKey()),
-		testKey()[:20] + "-" + testKey()[21:], testKey()[:63] + "+"} {
+		testKey()[:20] + "-" + testKey()[21:], testKey()[:63] + "+", testKey()[:63] + "B"} {
 		bad := cfg
 		bad.IngestKey = key
 		reject(bad)
@@ -571,6 +584,52 @@ func TestNativePayloads(t *testing.T) {
 	}
 }
 
+func TestNativeSanitizationBeforeDelivery(t *testing.T) {
+	// CONF-003 s011 and CONF-004 err001, via the native API without a SafeError.
+	const url = "https://alice:CANARY_PASS@db.example.test:5432/app?token=CANARY_TOK&ok=1&api_key=CANARY_KEY#frag"
+	c := &Client{service: "test", queue: make(chan queuedItem, 1)}
+	if !c.CaptureEnvelope(Envelope{
+		EventID: "native-redaction",
+		Message: "connect " + url + "\nauth Bearer secret_tok_1234567890 user ops@example.test " +
+			"url https://admin:pw@db.example.test/q?token=xyz " +
+			"key abc_0123456789abcdef.ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_-abcde " +
+			"hyph " + testHyphenKey + " \x1b[31mred\x1b[0m\u202e",
+		Tags: map[string]string{
+			"OBS_KEY": "hidden_obs", "password": "hidden_password", "authorization": "hidden_auth",
+			"x-api-key": "hidden_api", "region": "eu-west-1",
+		},
+		Frames: []Frame{
+			{Path: "/ho" + "me/owner/app.go", Line: 3, InApp: true},
+			{Path: "C:\\Users\\owner\\src\\main.go", Function: testHyphenKey},
+		},
+		Breadcrumbs:     []Breadcrumb{{Level: "info", Message: "first\n" + url}},
+		FingerprintHint: []string{"  ", testHyphenKey},
+	}) {
+		t.Fatal("native capture refused")
+	}
+	env, body := queuedEnvelope(t, c)
+	for _, forbidden := range []string{
+		"alice:", "CANARY_PASS", "CANARY_TOK", "CANARY_KEY", "secret_tok_1234567890",
+		"ops@example.test", "admin:pw", "xyz", "0123456789abcdef", "ABCDEFGHIJKLMNOPQRSTUVWXYZ",
+		"01ab01ab01ab01ab", "Z-Z-Z-Z-Z-Z-Z-Z-Z-Z-", "hidden_", "owner",
+		"\x1b", "\u202e", "\\u001b", "\\u202e",
+	} {
+		if strings.Contains(body, forbidden) {
+			t.Fatal("sensitive text or formatting reached the queue")
+		}
+	}
+	const safeURL = "https://[REDACTED]@db.example.test:5432/app?token=[REDACTED]&ok=1&api_key=[REDACTED]#frag"
+	if env.Message != "connect "+safeURL+"\nauth Bearer [REDACTED] user [REDACTED] "+
+		"url https://[REDACTED]@db.example.test/q?token=[REDACTED] key [REDACTED] hyph [REDACTED] red" ||
+		env.Tags["OBS_KEY"] != redacted || env.Tags["region"] != "eu-west-1" ||
+		len(env.FingerprintHint) != 1 || env.FingerprintHint[0] != redacted ||
+		len(env.Frames) != 2 || env.Frames[0].Path != "<HOME>/app.go" || env.Frames[0].Line != 3 ||
+		!env.Frames[0].InApp || env.Frames[1].Path != "<HOME>/src/main.go" || env.Frames[1].Function != redacted ||
+		len(env.Breadcrumbs) != 1 || env.Breadcrumbs[0].Message != "first\n"+safeURL {
+		t.Fatal("queued message, tags, frames or breadcrumbs did not match the reporting profile")
+	}
+}
+
 func TestCaptureBounds(t *testing.T) {
 	c, s := startClient(t, nil, nil)
 	keys := make(map[string]string)
@@ -611,7 +670,9 @@ func TestCaptureBounds(t *testing.T) {
 	}
 	drain(t, c)
 	env := decodeEnvelope(t, s.received(t, 1)[0])
-	if !utf8.ValidString(env.Message) || len(env.Message) != 2046 || env.DebugMeta["k"] != exact {
+	const suffix = "...[TRUNCATED]"
+	want := strings.Repeat("€", (messageLimit-len(suffix))/len("€")) + suffix
+	if !utf8.ValidString(env.Message) || env.Message != want || env.DebugMeta["k"] != exact {
 		t.Fatal("UTF-8 truncation or metadata limit mismatch")
 	}
 }

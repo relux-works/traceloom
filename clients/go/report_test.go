@@ -63,6 +63,27 @@ func TestReportConfigRefusals(t *testing.T) {
 	}
 }
 
+func TestNoncanonicalIngestKey(t *testing.T) {
+	raw := testKey()[:63] + "B"
+	key := obskit.NewRedactedString(raw)
+	cfg := &obskit.ReportConfig{Driver: "traceloom", URL: "https://collector.test", Key: &key}
+	if out, err := ConfigFromReportConfig(cfg, "test"); err == nil || out != nil || strings.Contains(err.Error(), raw) {
+		t.Fatal("report config accepted or disclosed a key with nonzero pad bits")
+	}
+	c := &Client{service: "test", queue: make(chan queuedItem, 1)}
+	if c.CaptureEnvelope(Envelope{EventID: raw}) {
+		t.Fatal("key-shaped event ID accepted")
+	}
+	// Surround the key with token characters so obs-kit's generic token matcher
+	// alone cannot account for the redaction.
+	if !c.CaptureEnvelope(Envelope{Message: "prefix" + raw + "suffix"}) {
+		t.Fatal("message refused")
+	}
+	if env, _ := queuedEnvelope(t, c); env.Message != "prefix"+redacted+"suffix" {
+		t.Fatal("noncanonical key reached the queue")
+	}
+}
+
 func TestReportConfigQueue(t *testing.T) {
 	env := map[string]string{
 		"OBS_DRIVER": "traceloom", "OBS_URL": "https://collector.test",
@@ -175,7 +196,7 @@ func TestReporterErrorWire(t *testing.T) {
 		t.Fatal("error mapping or text redaction mismatch")
 	}
 	wantProblem := ProblemDetails{
-		Type: "/problems/input", Title: "Invalid input", Status: 422, Detail: "Missing item",
+		Type: obskit.AboutBlank, Title: "Invalid input", Status: 422, Detail: "Missing item",
 		Code: "MISSING_ITEM", TraceID: "11223344556677889900aabbccddeeff", RequestID: "req-2",
 	}
 	if env.Problem == nil || *env.Problem != wantProblem {
@@ -192,6 +213,75 @@ func TestReporterErrorWire(t *testing.T) {
 		"OBS_KEY": redacted, "OBS_KEY_FILE": redacted, "ingestKey": redacted,
 	}) {
 		t.Fatal("tag promotion or redaction mismatch")
+	}
+}
+
+func TestCollectorProblemProjection(t *testing.T) {
+	const custom = "https://errors.example.test/problems/rate-limited"
+	for _, tc := range []struct {
+		status                           int
+		requestID, wantID, title, detail string
+	}{
+		{429, "req-429", "req-429", "Too Many Requests", "Retry [REDACTED]"},
+		{400, "req\n400", "REDACTED", "Too Many Requests", "Retry [REDACTED]"},
+		{422, testHyphenKey, "REDACTED", "Too Many Requests", "Retry [REDACTED]"},
+		{503, "req-503", "req-503", "Service Unavailable", obskit.Masked5xxDetail},
+		{599, testHyphenKey, "REDACTED", "Server Error", obskit.Masked5xxDetail},
+	} {
+		t.Run(strconv.Itoa(tc.status), func(t *testing.T) {
+			c := &Client{service: "test", queue: make(chan queuedItem, 2)}
+			p := ProblemDetails{
+				Type: custom, Title: "\x1b[31mToo\nMany\u202e Requests", Status: tc.status,
+				Detail: "Retry\tuser@example.test", Code: "UPSTREAM_ERROR",
+				TraceID: testTraceID, RequestID: tc.requestID,
+			}
+			if !c.CaptureEnvelope(Envelope{Problem: &p}) || !c.TryError(obskit.SafeError{
+				Problem: &obskit.ProblemDetails{
+					Type: custom, Title: p.Title, Status: p.Status, Detail: p.Detail, Code: p.Code,
+					TraceID: testTraceID, RequestID: obskit.RequestID(tc.requestID),
+					FieldErrors: []obskit.FieldError{{Field: "item", Code: "REQUIRED", Message: "private"}},
+				},
+			}) {
+				t.Fatal("problem refused")
+			}
+			want := ProblemDetails{
+				Type: obskit.AboutBlank, Title: tc.title, Status: tc.status, Detail: tc.detail,
+				Code: p.Code, TraceID: testTraceID, RequestID: tc.wantID,
+			}
+			for _, path := range []string{"native", "reporter"} {
+				env, body := queuedEnvelope(t, c)
+				if env.Problem == nil || *env.Problem != want {
+					t.Fatalf("%s problem projection mismatch", path)
+				}
+				var raw struct{ Problem json.RawMessage }
+				var fields map[string]json.RawMessage
+				if json.Unmarshal([]byte(body), &raw) != nil || json.Unmarshal(raw.Problem, &fields) != nil || len(fields) != 7 {
+					t.Fatalf("%s problem does not have exactly seven fields", path)
+				}
+				if _, err := obskit.ParseProblemDetailsJSON(raw.Problem, nil); err != nil {
+					t.Fatalf("%s problem refused by default registry: %v", path, err)
+				}
+			}
+		})
+	}
+}
+
+func TestReporterFingerprintHints(t *testing.T) {
+	c := &Client{service: "test", queue: make(chan queuedItem, 1)}
+	boundary := make([]string, 65)
+	boundary[63], boundary[64] = "\u00a0last\u00a0", "outside"
+	for _, tc := range []struct{ hints, want []string }{
+		{[]string{"", " ", "\x1b[31m\u202e"}, nil},
+		{[]string{" ", " first ", "\t", "user@example.test", "three", "four", "extra"},
+			[]string{"first", redacted, "three", "four"}},
+		{boundary, []string{"last"}},
+	} {
+		if !c.TryError(obskit.SafeError{FingerprintHint: tc.hints}) {
+			t.Fatal("manually constructed error with blank hints refused")
+		}
+		if env, _ := queuedEnvelope(t, c); !slices.Equal(env.FingerprintHint, tc.want) {
+			t.Fatal("incorrect hint filtering, scan limit or output limit")
+		}
 	}
 }
 
@@ -234,6 +324,29 @@ func TestReporterRequestID(t *testing.T) {
 	}
 }
 
+func TestReporterSpanServiceRuns(t *testing.T) {
+	client, sink := startClient(t, nil, func(cfg *Config) { cfg.Service = "api" })
+	spans := make([]obskit.SafeSpan, 3)
+	for i, service := range []string{"", "billing", "orders"} {
+		spans[i] = obskit.SafeSpan{
+			Service: service, TraceID: testTraceID, SpanID: obskit.SpanID(fmt.Sprintf("%016x", i+1)),
+			Operation: "read",
+		}
+	}
+	if !client.TrySpans(spans) {
+		t.Fatal("mixed service spans refused")
+	}
+	drain(t, client)
+	for i, req := range sink.received(t, 3) {
+		var batch SpanBatch
+		if req.path != spansPath || json.Unmarshal([]byte(req.body), &batch) != nil || batch.Schema != SpansSchema ||
+			batch.Service != []string{"api", "billing", "orders"}[i] ||
+			len(batch.Spans) != 1 || batch.Spans[0].SpanID != spans[i].SpanID.String() {
+			t.Fatalf("incorrect service or span order at batch %d", i)
+		}
+	}
+}
+
 func TestReporterSpansWire(t *testing.T) {
 	client, sink := startClient(t, nil, nil)
 	var r obskit.Reporter = client
@@ -253,7 +366,7 @@ func TestReporterSpansWire(t *testing.T) {
 		spans[i] = span
 		spans[i].SpanID = obskit.SpanID(fmt.Sprintf("%016x", i+1))
 	}
-	spans[1].Service, spans[2].Service = "first", "later"
+	spans[1].Service = "test" // Explicit and inherited names belong to the same run.
 	if !r.TrySpans(spans) {
 		t.Fatal("valid span batches declined")
 	}
@@ -263,7 +376,7 @@ func TestReporterSpansWire(t *testing.T) {
 	for i, req := range sink.received(t, 2) {
 		var batch SpanBatch
 		if req.path != spansPath || json.Unmarshal([]byte(req.body), &batch) != nil || batch.Schema != SpansSchema ||
-			batch.Service != []string{"first", "test"}[i] || len(batch.Spans) != []int{128, 1}[i] {
+			batch.Service != "test" || len(batch.Spans) != []int{128, 1}[i] {
 			t.Fatalf("invalid framing, service or size for batch %d", i)
 		}
 		if strings.Contains(req.body, private) || strings.Contains(req.body, "user@example.test") {
