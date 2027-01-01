@@ -118,11 +118,21 @@ async fn admit_sdk_body(
         Input::new(request).drain().await;
         return response;
     }
+    let path = request.uri().path();
+    let identity_admin = path.starts_with("/v1/sso/")
+        || path.starts_with("/auth/admin/")
+        || path.starts_with("/auth/invites/")
+        || path == "/v1/roles"
+        || path.starts_with("/v1/roles/");
     if matches!(
         *request.method(),
         Method::GET | Method::HEAD | Method::OPTIONS
     ) {
-        return next.run(request).await;
+        let response = next.run(request).await;
+        if identity_admin && response.status() == http::StatusCode::FORBIDDEN {
+            return problem(&ctx, CoreError::Forbidden);
+        }
+        return response;
     }
     let cap = if request.uri().path() == "/auth/verify" {
         MAX_VERIFY_BODY
@@ -145,7 +155,6 @@ async fn admit_sdk_body(
         || path.starts_with("/v1/roles/")
         || path == "/auth/admin/presets"
         || path.starts_with("/auth/admin/presets/");
-    let identity_admin = path.starts_with("/v1/sso/") || path.starts_with("/auth/admin/");
     if preset
         && matches!(*request.method(), Method::POST | Method::DELETE)
         && let Err(error) = request

@@ -782,5 +782,32 @@ async fn provider_refuses_insecure_seat_or_leaf_without_chmod() -> TestResult {
             }
         }
     }
+    // Explicit non-existent params.session_dir must still enforce 0700 parent custody on check & prepare.
+    let tmp = tempfile::tempdir()?;
+    let open_parent = tmp.path().canonicalize()?.join("open-parent");
+    fs::create_dir(&open_parent)?;
+    chmod(&open_parent, 0o777)?;
+    for leaf in [
+        open_parent.join("new_leaf"),
+        open_parent.join("missing").join("new_leaf"),
+    ] {
+        for op in ["check", "prepare"] {
+            let mut req = attachment();
+            req["op"] = json!(op);
+            req["session_dir"] = json!("");
+            req["params"] = json!({"url": url, "session_dir": leaf});
+            let (out, _) = invoke(
+                &mut provider(),
+                &serde_json::to_vec(&req)?,
+                &listener,
+                vec![],
+            )
+            .await?;
+            let value = response(&out)?;
+            assert_eq!(value["error"]["code"], "custody_failed");
+            assert_eq!(value["env"], json!({}));
+            assert!(!leaf.exists());
+        }
+    }
     Ok(())
 }

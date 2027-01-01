@@ -476,10 +476,13 @@ async fn absolute_request_target_must_match_host() -> Test {
         .strip_prefix("http://")
         .ok_or("loopback URL")?
         .parse()?;
-    for (authority, status) in [
-        ("evil.test".to_owned(), 403),
-        ("127.0.0.1".to_owned(), 403),
-        (addr.to_string(), 200),
+    for (scheme, authority, status) in [
+        ("http", "evil.test".to_owned(), 403),
+        ("http", "127.0.0.1".to_owned(), 403),
+        ("https", addr.to_string(), 403),
+        ("ftp", addr.to_string(), 403),
+        ("javascript", addr.to_string(), 403),
+        ("http", addr.to_string(), 200),
     ] {
         let raw = tokio::task::spawn_blocking(move || -> io::Result<String> {
             let timeout = Duration::from_secs(5);
@@ -488,7 +491,7 @@ async fn absolute_request_target_must_match_host() -> Test {
             socket.set_write_timeout(Some(timeout))?;
             write!(
                 socket,
-                "GET http://{authority}/healthz HTTP/1.1\r\nHost: {addr}\r\nConnection: close\r\n\r\n"
+                "GET {scheme}://{authority}/healthz HTTP/1.1\r\nHost: {addr}\r\nConnection: close\r\n\r\n"
             )?;
             let mut raw = String::new();
             socket.take(8192).read_to_string(&mut raw)?;

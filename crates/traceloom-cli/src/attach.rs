@@ -256,7 +256,6 @@ fn check_session_dir(path: &Path, seat_parent: bool, create: bool) -> rustix::io
         // An explicit existing leaf may live directly under a system directory.
         match custody::private_dir(path) {
             Ok(_) => return Ok(()),
-            Err(Errno::NOENT) if !create => return Ok(()),
             Err(Errno::NOENT) => (),
             Err(error) => return Err(error),
         }
@@ -264,7 +263,7 @@ fn check_session_dir(path: &Path, seat_parent: bool, create: bool) -> rustix::io
     let parent = path.parent().ok_or(Errno::INVAL)?;
     let name = Path::new(path.file_name().ok_or(Errno::INVAL)?);
     let dir = match custody::private_dir(parent) {
-        Err(Errno::NOENT) if !create => return Ok(()),
+        Err(Errno::NOENT) if seat_parent && !create => return Ok(()),
         result => result?,
     };
     match custody::private_child(&dir, name) {

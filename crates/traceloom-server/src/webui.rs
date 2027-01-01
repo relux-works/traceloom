@@ -265,6 +265,11 @@ pub(crate) fn check_request(state: &AppState, request: &Request) -> Result<(), C
         state.loopback,
         &state.allowed_hosts,
     )?;
+    if let Some(scheme) = request.uri().scheme_str()
+        && !scheme.eq_ignore_ascii_case(state.expected_scheme)
+    {
+        return Err(Forbidden);
+    }
     if let Some(authority) = request.uri().authority()
         && parse_authority(authority.as_str())? != parse_authority(&host)?
     {

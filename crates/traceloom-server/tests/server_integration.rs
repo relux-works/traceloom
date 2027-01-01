@@ -768,9 +768,12 @@ async fn strict_framing_on_live_keep_alive_connections() -> Test {
 
     fn read_refusal(reader: &mut BufReader<TcpStream>) -> io::Result<()> {
         let body = r#"{"type":"about:blank","title":"Bad Request","status":400,"detail":"Invalid JSON request body.","code":"INVALID_JSON"}"#;
+        let csp = traceloom_server::webui::CSP_VALUE;
         let expected = format!(
             "HTTP/1.1 400 Bad Request\r\nContent-Type: application/problem+json\r\n\
              Connection: close\r\nCache-Control: no-store\r\nX-Content-Type-Options: nosniff\r\n\
+             Content-Security-Policy: {csp}\r\nX-Frame-Options: DENY\r\n\
+             Referrer-Policy: no-referrer\r\nCross-Origin-Resource-Policy: same-origin\r\n\
              Content-Length: {}\r\n\r\n{body}",
             body.len()
         );
@@ -1289,6 +1292,21 @@ async fn admin_onboarding_does_not_confer_fleet_or_break_glass_access() -> Test 
     )
     .await?;
     refusal(s.get(KEYS).bearer_auth(&member), NotFound).await?;
+    refusal(
+        s.post("/auth/invites/revoke")
+            .bearer_auth(&member)
+            .json(&json!({"jti":"missing"})),
+        Forbidden,
+    )
+    .await?;
+    for path in [
+        "/v1/sso/identities",
+        "/v1/sso/invites",
+        "/v1/roles",
+        "/v1/roles/viewer",
+    ] {
+        refusal(s.get(path).bearer_auth(&member), Forbidden).await?;
+    }
     assert!(sso.admin.principal(&s.root).await?.is_superadmin());
     s.shutdown().await
 }

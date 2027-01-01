@@ -62,9 +62,12 @@ enum Phase {
 }
 
 fn refuse() -> Phase {
+    let csp = crate::webui::CSP_VALUE;
     let response = format!(
         "HTTP/1.1 400 Bad Request\r\nContent-Type: application/problem+json\r\n\
          Connection: close\r\nCache-Control: no-store\r\nX-Content-Type-Options: nosniff\r\n\
+         Content-Security-Policy: {csp}\r\nX-Frame-Options: DENY\r\n\
+         Referrer-Policy: no-referrer\r\nCross-Origin-Resource-Policy: same-origin\r\n\
          Content-Length: {}\r\n\r\n{INVALID_JSON}",
         INVALID_JSON.len()
     );
