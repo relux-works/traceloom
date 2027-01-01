@@ -512,7 +512,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "e35d6e78f4cebb90e51d543db8fe41528851d6deeef6ef21ebd4bfdc1e784776"
 dependencies = [
  "libc",
- "windows-sys 0.52.0",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
@@ -1291,7 +1291,7 @@ dependencies = [
 [[package]]
 name = "obs-kit-rs"
 version = "0.1.0"
-source = "git+https://github.com/relux-works/obs-kit.git?rev=f0b813f166f28311932e1eac591d6e5db1e4695c#f0b813f166f28311932e1eac591d6e5db1e4695c"
+source = "git+https://github.com/relux-works/obs-kit.git?rev=2accf9c4165f995613befb89601d33e2609b9bbb#2accf9c4165f995613befb89601d33e2609b9bbb"
 dependencies = [
  "axum",
  "getrandom 0.3.4",
@@ -1477,7 +1477,7 @@ dependencies = [
  "once_cell",
  "socket2",
  "tracing",
- "windows-sys 0.52.0",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
@@ -1685,7 +1685,7 @@ dependencies = [
  "errno",
  "libc",
  "linux-raw-sys",
- "windows-sys 0.52.0",
+ "windows-sys 0.101.0",
 ]
 
 [[package]]
@@ -2051,7 +2051,7 @@ dependencies = [
  "getrandom 0.4.4",
  "once_cell",
  "rustix",
- "windows-sys 0.52.0",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]

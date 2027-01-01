@@ -32,7 +32,7 @@ clap = { version = "4", features = ["derive", "env"] }
 getrandom = "0.3"
 http = "1"
 http-body-util = "0.1"
-obs-kit-rs = { git = "https://github.com/relux-works/obs-kit.git", rev = "f0b813f166f28311932e1eac591d6e5db1e4695c", default-features = false }
+obs-kit-rs = { git = "https://github.com/relux-works/obs-kit.git", rev = "2accf9c4165f995613befb89601d33e2609b9bbb", default-features = false }
 reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls-webpki-roots"] }
 rusqlite = { version = "0.43", features = ["bundled", "backup", "fallible_uint"] }
 rustix = { version = "1", features = ["fs"] }
