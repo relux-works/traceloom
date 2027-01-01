@@ -1,0 +1,397 @@
+package traceloom
+
+import (
+	"context"
+	"encoding/json"
+	"fmt"
+	"log/slog"
+	"maps"
+	"net/http"
+	"net/http/httptest"
+	"os"
+	"path/filepath"
+	"runtime"
+	"slices"
+	"strconv"
+	"strings"
+	"sync"
+	"testing"
+
+	obskit "github.com/relux-works/obs-kit/obs-kit-go"
+)
+
+func TestReportConfigDisabled(t *testing.T) {
+	for _, cfg := range []*obskit.ReportConfig{nil, {Driver: "noop"}, {Driver: "NOOP", URL: "invalid"}} {
+		if out, err := ConfigFromReportConfig(cfg, ""); err != nil || out != nil {
+			t.Fatal("disabled reporter produced a configuration or error")
+		}
+		if client, err := NewFromReportConfig(cfg, ""); err != nil || client != nil {
+			t.Fatal("disabled reporter started a client or returned an error")
+		}
+	}
+}
+
+func TestReportConfigRefusals(t *testing.T) {
+	key := obskit.NewRedactedString(testKey())
+	bad := obskit.NewRedactedString(testKey() + "!")
+	for name, change := range map[string]func(*obskit.ReportConfig){
+		"driver":     func(c *obskit.ReportConfig) { c.Driver = "other" },
+		"missingKey": func(c *obskit.ReportConfig) { c.Key = nil },
+		"invalidKey": func(c *obskit.ReportConfig) { c.Key = &bad },
+		"noService":  func(c *obskit.ReportConfig) { c.Service = "" },
+		"zeroQueue":  func(c *obskit.ReportConfig) { c.QueueCapacity = new(int) },
+		"noOptIn":    func(c *obskit.ReportConfig) { c.URL = "http://127.0.0.1" },
+		"nonlocal": func(c *obskit.ReportConfig) {
+			c.URL, c.AllowInsecureLoopbackHTTP = "http://collector.test", true
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			cfg := &obskit.ReportConfig{Driver: "traceloom", URL: "https://collector.test", Key: &key, Service: "test"}
+			change(cfg)
+			if out, err := ConfigFromReportConfig(cfg, ""); err == nil || out != nil || strings.Contains(err.Error(), testKey()) {
+				t.Fatal("configuration accepted or key disclosed")
+			}
+			client, err := NewFromReportConfig(cfg, "")
+			if client != nil {
+				drain(t, client)
+				t.Fatal("invalid configuration started a client")
+			}
+			if err == nil || strings.Contains(err.Error(), testKey()) {
+				t.Fatal("expected a safe configuration error")
+			}
+		})
+	}
+}
+
+func TestReportConfigQueue(t *testing.T) {
+	env := map[string]string{
+		"OBS_DRIVER": "traceloom", "OBS_URL": "https://collector.test",
+		"OBS_KEY": testKey(), "OBS_RELEASE": "r1",
+	}
+	for _, capacity := range []int{64, 96} {
+		if capacity != 64 {
+			env["OBS_QUEUE_CAPACITY"] = strconv.Itoa(capacity)
+		}
+		cfg, err := obskit.ParseReportConfig(env)
+		if err != nil {
+			t.Fatal(err)
+		}
+		out, err := ConfigFromReportConfig(cfg, "fallback")
+		if err != nil || out == nil || out.QueueCapacity != capacity || out.Service != "fallback" ||
+			out.ReleaseSHA != "r1" || out.Endpoint != env["OBS_URL"] || out.IngestKey != testKey() {
+			t.Fatal("incorrect report config translation")
+		}
+		client, err := NewFromReportConfig(cfg, "fallback")
+		if err != nil || client == nil {
+			t.Fatal("failed to start reporter")
+		}
+		drain(t, client)
+		if cap(client.queue) != capacity {
+			t.Fatalf("queue capacity = %d, want %d", cap(client.queue), capacity)
+		}
+	}
+}
+
+func TestReportConfigKeyFile(t *testing.T) {
+	switch runtime.GOOS {
+	case "windows", "plan9", "js", "wasip1":
+		t.Skip("obs-kit key files require Unix")
+	}
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var env Envelope
+		if r.Method != http.MethodPost || r.URL.Path != envelopePath || r.Header.Get("Authorization") != "Bearer "+testKey() ||
+			json.NewDecoder(r.Body).Decode(&env) != nil || env.Service != "configured" || env.ReleaseSHA != "r2" {
+			t.Error("wrong credentials or service and release defaults on ingest")
+		}
+		w.WriteHeader(http.StatusAccepted)
+	}))
+	defer server.Close()
+	path := filepath.Join(t.TempDir(), "key")
+	if err := os.WriteFile(path, []byte(testKey()+"\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	cfg, err := obskit.ParseReportConfig(map[string]string{
+		"OBS_DRIVER": "traceloom", "OBS_URL": server.URL, "OBS_KEY_FILE": path,
+		"OBS_ALLOW_INSECURE_LOOPBACK_HTTP": "true", "OBS_SERVICE": "configured", "OBS_RELEASE": "r2",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	client, err := NewFromReportConfig(cfg, "fallback")
+	if err != nil || client == nil {
+		t.Fatal("failed to start reporter with key file and loopback opt-in")
+	}
+	accepted := client.TryError(obskit.NewSafeError(obskit.SafeErrorInput{Message: "probe"}))
+	drain(t, client)
+	if !accepted || client.Stats().Sent != 1 {
+		t.Fatal("probe did not reach the collector")
+	}
+}
+
+func TestReporterErrorWire(t *testing.T) {
+	client, sink := startClient(t, nil, nil)
+	var r obskit.Reporter = client
+	line, col := uint32(7), uint32(3)
+	const private = "withhold-this-value"
+	token := strings.Repeat("aB", 12)
+	event := obskit.NewSafeError(obskit.SafeErrorInput{
+		Code: "CHECK_FAILED", Severity: obskit.SeverityWarn, TimestampNS: 123,
+		Message: "failed user@example.test " + "Bearer " + token + " " + testKey(),
+		TraceID: testTraceID, SpanID: testSpanID, RequestID: "req-1",
+		Problem: &obskit.ProblemDetails{
+			Type: "/problems/input", Title: "Invalid input", Status: 422, Detail: "Missing item",
+			Code: "MISSING_ITEM", TraceID: "11223344556677889900aabbccddeeff", RequestID: "req-2",
+			FieldErrors: []obskit.FieldError{{Field: "item", Code: "REQUIRED", Message: private}},
+		},
+		Frames: []obskit.SafeFrame{
+			obskit.NewSafeFrame("app", "read", "/ho"+"me/owner/main.go", &line, &col, true),
+			obskit.NewSafeFrame("lib", "load", "lib.go", nil, nil, false),
+		},
+		Tags: map[string]string{"region": "east", "email": private}, FingerprintHint: []string{"check", "item"},
+	})
+	// Exercise the adapter's own redaction even when callers populate exported fields.
+	for _, key := range []string{"OBS_KEY", "OBS_KEY_FILE", "ingestKey"} {
+		event.Tags[key] = private
+	}
+	if !r.TryError(event) {
+		t.Fatal("error refused")
+	}
+	if _, exists := event.Tags["request_id"]; exists || event.Tags["OBS_KEY"] != private {
+		t.Fatal("reporting changed caller tags")
+	}
+	event.Tags["region"] = private
+	event.FingerprintHint[0] = private
+	drain(t, client)
+	req := sink.received(t, 1)[0]
+	for _, value := range []string{private, token, "user@example.test", "owner", "field_errors"} {
+		if strings.Contains(req.body, value) {
+			t.Fatal("private or unsupported field reached the collector")
+		}
+	}
+	env := decodeEnvelope(t, req)
+	if env.ErrorType != "CHECK_FAILED" || env.Level != "warn" || env.TimestampNS != 123 ||
+		env.Message != "failed [REDACTED] Bearer [REDACTED] [REDACTED]" ||
+		env.TraceID != testTraceID || env.SpanID != testSpanID || !slices.Equal(env.FingerprintHint, []string{"check", "item"}) {
+		t.Fatal("error mapping or text redaction mismatch")
+	}
+	wantProblem := ProblemDetails{
+		Type: "/problems/input", Title: "Invalid input", Status: 422, Detail: "Missing item",
+		Code: "MISSING_ITEM", TraceID: "11223344556677889900aabbccddeeff", RequestID: "req-2",
+	}
+	if env.Problem == nil || *env.Problem != wantProblem {
+		t.Fatal("problem details did not preserve the seven wire fields")
+	}
+	if !slices.Equal(env.Frames, []Frame{
+		{Module: "app", Function: "read", Path: "<HOME>/main.go", Line: 7, Col: 3, InApp: true},
+		{Module: "lib", Function: "load", Path: "lib.go"},
+	}) {
+		t.Fatal("frame mapping mismatch")
+	}
+	if !maps.Equal(env.Tags, map[string]string{
+		"region": "east", "email": redacted, "request_id": "req-1",
+		"OBS_KEY": redacted, "OBS_KEY_FILE": redacted, "ingestKey": redacted,
+	}) {
+		t.Fatal("tag promotion or redaction mismatch")
+	}
+}
+
+func TestReporterRequestID(t *testing.T) {
+	client, sink := startClient(t, nil, func(cfg *Config) { cfg.ReleaseSHA = "default" })
+	full := make(map[string]string)
+	for i := range 32 {
+		full[strconv.Itoa(i)] = "value"
+	}
+	almost := maps.Clone(full)
+	delete(almost, "0")
+	cases := []struct {
+		tags    map[string]string
+		wantID  string
+		wantLen int
+	}{
+		{nil, "promoted", 1},
+		{map[string]string{"request_id": "existing"}, "existing", 1},
+		{almost, "promoted", 32},
+		{full, "", 32},
+	}
+	for _, tc := range cases {
+		if !client.TryError(obskit.SafeError{
+			Code: "ERROR", RequestID: "promoted", Tags: tc.tags, Service: "override", Release: "r3",
+		}) {
+			t.Fatal("valid error declined")
+		}
+	}
+	drain(t, client)
+	for i, req := range sink.received(t, len(cases)) {
+		var env Envelope
+		if json.Unmarshal([]byte(req.body), &env) != nil || env.Service != "override" || env.ReleaseSHA != "r3" {
+			t.Fatal("event service or release did not override client defaults")
+		}
+		id, present := env.Tags["request_id"]
+		tc := cases[i]
+		if id != tc.wantID || present != (tc.wantID != "") || len(env.Tags) != tc.wantLen {
+			t.Fatalf("request ID promotion failed for event %d", i)
+		}
+	}
+}
+
+func TestReporterSpansWire(t *testing.T) {
+	client, sink := startClient(t, nil, nil)
+	var r obskit.Reporter = client
+	span, err := obskit.NewSafeSpan(obskit.SafeSpanInput{
+		TraceID: testTraceID, SpanID: testSpanID, ParentSpanID: "1122334455667788",
+		Operation: "read", StartNS: 10, EndNS: 25, Status: obskit.SpanStatusError,
+		Attributes: map[string]string{"site": "west", "note": "user@example.test"},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	const private = "private-path"
+	span.Attributes["OBS_KEY_FILE"] = private
+	span.Attributes["detail"] = testKey()
+	spans := make([]obskit.SafeSpan, 129)
+	for i := range spans {
+		spans[i] = span
+		spans[i].SpanID = obskit.SpanID(fmt.Sprintf("%016x", i+1))
+	}
+	spans[1].Service, spans[2].Service = "first", "later"
+	if !r.TrySpans(spans) {
+		t.Fatal("valid span batches declined")
+	}
+	span.Attributes["site"] = private
+	drain(t, client)
+	wantAttrs := map[string]string{"site": "west", "note": redacted, "OBS_KEY_FILE": redacted, "detail": redacted}
+	for i, req := range sink.received(t, 2) {
+		var batch SpanBatch
+		if req.path != spansPath || json.Unmarshal([]byte(req.body), &batch) != nil || batch.Schema != SpansSchema ||
+			batch.Service != []string{"first", "test"}[i] || len(batch.Spans) != []int{128, 1}[i] {
+			t.Fatalf("invalid framing, service or size for batch %d", i)
+		}
+		if strings.Contains(req.body, private) || strings.Contains(req.body, "user@example.test") {
+			t.Fatal("private span attributes reached the collector")
+		}
+		for j, got := range batch.Spans {
+			if got.TraceID != testTraceID || got.SpanID != spans[i*128+j].SpanID.String() ||
+				got.ParentSpanID != "1122334455667788" || got.Name != "read" || got.Status != "error" ||
+				got.StartNS != 10 || got.EndNS != 25 || !maps.Equal(got.Attributes, wantAttrs) {
+				t.Fatalf("span mapping mismatch at batch %d, index %d", i, j)
+			}
+		}
+	}
+}
+
+func TestReporterAdmission(t *testing.T) {
+	event := obskit.NewSafeError(obskit.SafeErrorInput{Message: "probe"})
+	span := obskit.SafeSpan{
+		TraceID: testTraceID, SpanID: testSpanID, Operation: "read",
+		Attributes: map[string]string{"OBS_KEY": "private-value"},
+	}
+	spans := slices.Repeat([]obskit.SafeSpan{span}, 129)
+	var disabled *Client
+	if disabled.TryError(event) || disabled.TrySpans(spans) {
+		t.Fatal("nil client accepted a report")
+	}
+
+	// A single slot with no reader makes partial admission deterministic.
+	c := &Client{service: "test", queue: make(chan queuedItem, 1)}
+	if c.TrySpans(nil) || c.TryError(obskit.SafeError{Frames: make([]obskit.SafeFrame, 65)}) {
+		t.Fatal("invalid report admitted")
+	}
+	if c.TrySpans(spans) || c.TryError(event) || c.Stats() != (Stats{Enqueued: 1, DroppedQueueFull: 2}) {
+		t.Fatal("partial admission or queue overflow reported incorrectly")
+	}
+	item := <-c.queue
+	if item.path != spansPath || strings.Contains(item.body, "private-value") || !strings.Contains(item.body, redacted) {
+		t.Fatal("first span batch was not scrubbed before queue admission")
+	}
+	spans[0].TraceID = ""
+	if c.TrySpans(spans) || c.Stats().Enqueued != 2 {
+		t.Fatal("a rejected first chunk must not suppress the valid tail")
+	}
+}
+
+func TestReporterExporterReentrancy(t *testing.T) {
+	tr := new(hookTransport)
+	client, sink := startClient(t, nil, func(cfg *Config) {
+		cfg.HTTPClient = &http.Client{Transport: tr}
+	})
+	event := obskit.NewSafeError(obskit.SafeErrorInput{Message: "probe"})
+	tr.hook = func(*http.Request) {
+		if client.TryError(event) {
+			t.Error("exporter error recaptured")
+		}
+		if client.TrySpans([]obskit.SafeSpan{{TraceID: testTraceID, SpanID: testSpanID, Operation: "export"}}) {
+			t.Error("exporter span recaptured")
+		}
+	}
+	if !client.TryError(event) {
+		t.Fatal("initial error refused")
+	}
+	drain(t, client)
+	sink.received(t, 1)
+	if client.Stats() != (Stats{Enqueued: 1, Sent: 1, DroppedReentrant: 2}) {
+		t.Fatal("expected both exporter calls to count as reentrant drops")
+	}
+}
+
+func TestReporterConcurrentShutdown(t *testing.T) {
+	client, sink := startClient(t, nil, nil)
+	var r obskit.Reporter = client
+	event := obskit.NewSafeError(obskit.SafeErrorInput{
+		Code: "PROBE", RequestID: "req-1", Tags: map[string]string{"site": "west"},
+	})
+	spans := []obskit.SafeSpan{{
+		TraceID: testTraceID, SpanID: testSpanID, Operation: "read",
+		Attributes: map[string]string{"site": "west"},
+	}}
+	logger := slog.New(NewSlogHandler(client, nil, nil))
+	calls := []func(){
+		func() { r.TryError(event) },
+		func() { r.TrySpans(spans) },
+		func() { logger.Error("probe") },
+		func() {
+			if observeRepanic(client, func() { panic("probe") }) != "probe" {
+				t.Error("panic value changed during reporting")
+			}
+		},
+	}
+	// Exercise every path before racing shared inputs and shutdown.
+	var ready, workers sync.WaitGroup
+	start := make(chan struct{})
+	for _, call := range calls {
+		for range 2 {
+			ready.Add(1)
+			workers.Go(func() {
+				call()
+				ready.Done()
+				<-start
+				for range 16 {
+					call()
+				}
+			})
+		}
+	}
+	ready.Wait()
+	if client.Stats().Enqueued != uint64(2*len(calls)) {
+		t.Error("missing pre-shutdown captures")
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), testWait)
+	defer cancel()
+	for range 2 {
+		workers.Go(func() {
+			<-start
+			if err := client.Shutdown(ctx); err != nil {
+				t.Errorf("shutdown failed: %v", err)
+			}
+		})
+	}
+	close(start)
+	workers.Wait()
+	stats := client.Stats()
+	if r.TryError(event) || r.TrySpans(spans) || client.Stats() != stats {
+		t.Fatal("report admitted after shutdown")
+	}
+	if stats != (Stats{Enqueued: stats.Enqueued, Sent: stats.Enqueued}) {
+		t.Fatalf("unexpected export outcomes %+v", stats)
+	}
+	sink.received(t, int(stats.Sent))
+}
