@@ -18,6 +18,10 @@ export interface CreateReporterFromConfigOptions {
   requestTimeoutMs?: number;
 }
 
+/**
+ * trySpans admits consecutive spans of the same service in order, up to 128 per batch.
+ * A false result can mean partial admission. Retrying the whole input can duplicate spans.
+ */
 export function createTraceLoomReporter(clientOrConfig: TraceLoomClient | NodeClientConfig): TraceLoomReporter {
   return adaptClientToReporter("captureEnvelope" in clientOrConfig
     ? clientOrConfig : createTraceLoomClient(clientOrConfig));

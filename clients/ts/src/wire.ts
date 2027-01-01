@@ -230,7 +230,8 @@ class TextBudget {
     check(typeof code === "string" && /^[A-Z][A-Z0-9_]{1,63}$/.test(code));
     const server = status >= 500;
     return {
-      type: server ? "about:blank" : this.label(input.type, 256),
+      // The collector's default registry accepts only the standard problem type.
+      type: "about:blank",
       title: server ? serverTitles[status] ?? "Server Error" : this.label(input.title, 256),
       status,
       detail: server ? MASKED_5XX_DETAIL : this.text(input.detail, 1024),
