@@ -8,7 +8,7 @@ use axum::{
     response::{IntoResponse, Response},
     routing::{get, post},
 };
-use http::{HeaderMap, HeaderValue, StatusCode, header, request::Parts};
+use http::{HeaderMap, HeaderValue, header, request::Parts};
 use http_body_util::BodyExt;
 use obs_kit_rs::{axum::ObsTraceLayer, trace::RequestContext};
 use seallink_sdk::axum::{admin_router, auth_router, normalize_error_response};
@@ -120,10 +120,7 @@ async fn check_host(
 
 fn problem(ctx: &RequestContext, error: CoreError) -> Response {
     let mut response = error.to_problem_details(ctx).into_response();
-    if matches!(
-        response.status(),
-        StatusCode::TOO_MANY_REQUESTS | StatusCode::SERVICE_UNAVAILABLE
-    ) {
+    if error.requires_retry_after() {
         response
             .headers_mut()
             .insert(header::RETRY_AFTER, HeaderValue::from_static("1"));
@@ -250,5 +247,33 @@ impl Input {
         })
         .await
         .unwrap_or(false)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn retry_header_follows_the_refusal_code() -> Result<(), Box<dyn std::error::Error>> {
+        let ctx = RequestContext::new_root()?;
+        for (error, retry) in [
+            (CoreError::RateLimited, Some("1")),
+            (CoreError::DedupQuotaExceeded, None),
+            (CoreError::Overloaded, Some("1")),
+            (CoreError::InsufficientStorage, None),
+        ] {
+            let response = problem(&ctx, error);
+            assert_eq!(response.status().as_u16(), error.http_status());
+            assert_eq!(
+                response
+                    .headers()
+                    .get(header::RETRY_AFTER)
+                    .map(HeaderValue::to_str)
+                    .transpose()?,
+                retry
+            );
+        }
+        Ok(())
     }
 }

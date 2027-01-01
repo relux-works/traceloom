@@ -66,6 +66,11 @@ impl CoreError {
     }
 
     #[must_use]
+    pub fn requires_retry_after(&self) -> bool {
+        matches!(self, Self::RateLimited | Self::Overloaded)
+    }
+
+    #[must_use]
     pub fn safe_message(&self) -> &'static str {
         self.refusal().2
     }

@@ -63,8 +63,9 @@ struct Product {
     display_name: Option<String>,
 }
 
-async fn body<T: DeserializeOwned>(input: &mut Input) -> Result<T, CoreError> {
+async fn body<T: DeserializeOwned>(state: &AppState, input: &mut Input) -> Result<T, CoreError> {
     let limit = input.body_limit(64 * 1024)?;
+    let _permit = state.admission.reserve(limit)?;
     let bytes = input.read(limit).await?;
     if !bytes.trim_ascii_start().starts_with(b"{") {
         return Err(CoreError::InvalidJson);
@@ -113,7 +114,7 @@ async fn admin(
 ) -> Result<Response, CoreError> {
     match route {
         Route::CreateProduct => {
-            let req: Product = body(input).await?;
+            let req: Product = body(state, input).await?;
             let display = req.display_name.as_deref().unwrap_or(&req.product_id);
             let row = state
                 .store
@@ -154,7 +155,7 @@ async fn query(
     id: &str,
 ) -> Result<Response, CoreError> {
     check_visibility(state, caller, id).await?;
-    let Dsl { dsl } = body(input).await?;
+    let Dsl { dsl } = body(state, input).await?;
     // The capacity profile spells the simple issues limit as a named argument.
     // Forward only decimal limits to the same bounded DSL parser as the CLI.
     let q = if let Some(n) = dsl
@@ -217,13 +218,13 @@ pub(crate) async fn execute(
     let now = || state.sso.sdk.now();
     let data = match route {
         Route::Mutate => {
-            let req: Dsl = body(input).await?;
+            let req: Dsl = body(state, input).await?;
             let cmd = parse_mutation_dsl(&req.dsl)?;
             let issue = store.execute_mutation(&scope, &cmd, now()).await?;
             json!({ "op": cmd.op(), "product_id": product_id, "issue": issue })
         }
         Route::Grep => {
-            let req: Grep = body(input).await?;
+            let req: Grep = body(state, input).await?;
             let q = FtsLiteralQuery::parse(&req.query)?;
             let hits = store
                 .execute_grep(&scope, &q, req.env.as_deref(), req.take.unwrap_or(50))
@@ -234,7 +235,7 @@ pub(crate) async fn execute(
             })
         }
         Route::CreateKey => {
-            let req: Key = body(input).await?;
+            let req: Key = body(state, input).await?;
             let label = req.label.as_deref().unwrap_or(&req.env);
             let row = store
                 .create_ingest_key(&scope, &req.env, label, now())
@@ -254,7 +255,7 @@ pub(crate) async fn execute(
             json!({ "product_id": product_id, "keys": keys })
         }
         Route::Rotate => {
-            let req: Rotation = body(input).await?;
+            let req: Rotation = body(state, input).await?;
             let id = key_id.ok_or(CoreError::NotFound)?;
             let row = store
                 .rotate_ingest_key(&scope, &id, req.drain_secs, now())

@@ -65,6 +65,12 @@ enum Item {
     Spans(SpanBatch),
 }
 
+#[derive(Clone, Copy)]
+enum ReceiptKind {
+    Envelope,
+    Spans,
+}
+
 #[derive(Default)]
 struct Completion {
     settled: u64,
@@ -334,9 +340,13 @@ impl Exporter {
     }
 
     async fn send(&self, shared: &Shared, item: Item) {
-        let (url, body) = match item {
-            Item::Envelope(envelope) => (&self.envelope_url, envelope.into_json()),
-            Item::Spans(batch) => (&self.spans_url, batch.into_json()),
+        let (url, body, kind) = match item {
+            Item::Envelope(envelope) => (
+                &self.envelope_url,
+                envelope.into_json(),
+                ReceiptKind::Envelope,
+            ),
+            Item::Spans(batch) => (&self.spans_url, batch.into_json(), ReceiptKind::Spans),
         };
         let Ok(body) = body else {
             shared
@@ -358,8 +368,9 @@ impl Exporter {
                 let status = response.status().as_u16();
                 match classify_http_status(status) {
                     RetryAction::Accept => {
-                        if status == 202 && is_deduplicated(response).await {
-                            shared.deduplicated.fetch_add(1, Ordering::Relaxed);
+                        if status == 202 {
+                            let count = deduplicated(response, kind).await;
+                            shared.deduplicated.fetch_add(count, Ordering::Relaxed);
                         }
                         shared.sent.fetch_add(1, Ordering::Relaxed);
                         return;
@@ -399,21 +410,31 @@ impl Exporter {
     }
 }
 
-async fn is_deduplicated(mut response: Response) -> bool {
+async fn deduplicated(mut response: Response, kind: ReceiptKind) -> u64 {
     #[derive(Deserialize)]
-    struct Receipt {
+    struct EventReceipt {
         deduplicated: bool,
+    }
+    #[derive(Deserialize)]
+    struct SpanReceipt {
+        #[serde(rename = "accepted")]
+        _accepted: u64,
+        deduplicated: u64,
     }
 
     let mut body = Vec::new();
     loop {
         match response.chunk().await {
             Ok(Some(chunk)) if chunk.len() <= 4096 - body.len() => body.extend_from_slice(&chunk),
-            Ok(None) => {
-                return serde_json::from_slice::<Receipt>(&body)
-                    .is_ok_and(|receipt| receipt.deduplicated);
-            }
-            _ => return false,
+            Ok(None) => break,
+            _ => return 0,
+        }
+    }
+    match kind {
+        ReceiptKind::Envelope => serde_json::from_slice::<EventReceipt>(&body)
+            .map_or(0, |receipt| u64::from(receipt.deduplicated)),
+        ReceiptKind::Spans => {
+            serde_json::from_slice::<SpanReceipt>(&body).map_or(0, |receipt| receipt.deduplicated)
         }
     }
 }

@@ -477,6 +477,30 @@ fn conf_004_registries_and_fts() -> TestResult {
 }
 
 #[test]
+fn conf_004_quota_admission() -> TestResult {
+    let suite: Value = serde_json::from_str(QUERY)?;
+    let mut seen = BTreeSet::new();
+    for case in cases(&suite, "quota_admission_cases", 6)? {
+        let trigger = field(case, "trigger")?;
+        assert!(seen.insert(trigger), "duplicate trigger {trigger}");
+        let err = match trigger {
+            "event_rate_exhausted" | "byte_rate_exhausted" => CoreError::RateLimited,
+            "event_dedup_quota_saturated" => CoreError::DedupQuotaExceeded,
+            "global_body_semaphore_full" | "writer_queue_bytes_full" => CoreError::Overloaded,
+            "disk_free_below_reserve" => CoreError::InsufficientStorage,
+            _ => return Err("unknown admission trigger".into()),
+        };
+        refusal(case, err)?;
+        assert_eq!(
+            case["requires_retry_after"],
+            err.requires_retry_after(),
+            "{trigger}"
+        );
+    }
+    Ok(())
+}
+
+#[test]
 fn scope_and_key_boundaries() -> TestResult {
     for invalid in ["", "_x", "-x", "X", "x.y", "x/", "x\n", "é"] {
         assert!(validate_product_id(invalid).is_err());
@@ -552,6 +576,17 @@ fn strict_wire_and_nested_redaction() -> TestResult {
         dto.problem().ok_or("problem")?.detail(),
         "[REDACTED] <HOME>/src"
     );
+    let mut plain = event.clone();
+    plain
+        .as_object_mut()
+        .ok_or("envelope")?
+        .remove("debug_meta");
+    let with_problem = SanitizedEnvelope::parse_and_sanitize(&serde_json::to_vec(&plain)?)?;
+    let nested_bytes = dto.estimated_heap_bytes() - with_problem.estimated_heap_bytes();
+    assert!(nested_bytes >= size_of::<Value>() + "[REDACTED]".len());
+    plain.as_object_mut().ok_or("envelope")?.remove("problem");
+    let base = SanitizedEnvelope::parse_and_sanitize(&serde_json::to_vec(&plain)?)?;
+    assert!(with_problem.estimated_heap_bytes() > base.estimated_heap_bytes());
     let stored = serde_json::to_value(dto)?;
     assert!(!contains(&stored, token));
     assert!(!contains(&stored, "hidden"));

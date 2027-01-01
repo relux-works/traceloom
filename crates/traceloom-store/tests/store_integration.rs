@@ -375,6 +375,179 @@ async fn trace_order_batch_rollback_and_independent_expiry() -> Test {
 }
 
 #[tokio::test]
+async fn issue_bytes_cover_inserts_updates_and_mutations() -> Test {
+    let dir = tempdir()?;
+    let mut cfg = config(dir.path());
+    // Six integers, product, env, issue ID, fingerprint, service, type, state, release, message.
+    cfg.max_issue_bytes_per_product = 48 + 5 + 4 + 20 + 64 + 6 + 7 + 4 + 8 + 2;
+    let store = Store::open(cfg.clone()).await?;
+    let (p, scope) = provision(&store, "alpha").await?;
+    let dev = key(&store, &p, "dev").await?;
+    assert_eq!(
+        store
+            .ingest_envelope(&scope, event("a", "éx")?, 512, 1)
+            .await,
+        Err(RateLimited)
+    );
+    let first = ingest(&store, &scope, "a", "é", 1).await?;
+    assert_eq!(first.server_seq, 1);
+    for s in [&scope, &dev] {
+        assert_eq!(
+            store.ingest_envelope(s, event("b", "abc")?, 512, 2).await,
+            Err(RateLimited)
+        );
+    }
+    let mute = |expected_version| MutationCmd::Mute {
+        issue_id: first.issue_id.clone(),
+        expected_version,
+    };
+    assert!(matches!(
+        store.execute_mutation(&p, &mute(1), 2).await,
+        Err(RateLimited)
+    ));
+    let next = ingest(&store, &scope, "b", "x", 3).await?;
+    assert_eq!((next.server_seq, next.issue_version), (2, 2));
+    store.execute_mutation(&p, &mute(2), 4).await?;
+    assert_eq!(
+        store
+            .ingest_envelope(&scope, event("c", "xx")?, 512, 5)
+            .await,
+        Err(RateLimited)
+    );
+    store.shutdown().await?;
+    let db = Connection::open(cfg.data_dir.join("traceloom.db"))?;
+    assert_eq!(
+        db.query_row("SELECT issue_bytes FROM product_usage", [], |r| r
+            .get::<_, u64>(0))?,
+        cfg.max_issue_bytes_per_product
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn dedup_byte_caps_preserve_hits_and_expire_on_writer_time() -> Test {
+    use std::sync::{
+        Arc,
+        atomic::{AtomicI64, Ordering::Relaxed},
+    };
+
+    let dir = tempdir()?;
+    let mut cfg = config(dir.path());
+    let clock = Arc::new(AtomicI64::new(1000));
+    let writer_clock = Arc::clone(&clock);
+    let caller = std::thread::current().id();
+    cfg.clock = Some(Arc::new(move || {
+        // Sampling on the calling thread would see the stale enqueue time.
+        if std::thread::current().id() == caller {
+            1
+        } else {
+            writer_clock.load(Relaxed)
+        }
+    }));
+    cfg.dedup_ttl_secs = 10;
+    cfg.max_event_dedup_bytes_per_product = 5 + 4 + 1 + 20 + 16;
+    cfg.max_span_dedup_bytes_per_product = 5 + 4 + 32 + 16 + 8;
+    let store = Store::open(cfg.clone()).await?;
+    let (p, s) = provision(&store, "alpha").await?;
+    assert_eq!(
+        store
+            .ingest_envelope(&s, event("aa", "test")?, 512, 1)
+            .await,
+        Err(DedupQuotaExceeded)
+    );
+    ingest(&store, &s, "a", "test", 1).await?;
+    assert_eq!(
+        store.ingest_spans(&s, spans(&[1, 2])?, 512, 1).await,
+        Err(DedupQuotaExceeded)
+    );
+    assert_eq!(stats(&store, &p).await?.spans, 0);
+    let saved = store.ingest_spans(&s, spans(&[1, 1])?, 512, 1).await?;
+    assert_eq!((saved.accepted, saved.deduplicated), (1, 1));
+    store.shutdown().await?;
+
+    let store = Store::open(cfg.clone()).await?;
+    assert!(ingest(&store, &s, "a", "test", 1009).await?.deduplicated);
+    assert_eq!(
+        store
+            .ingest_envelope(&s, event("b", "test")?, 512, 1009)
+            .await,
+        Err(DedupQuotaExceeded)
+    );
+    assert_eq!(
+        store
+            .ingest_spans(&s, spans(&[1])?, 512, 1009)
+            .await?
+            .deduplicated,
+        1
+    );
+    assert_eq!(
+        store.ingest_spans(&s, spans(&[2])?, 512, 1009).await,
+        Err(DedupQuotaExceeded)
+    );
+    clock.store(1010, Relaxed);
+    assert_eq!(ingest(&store, &s, "b", "test", 1).await?.server_seq, 2);
+    assert_eq!(
+        store.ingest_spans(&s, spans(&[2])?, 512, 1).await?.accepted,
+        1
+    );
+    store.shutdown().await?;
+    let db = Connection::open(cfg.data_dir.join("traceloom.db"))?;
+    assert!(db.query_row(
+        "SELECT event_keys=1 AND span_keys=1 AND event_dedup_bytes=46 AND span_dedup_bytes=65
+         AND (SELECT expires_at FROM event_dedup)=1020 AND (SELECT expires_at FROM span_dedup)=1020
+         FROM product_usage",
+        [],
+        |r| r.get::<_, bool>(0)
+    )?);
+    Ok(())
+}
+
+#[tokio::test]
+async fn expired_keys_beyond_prune_limit_do_not_consume_live_bytes() -> Test {
+    let dir = tempdir()?;
+    let mut cfg = config(dir.path());
+    cfg.max_event_dedup_bytes_per_product = 46;
+    cfg.max_span_dedup_bytes_per_product = 65;
+    let store = Store::open(cfg.clone()).await?;
+    let (_, scope) = provision(&store, "alpha").await?;
+    store.shutdown().await?;
+    let path = cfg.data_dir.join("traceloom.db");
+    {
+        let db = Connection::open(&path)?;
+        // The last expired key is renewed by UPSERT after the first 256 are deleted.
+        db.execute(
+            "WITH RECURSIVE seq(n) AS (VALUES(1) UNION ALL SELECT n+1 FROM seq WHERE n<257)
+             INSERT INTO event_dedup SELECT 'alpha','prod',
+               CASE WHEN n=257 THEN 'a' ELSE printf('%d',n) END,n,n,'old' FROM seq",
+            [],
+        )?;
+        db.execute(
+            "INSERT INTO span_dedup SELECT product_id,env,?1,printf('%016x',accepted_seq),
+               expires_at FROM event_dedup",
+            [TRACE],
+        )?;
+    }
+    let store = Store::open(cfg).await?;
+    ingest(&store, &scope, "a", "test", 257).await?;
+    assert_eq!(
+        store
+            .ingest_spans(&scope, spans(&[257])?, 1, 257)
+            .await?
+            .accepted,
+        1
+    );
+    store.shutdown().await?;
+    let db = Connection::open(path)?;
+    assert!(db.query_row(
+        "SELECT event_keys=1 AND event_dedup_bytes=46 AND span_keys=1 AND span_dedup_bytes=65
+         FROM product_usage",
+        [],
+        |r| r.get::<_, bool>(0)
+    )?);
+    Ok(())
+}
+
+#[tokio::test]
 async fn byte_rings_and_issue_capacity_leave_no_partial_changes() -> Test {
     let dir = tempdir()?;
     let mut cfg = config(dir.path());
@@ -691,10 +864,39 @@ async fn private_files_checkpoint_and_path_refusals() -> Test {
 }
 
 #[tokio::test]
+async fn queue_charges_retained_dtos_even_for_small_wire_lengths() -> Test {
+    let dir = tempdir()?;
+    let mut cfg = config(dir.path());
+    let envelope = event("a", "test")?;
+    let batch = spans(&[1])?;
+    cfg.max_queue_bytes = envelope
+        .estimated_heap_bytes()
+        .min(batch.estimated_heap_bytes())
+        - 1;
+    let store = Store::open(cfg).await?;
+    let (p, scope) = provision(&store, "alpha").await?;
+    assert_eq!(
+        store.ingest_envelope(&scope, envelope, 1, 1).await,
+        Err(Overloaded)
+    );
+    assert_eq!(
+        store.ingest_spans(&scope, batch, 1, 1).await,
+        Err(Overloaded)
+    );
+    let totals = stats(&store, &p).await?;
+    assert_eq!((totals.issues, totals.events, totals.spans), (0, 0, 0));
+    store.shutdown().await?;
+    Ok(())
+}
+
+#[tokio::test]
 async fn admission_reserve_and_shutdown_across_clones() -> Test {
     let dir = tempdir()?;
     let mut cfg = config(dir.path());
-    cfg.max_queue_bytes = 1024;
+    let limit = event("a", "small")?
+        .estimated_heap_bytes()
+        .max(spans(&[1])?.estimated_heap_bytes());
+    cfg.max_queue_bytes = limit;
     cfg.min_free_disk_bytes = u64::MAX;
     let store = Store::open(cfg).await?;
     let (p, scope) = provision(&store, "quota").await?;
@@ -703,7 +905,7 @@ async fn admission_reserve_and_shutdown_across_clones() -> Test {
         .await;
     refusal(big.err().ok_or("queue")?, 503, "OVERLOADED")?;
     let small = store
-        .ingest_envelope(&scope, event("a", "small")?, 1024, 1)
+        .ingest_envelope(&scope, event("a", "small")?, limit, 1)
         .await;
     refusal(small.err().ok_or("disk")?, 507, "INSUFFICIENT_STORAGE")?;
     assert_eq!(

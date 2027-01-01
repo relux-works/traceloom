@@ -37,7 +37,7 @@ impl FromRef<AppState> for SsoState {
 impl AppState {
     pub async fn open(config: &ServerConfig) -> Result<Self, StartupError> {
         let (cfg, resolver) = config.identity_provider()?;
-        let store_config = config.store_config()?;
+        let mut store_config = config.store_config()?;
         let admission = Arc::new(Admission::new(
             config.rate_events_per_sec,
             config.rate_bytes_per_sec,
@@ -51,6 +51,8 @@ impl AppState {
                 .with_role_registry(Arc::clone(&roles)),
         );
         let admin = Arc::new(RbacAdmin::new(Arc::clone(&sdk), Arc::clone(&roles)));
+        let sdk_for_clock = Arc::clone(&sdk);
+        store_config.clock = Some(Arc::new(move || sdk_for_clock.now()));
         Ok(Self {
             store: Store::open(store_config).await?,
             sso: SsoState::new(sdk, admin),

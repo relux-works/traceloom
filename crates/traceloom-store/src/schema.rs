@@ -10,6 +10,8 @@ CREATE TABLE IF NOT EXISTS product_sequences(
  product_id TEXT PRIMARY KEY REFERENCES products, server_seq INTEGER NOT NULL DEFAULT 0);
 CREATE TABLE IF NOT EXISTS product_usage(
  product_id TEXT PRIMARY KEY REFERENCES products, issue_rows INTEGER NOT NULL DEFAULT 0,
+ issue_bytes INTEGER NOT NULL DEFAULT 0,
+ event_dedup_bytes INTEGER NOT NULL DEFAULT 0, span_dedup_bytes INTEGER NOT NULL DEFAULT 0,
  event_rows INTEGER NOT NULL DEFAULT 0, event_bytes INTEGER NOT NULL DEFAULT 0,
  span_rows INTEGER NOT NULL DEFAULT 0, span_bytes INTEGER NOT NULL DEFAULT 0,
  event_keys INTEGER NOT NULL DEFAULT 0, span_keys INTEGER NOT NULL DEFAULT 0);
@@ -29,20 +31,15 @@ CREATE INDEX IF NOT EXISTS recent ON issues(product_id,last_seq);
 CREATE TABLE IF NOT EXISTS event_dedup(
  product_id TEXT NOT NULL REFERENCES products, env TEXT NOT NULL, event_id TEXT NOT NULL,
  accepted_seq INTEGER NOT NULL, expires_at INTEGER NOT NULL, issue_id TEXT NOT NULL,
+ key_bytes INTEGER AS (length(product_id)+length(env)+length(event_id)+length(issue_id)+16) VIRTUAL,
  PRIMARY KEY(product_id,env,event_id));
 CREATE INDEX IF NOT EXISTS event_expiry ON event_dedup(product_id,expires_at);
 CREATE TABLE IF NOT EXISTS span_dedup(
  product_id TEXT NOT NULL REFERENCES products, env TEXT NOT NULL, trace_id TEXT NOT NULL,
- span_id TEXT NOT NULL, expires_at INTEGER NOT NULL, PRIMARY KEY(product_id,env,trace_id,span_id));
+ span_id TEXT NOT NULL, expires_at INTEGER NOT NULL,
+ key_bytes INTEGER AS (length(product_id)+length(env)+length(trace_id)+length(span_id)+8) VIRTUAL,
+ PRIMARY KEY(product_id,env,trace_id,span_id));
 CREATE INDEX IF NOT EXISTS span_expiry ON span_dedup(product_id,expires_at);
-CREATE TRIGGER IF NOT EXISTS event_added AFTER INSERT ON event_dedup BEGIN
- UPDATE product_usage SET event_keys=event_keys+1 WHERE product_id=new.product_id; END;
-CREATE TRIGGER IF NOT EXISTS event_removed AFTER DELETE ON event_dedup BEGIN
- UPDATE product_usage SET event_keys=event_keys-1 WHERE product_id=old.product_id; END;
-CREATE TRIGGER IF NOT EXISTS span_added AFTER INSERT ON span_dedup BEGIN
- UPDATE product_usage SET span_keys=span_keys+1 WHERE product_id=new.product_id; END;
-CREATE TRIGGER IF NOT EXISTS span_removed AFTER DELETE ON span_dedup BEGIN
- UPDATE product_usage SET span_keys=span_keys-1 WHERE product_id=old.product_id; END;
 CREATE TABLE IF NOT EXISTS events(
  rowid INTEGER PRIMARY KEY,
  product_id TEXT NOT NULL, env TEXT NOT NULL, event_id TEXT NOT NULL, issue_id TEXT NOT NULL,
@@ -61,6 +58,61 @@ CREATE TABLE IF NOT EXISTS spans(
 CREATE INDEX IF NOT EXISTS trace ON spans(product_id,trace_id,start_ns,id);
 CREATE INDEX IF NOT EXISTS span_ring ON spans(product_id,id);
 ";
+
+// Upgrade row-only databases in the same transaction as trigger installation.
+// Virtual columns keep backfill, expiry scans and trigger deltas on one formula.
+fn usage_schema(db: &Connection) -> rusqlite::Result<()> {
+    let upgrade: bool = db.query_row(
+        "SELECT NOT EXISTS(SELECT 1 FROM pragma_table_info('product_usage') WHERE name='issue_bytes')",
+        [],
+        |r| r.get(0),
+    )?;
+    if upgrade {
+        db.execute_batch(
+            "ALTER TABLE product_usage ADD COLUMN issue_bytes INTEGER NOT NULL DEFAULT 0;
+             ALTER TABLE product_usage ADD COLUMN event_dedup_bytes INTEGER NOT NULL DEFAULT 0;
+             ALTER TABLE product_usage ADD COLUMN span_dedup_bytes INTEGER NOT NULL DEFAULT 0;
+             ALTER TABLE event_dedup ADD COLUMN key_bytes INTEGER AS
+               (length(product_id)+length(env)+length(event_id)+length(issue_id)+16) VIRTUAL;
+             ALTER TABLE span_dedup ADD COLUMN key_bytes INTEGER AS
+               (length(product_id)+length(env)+length(trace_id)+length(span_id)+8) VIRTUAL;
+             DROP TRIGGER IF EXISTS event_added;
+             DROP TRIGGER IF EXISTS event_removed;
+             DROP TRIGGER IF EXISTS span_added;
+             DROP TRIGGER IF EXISTS span_removed;
+             UPDATE product_usage SET
+               issue_bytes=(SELECT coalesce(sum(48+length(CAST(product_id||issue_id||env||
+                 fingerprint||service||error_type||message||state||coalesce(last_release_sha,'')||
+                 coalesce(assignee,'')||coalesce(priority,'')||coalesce(ref_value,'') AS BLOB))),0)
+                 FROM issues WHERE product_id=product_usage.product_id),
+               event_dedup_bytes=(SELECT coalesce(sum(key_bytes),0) FROM event_dedup
+                 WHERE product_id=product_usage.product_id),
+               span_dedup_bytes=(SELECT coalesce(sum(key_bytes),0) FROM span_dedup
+                 WHERE product_id=product_usage.product_id);",
+        )?;
+    }
+    for name in ["event", "span"] {
+        db.execute_batch(&format!(
+            "CREATE TRIGGER IF NOT EXISTS {name}_added AFTER INSERT ON {name}_dedup BEGIN
+               UPDATE product_usage SET {name}_keys={name}_keys+1,
+                 {name}_dedup_bytes={name}_dedup_bytes+new.key_bytes
+                 WHERE product_id=new.product_id; END;
+             CREATE TRIGGER IF NOT EXISTS {name}_removed AFTER DELETE ON {name}_dedup BEGIN
+               UPDATE product_usage SET {name}_keys={name}_keys-1,
+                 {name}_dedup_bytes={name}_dedup_bytes-old.key_bytes
+                 WHERE product_id=old.product_id; END;
+             CREATE TRIGGER IF NOT EXISTS {name}_updated AFTER UPDATE ON {name}_dedup
+             WHEN old.product_id<>new.product_id OR old.key_bytes<>new.key_bytes BEGIN
+               UPDATE product_usage SET {name}_keys={name}_keys-1,
+                 {name}_dedup_bytes={name}_dedup_bytes-old.key_bytes
+                 WHERE product_id=old.product_id;
+               UPDATE product_usage SET {name}_keys={name}_keys+1,
+                 {name}_dedup_bytes={name}_dedup_bytes+new.key_bytes
+                 WHERE product_id=new.product_id; END;"
+        ))?;
+    }
+    Ok(())
+}
 
 #[cfg(unix)]
 fn secure(path: &Path, init: bool) -> rustix::io::Result<()> {
@@ -154,6 +206,7 @@ pub fn open(config: &StoreConfig) -> DbResult<(Connection, [Connection; 2])> {
     }
     let tx = db.transaction()?;
     tx.execute_batch(SCHEMA)?;
+    usage_schema(&tx)?;
     tx.commit()?;
     let reader = || -> DbResult<Connection> {
         let db = connect(OpenFlags::SQLITE_OPEN_READ_ONLY)?;
@@ -173,6 +226,52 @@ pub fn open(config: &StoreConfig) -> DbResult<(Connection, [Connection; 2])> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn row_only_upgrade_backfills_once_and_upserts_charge_deltas() -> rusqlite::Result<()> {
+        let db = Connection::open_in_memory()?;
+        db.execute_batch(
+            "CREATE TABLE product_usage(product_id TEXT PRIMARY KEY, issue_rows INTEGER,
+               event_keys INTEGER, span_keys INTEGER);
+             CREATE TABLE event_dedup(product_id TEXT, env TEXT, event_id TEXT, accepted_seq INTEGER,
+               expires_at INTEGER, issue_id TEXT, PRIMARY KEY(product_id,env,event_id));
+             CREATE TABLE span_dedup(product_id TEXT, env TEXT, trace_id TEXT, span_id TEXT,
+               expires_at INTEGER, PRIMARY KEY(product_id,env,trace_id,span_id));
+             CREATE TRIGGER event_added AFTER INSERT ON event_dedup BEGIN
+               UPDATE product_usage SET event_keys=event_keys+1 WHERE product_id=new.product_id; END;
+             INSERT INTO product_usage VALUES('p',1,0,1);
+             INSERT INTO event_dedup VALUES('p','e','a',1,1,'i');
+             INSERT INTO span_dedup VALUES('p','e','t','s',1);",
+        )?;
+        db.execute_batch(SCHEMA)?;
+        db.execute_batch(
+            "INSERT INTO products VALUES('p','Example',0,0);
+             INSERT INTO issues VALUES('p','i','e','f','s','t','é','open',1,1,1,1,1,NULL,NULL,NULL,NULL,NULL);",
+        )?;
+        usage_schema(&db)?;
+        usage_schema(&db)?;
+        let check = |events: i64, spans: i64| -> rusqlite::Result<bool> {
+            db.query_row(
+                "SELECT issue_bytes=60 AND event_keys=1 AND span_keys=1
+                 AND event_dedup_bytes=?1 AND span_dedup_bytes=?2 FROM product_usage",
+                [events, spans],
+                |r| r.get(0),
+            )
+        };
+        assert!(check(20, 12)?);
+        db.execute_batch(
+            "INSERT INTO event_dedup VALUES('p','e','a',2,2,'long')
+               ON CONFLICT DO UPDATE SET issue_id=excluded.issue_id;
+             INSERT INTO span_dedup VALUES('p','e','t','s',2)
+               ON CONFLICT DO UPDATE SET expires_at=excluded.expires_at;",
+        )?;
+        assert!(check(23, 12)?);
+        db.execute_batch(
+            "UPDATE span_dedup SET span_id='ss'; UPDATE event_dedup SET issue_id='i';",
+        )?;
+        assert!(check(20, 13)?);
+        Ok(())
+    }
 
     #[test]
     fn connection_contract() -> Result<(), Box<dyn std::error::Error>> {

@@ -1,7 +1,15 @@
 #![forbid(unsafe_code)]
 #![deny(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
-use std::{fs, os::unix::fs::PermissionsExt, sync::Arc, time::Duration};
+use std::{
+    fs,
+    os::unix::fs::PermissionsExt,
+    sync::{
+        Arc,
+        atomic::{AtomicU16, Ordering::Relaxed},
+    },
+    time::Duration,
+};
 
 use axum::extract::FromRef;
 use http::{StatusCode, header};
@@ -66,8 +74,10 @@ async fn refusal(req: RequestBuilder, error: CoreError) -> Test {
     let headers = response.headers();
     assert_eq!(headers[header::CONTENT_TYPE], "application/problem+json");
     assert_eq!(headers[header::CACHE_CONTROL], "no-store");
-    if matches!(error.http_status(), 429 | 503) {
+    if error.requires_retry_after() {
         assert_eq!(headers[header::RETRY_AFTER], "1");
+    } else {
+        assert!(!headers.contains_key(header::RETRY_AFTER));
     }
     let trace = headers["x-trace-id"].to_str()?.to_owned();
     let request = headers["x-request-id"].to_str()?.to_owned();
@@ -92,6 +102,7 @@ async fn refusal(req: RequestBuilder, error: CoreError) -> Test {
 
 struct Server {
     state: AppState,
+    ingest_status: Arc<AtomicU16>,
     base: String,
     http: Client,
     root: String,
@@ -146,7 +157,19 @@ impl Server {
         }
         let listener = TcpListener::bind(cfg.listen).await?;
         let base = format!("http://{}", listener.local_addr()?);
-        let app = router(state.clone());
+        let ingest_status = Arc::new(AtomicU16::new(0));
+        let observed = Arc::clone(&ingest_status);
+        let app = router(state.clone()).layer(axum::middleware::map_response(
+            move |uri: http::Uri, response: axum::response::Response| {
+                let status = Arc::clone(&observed);
+                async move {
+                    if uri.path() == INGEST {
+                        status.store(response.status().as_u16(), Relaxed);
+                    }
+                    response
+                }
+            },
+        ));
         let (stop, shutdown) = oneshot::channel();
         let task = tokio::spawn(async move {
             axum::serve(listener, app)
@@ -157,6 +180,7 @@ impl Server {
         });
         let mut server = Self {
             state,
+            ingest_status,
             base,
             http: Client::builder()
                 .no_proxy()
@@ -561,7 +585,78 @@ async fn separate_credentials_rotation_and_transport_refusals() -> Test {
 }
 
 #[tokio::test]
-async fn pending_spans_exhaust_the_shared_ingest_budget() -> Test {
+async fn rich_rust_client_envelope_is_accepted() -> Test {
+    use traceloom_rs::{Breadcrumb, ClientConfig, Envelope, Frame, Level, TraceLoomClient};
+
+    let (s, _, _) = Server::start(2000, 32 << 20).await?;
+    let key = serde_json::from_value(s.key().await?["plaintext_key"].take())?;
+    let mut cfg = ClientConfig::new(s.base.parse()?, key, "gateway");
+    cfg.allow_insecure_http_loopback = true;
+    cfg.max_retries = 0;
+    let mut event = Envelope::new("gateway", "Timeout", "pool deadline");
+    event.event_id = "rich".into();
+    event.trace_id = Some(TRACE.into());
+    event.debug_meta = Some(
+        (0..16)
+            .map(|i| (format!("unit{i}"), "worker".into()))
+            .collect(),
+    );
+    event.frames.push(Frame {
+        module: "db".into(),
+        function: "checkout".into(),
+        path: "src/pool.rs".into(),
+        line: Some(8),
+        col: Some(3),
+        in_app: true,
+    });
+    event.breadcrumbs.push(Breadcrumb {
+        timestamp_ns: event.timestamp_ns,
+        category: "pool".into(),
+        message: "waiting".into(),
+        level: Level::Info,
+    });
+    event.tags.insert("route".into(), "lookup".into());
+    event.fingerprint_hint.push("pool".into());
+    event.problem = Some(
+        CoreError::ValidationFailed
+            .to_problem_details(&obs_kit_rs::trace::RequestContext::new_root()?),
+    );
+    let stats = tokio::task::spawn_blocking(move || {
+        let client = TraceLoomClient::new(cfg)?;
+        assert!(client.capture_envelope(event));
+        assert!(client.shutdown(Duration::from_secs(5)));
+        Ok::<_, traceloom_rs::ClientError>(client.stats())
+    })
+    .await??;
+    assert_eq!(s.ingest_status.load(Relaxed), 202);
+    assert_eq!(
+        (
+            stats.sent,
+            stats.dropped_permanent_4xx,
+            stats.dropped_transport_failed
+        ),
+        (1, 0, 0)
+    );
+    let issues = response(
+        s.as_root(QUERY).json(&json!({"dsl":"issues() take 1"})),
+        200,
+    )
+    .await?;
+    let id = string(&issues["data"][0], "issue_id")?;
+    let dsl = format!(r#"events(issue_id="{id}") take 1"#);
+    let events = response(s.as_root(QUERY).json(&json!({"dsl":dsl})), 200).await?;
+    let saved = &events["data"][0]["payload"];
+    assert_eq!(saved["debug_meta"]["unit15"], "worker");
+    assert_eq!(saved["frames"][0]["function"], "checkout");
+    assert_eq!(saved["breadcrumbs"][0]["message"], "waiting");
+    assert_eq!(saved["tags"]["route"], "lookup");
+    assert_eq!(saved["fingerprint_hint"][0], "pool");
+    assert_eq!(saved["problem"]["code"], "VALIDATION_FAILED");
+    s.shutdown().await
+}
+
+#[tokio::test]
+async fn pending_spans_exhaust_the_shared_ingest_and_api_budget() -> Test {
     use std::{
         io::{Read, Write},
         net::TcpStream,
@@ -599,6 +694,11 @@ async fn pending_spans_exhaust_the_shared_ingest_budget() -> Test {
     .await??;
     refusal(
         s.post(INGEST).bearer_auth(&key).json(&event("overload")),
+        CoreError::Overloaded,
+    )
+    .await?;
+    refusal(
+        s.as_root(QUERY).json(&json!({"dsl":"issues() take 1"})),
         CoreError::Overloaded,
     )
     .await?;

@@ -123,6 +123,50 @@ pub(crate) fn valid_id(id: &str) -> bool {
 
 type Labels = BTreeMap<String, String>;
 
+// Maps expose length but not allocation capacity. Budget a root and a node
+// per five entries, including spare key/value slots, edges and node headers.
+fn map_storage<V>(entries: usize) -> usize {
+    let node = 12 * size_of::<(String, V)>() + 16 * size_of::<usize>();
+    entries.div_ceil(5) * node
+}
+
+fn label_bytes(map: &Labels) -> usize {
+    map_storage::<String>(map.len())
+        + map
+            .iter()
+            .map(|(k, v)| k.capacity() + v.capacity())
+            .sum::<usize>()
+}
+
+fn value_bytes(value: &Value) -> usize {
+    match value {
+        Value::String(s) => s.capacity(),
+        Value::Array(items) => {
+            items.capacity() * size_of::<Value>() + items.iter().map(value_bytes).sum::<usize>()
+        }
+        Value::Object(map) => {
+            map_storage::<Value>(map.len())
+                + map
+                    .iter()
+                    .map(|(k, v)| k.capacity() + value_bytes(v))
+                    .sum::<usize>()
+        }
+        Value::Null | Value::Bool(_) | Value::Number(_) => 0,
+    }
+}
+
+fn problem_bytes(problem: &ProblemDetails) -> usize {
+    // The seven-field profile excludes field_errors. The SDK exposes &str,
+    // so include spare space for the two bounded, scrubbed display strings.
+    problem.problem_type().len()
+        + problem.code().as_str().len()
+        + problem.request_id().as_str().len()
+        + problem.title().len()
+        + problem.detail().len()
+        + 256
+        + 1024
+}
+
 fn labels<'de, D: Deserializer<'de>>(d: D) -> Result<Labels, D::Error> {
     struct LabelMap;
     impl<'de> Visitor<'de> for LabelMap {
@@ -367,6 +411,37 @@ pub struct SanitizedEnvelope {
 }
 
 impl SanitizedEnvelope {
+    #[must_use]
+    pub fn estimated_heap_bytes(&self) -> usize {
+        let mut bytes = size_of::<Self>()
+            + self.schema.capacity()
+            + self.event_id.capacity()
+            + self.service.capacity()
+            + self.error_type.capacity()
+            + self.message.capacity()
+            + self.release_sha.as_ref().map_or(0, String::capacity)
+            + self.trace_id.as_ref().map_or(0, String::capacity)
+            + self.span_id.as_ref().map_or(0, String::capacity)
+            + self.frames.capacity() * size_of::<Frame>()
+            + self.breadcrumbs.capacity() * size_of::<Breadcrumb>()
+            + self.fingerprint_hint.capacity() * size_of::<String>()
+            + self
+                .fingerprint_hint
+                .iter()
+                .map(String::capacity)
+                .sum::<usize>()
+            + label_bytes(&self.tags)
+            + self.problem.as_ref().map_or(0, problem_bytes)
+            + self.debug_meta.as_ref().map_or(0, value_bytes);
+        for frame in &self.frames {
+            bytes += frame.module.capacity() + frame.function.capacity() + frame.path.capacity();
+        }
+        for crumb in &self.breadcrumbs {
+            bytes += crumb.category.capacity() + crumb.message.capacity();
+        }
+        bytes
+    }
+
     pub fn parse_and_sanitize(raw: &[u8]) -> Result<Self, CoreError> {
         let mut e: WireEnvelope = parse(raw, MAX_ENVELOPE_BYTES)?;
         if e.schema != "traceloom-envelope/v1" || !valid_id(&e.event_id) || e.message.len() > 2048 {
@@ -538,6 +613,23 @@ pub struct SanitizedSpanBatch {
 }
 
 impl SanitizedSpanBatch {
+    #[must_use]
+    pub fn estimated_heap_bytes(&self) -> usize {
+        let mut bytes = size_of::<Self>()
+            + self.schema.capacity()
+            + self.service.capacity()
+            + self.spans.capacity() * size_of::<Span>();
+        for span in &self.spans {
+            bytes += span.trace_id.capacity()
+                + span.span_id.capacity()
+                + span.parent_span_id.as_ref().map_or(0, String::capacity)
+                + span.name.capacity()
+                + span.status.as_ref().map_or(0, String::capacity)
+                + label_bytes(&span.attributes);
+        }
+        bytes
+    }
+
     pub fn parse_and_sanitize(raw: &[u8]) -> Result<Self, CoreError> {
         let mut b: WireBatch = parse(raw, MAX_SPANS_BYTES)?;
         if b.schema != "traceloom-spans/v1" || b.spans.is_empty() {

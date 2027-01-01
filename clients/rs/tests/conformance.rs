@@ -278,6 +278,7 @@ fn overflow_loopback(
 fn panic_capture(reentrant: bool, expected_drops: u64) -> TestResult {
     type Hook = Box<dyn Fn(&PanicHookInfo<'_>) + Send + Sync>;
     let server = Mock::start(vec![Reply::new(202)])?;
+    let first = TraceLoomClient::new(config(&server))?;
     let client = TraceLoomClient::new(config(&server))?;
     let chained = Arc::new(AtomicUsize::new(0));
     let hook = Arc::new(OnceLock::<Hook>::new());
@@ -298,6 +299,7 @@ fn panic_capture(reentrant: bool, expected_drops: u64) -> TestResult {
             }
         }
     }));
+    install_panic_hook(Arc::clone(&first));
     install_panic_hook(Arc::clone(&client));
     if hook.set(panic::take_hook()).is_err() {
         panic::set_hook(original);
@@ -313,6 +315,9 @@ fn panic_capture(reentrant: bool, expected_drops: u64) -> TestResult {
     panic::set_hook(original);
     assert!(caught.is_err());
     assert_eq!(chained.load(Ordering::Relaxed), 1);
+    assert!(first.shutdown(WAIT));
+    assert_eq!(first.stats().enqueued, 0);
+    assert_eq!(first.stats().dropped_reentrant, 0);
     assert_eq!(client.stats().dropped_reentrant, expected_drops);
     assert!(client.shutdown(WAIT));
     assert_eq!(client.stats().enqueued, 1);
@@ -358,6 +363,79 @@ fn tracing_layer_exports_explicit_parent_and_updated_fields() -> TestResult {
 }
 
 #[test]
+fn debug_meta_is_a_bounded_string_map() -> TestResult {
+    let server = Mock::start(vec![Reply::new(202), Reply::new(202)])?;
+    let client = TraceLoomClient::new(config(&server))?;
+    let capture = |map| {
+        let mut env = Envelope::new("test", "Error", "metadata");
+        env.debug_meta = Some(map);
+        client.capture_envelope(env)
+    };
+    let mut keys: BTreeMap<_, _> = (0..16).map(|i| (format!("k{i}"), "x".to_owned())).collect();
+    assert!(capture(keys.clone()));
+    keys.insert("overflow".into(), "x".into());
+    assert!(!capture(keys));
+    // Eight bytes of JSON framing, two bytes per escaped quote.
+    let mut exact = BTreeMap::from([("k".to_owned(), "\"".repeat(2044))]);
+    assert_eq!(serde_json::to_vec(&exact)?.len(), 4096);
+    assert!(capture(exact.clone()));
+    exact.get_mut("k").ok_or("missing metadata")?.push('x');
+    assert!(!capture(exact));
+    assert!(client.shutdown(WAIT));
+    assert_eq!(client.stats().sent, 2);
+    let first = server.request()?;
+    assert_eq!(first.body["debug_meta"].as_object().ok_or("map")?.len(), 16);
+    assert_eq!(
+        serde_json::to_vec(&server.request()?.body["debug_meta"])?.len(),
+        4096
+    );
+    server.finish()
+}
+
+#[test]
+fn span_receipts_count_deduplicated_spans_only_on_the_span_endpoint() -> TestResult {
+    let receipt = r#"{"accepted":2,"deduplicated":3}"#;
+    let server = Mock::start(vec![
+        Reply {
+            body: receipt,
+            ..Reply::new(202)
+        },
+        Reply {
+            body: receipt,
+            ..Reply::new(202)
+        },
+        Reply {
+            body: r#"{"deduplicated":true}"#,
+            ..Reply::new(202)
+        },
+    ])?;
+    let client = TraceLoomClient::new(config(&server))?;
+    let span = SpanRecord {
+        trace_id: TRACE_ID.to_owned(),
+        span_id: SPAN_ID.to_owned(),
+        parent_span_id: None,
+        name: "fetch".into(),
+        start_ns: 1,
+        end_ns: 2,
+        status: "ok".into(),
+        attributes: BTreeMap::new(),
+    };
+    let batch = SpanBatch::new("test", vec![span; 5]);
+    assert!(client.capture_spans(batch.clone()));
+    assert!(client.flush(WAIT));
+    assert_eq!(client.stats().deduplicated, 3);
+    assert!(client.capture_envelope(Envelope::new("test", "Error", "message")));
+    assert!(client.capture_spans(batch));
+    assert!(client.shutdown(WAIT));
+    assert_eq!(client.stats().sent, 3);
+    assert_eq!(client.stats().deduplicated, 3);
+    server.request()?.assert_transport("/v1/ingest/spans");
+    server.request()?.assert_transport("/v1/ingest/envelope");
+    server.request()?.assert_transport("/v1/ingest/spans");
+    server.finish()
+}
+
+#[test]
 fn full_payloads_use_native_shapes_and_scrub_before_transport() -> TestResult {
     let server = Mock::start(vec![Reply::new(202), Reply::new(202)])?;
     let client = TraceLoomClient::new(config(&server))?;
@@ -382,6 +460,7 @@ fn full_payloads_use_native_shapes_and_scrub_before_transport() -> TestResult {
     });
     env.tags
         .insert("authorization".to_owned(), "hidden".to_owned());
+    env.debug_meta = Some(BTreeMap::from([("password".into(), "hidden".into())]));
     assert!(client.capture_envelope(env));
     let spans = SpanBatch::new(
         "test",
@@ -413,6 +492,7 @@ fn full_payloads_use_native_shapes_and_scrub_before_transport() -> TestResult {
         "token=[REDACTED]"
     );
     assert_eq!(envelope.body["tags"]["authorization"], "[REDACTED]");
+    assert_eq!(envelope.body["debug_meta"]["password"], "[REDACTED]");
     let spans = server.request()?;
     spans.assert_transport("/v1/ingest/spans");
     assert_eq!(spans.body["schema"], "traceloom-spans/v1");

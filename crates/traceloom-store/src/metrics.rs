@@ -19,7 +19,7 @@ pub(crate) struct Counters {
     pub wal_high_water_bytes: AtomicU64,
     db_bytes: AtomicU64,
     fts_bytes: AtomicU64,
-    busy_errors: AtomicU64,
+    pub busy_errors: AtomicU64,
     pub queue_depth_max: AtomicU64,
     pub commits_total: AtomicU64,
     pub batches_total: AtomicU64,

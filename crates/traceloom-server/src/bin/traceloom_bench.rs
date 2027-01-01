@@ -37,7 +37,7 @@ use traceloom_store::{Store, StoreMetrics};
 type Result<T> = std::result::Result<T, Box<dyn std::error::Error + Send + Sync>>;
 const ADMIN: &str = "id/benchmark";
 const NORMAL: usize = 2048;
-const LARGE: usize = 240 * 1024;
+const LARGE: usize = MAX_ENVELOPE_BYTES;
 const REPLAY: u64 = 50;
 
 #[derive(Parser, Serialize)]
@@ -490,9 +490,12 @@ async fn worker(product: Arc<Product>, plan: Plan, lane: u64) -> Result<Measurem
             }
             Phase::Sustained => ("sustained", index, NORMAL),
         };
-        let body = envelope(group, id, size)?;
+        let payload = envelope(group, id, size)?;
+        if plan.phase == Phase::Stress {
+            assert_eq!(payload.len(), MAX_ENVELOPE_BYTES);
+        }
         let start = Instant::now();
-        let response = product.send(body).await?;
+        let response = product.send(payload).await?;
         let status = response.status();
         let bytes = response.bytes().await?;
         if status != StatusCode::ACCEPTED {
@@ -731,6 +734,13 @@ struct Run {
     replay: Vec<(u64, u64)>,
 }
 
+fn stress_workload_met(stress_256k: &Value, stress_count: u64) -> bool {
+    stress_count > 0
+        && stress_256k["payload_bytes"] == MAX_ENVELOPE_BYTES
+        && stress_256k["ingest"]["committed_unique"] == stress_count
+        && stress_256k["oversized_413"] == 5
+}
+
 async fn exercise(server: &Server, opts: &Options, session: &RedactedString) -> Result<Run> {
     let a = server.product("prod-a", session).await?;
     let b = server.product("prod-b", session).await?;
@@ -781,6 +791,7 @@ async fn exercise(server: &Server, opts: &Options, session: &RedactedString) -> 
         return Err("sustained receipt, isolation or eviction mismatch".into());
     }
 
+    let payload_bytes = envelope("stress", 0, LARGE)?.len();
     let (stop_rss, rss_done) = oneshot::channel();
     let sampler = tokio::spawn(sample_memory(rss_done, Duration::from_millis(100)));
     let outcome = load(&a, opts, Phase::Stress, sustained.last_seq).await;
@@ -800,6 +811,10 @@ async fn exercise(server: &Server, opts: &Options, session: &RedactedString) -> 
     {
         return Err("stress receipt or eviction mismatch".into());
     }
+    let stress_256k = json!({
+        "payload_bytes":payload_bytes, "ingest":stress, "rss":stress_rss,
+        "oversized_413":refused, "store":final_metrics, "prod_a":before,
+    });
     let capacity = opts.duration_secs >= 110
         && opts.initial_events >= 50_000
         && mixed.committed_unique >= 55_000
@@ -809,8 +824,7 @@ async fn exercise(server: &Server, opts: &Options, session: &RedactedString) -> 
         && mixed.regressions_triggered > 0
         && query_ms.count > 0
         && grep_ms.count > 0
-        && stress.committed_unique == opts.stress_256k_count
-        && stress.committed_unique > 0;
+        && stress_workload_met(&stress_256k, opts.stress_256k_count);
     let report = json!({
         "options": opts, "capacity_workload_met":capacity,
         "initial":{"store":initial, "rss_mib":initial_rss, "prod_a":start, "prod_b":isolated,
@@ -818,8 +832,7 @@ async fn exercise(server: &Server, opts: &Options, session: &RedactedString) -> 
         "sustained":{"payload_bytes":NORMAL, "ingest":mixed, "query_ms":query_ms,
                      "grep_ms":grep_ms, "rss":rss, "store":metrics, "prod_a":sustained,
                      "full_turnover":turnover, "evictions":metrics.events_evicted-initial.events_evicted},
-        "stress_256k":{"payload_bytes":LARGE, "ingest":stress, "rss":stress_rss,
-                       "oversized_413":refused, "store":final_metrics, "prod_a":before},
+        "stress_256k":stress_256k,
     });
     Ok(Run {
         report,
@@ -940,4 +953,40 @@ async fn main() -> Result<ExitCode> {
     } else {
         ExitCode::SUCCESS
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use traceloom_core::{CoreError, SanitizedEnvelope};
+
+    #[test]
+    fn stress_payload_reaches_the_exact_ingest_boundary() -> Result<()> {
+        for id in [0, 7, u64::MAX] {
+            let payload = envelope("stress", id, LARGE)?;
+            assert_eq!(payload.len(), MAX_ENVELOPE_BYTES);
+            let dto = SanitizedEnvelope::parse_and_sanitize(&payload)?;
+            assert!(dto.tags().values().map(String::len).sum::<usize>() > 250_000);
+        }
+        let over = envelope("oversized", 0, MAX_ENVELOPE_BYTES + 1)?;
+        assert_eq!(
+            SanitizedEnvelope::parse_and_sanitize(&over).err(),
+            Some(CoreError::PayloadTooLarge)
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn stress_gate_requires_full_size_commits_and_all_refusals() {
+        let mut profile = json!({
+            "payload_bytes":MAX_ENVELOPE_BYTES, "ingest":{"committed_unique":3}, "oversized_413":5
+        });
+        assert!(stress_workload_met(&profile, 3));
+        assert!(!stress_workload_met(&profile, 4));
+        profile["oversized_413"] = json!(4);
+        assert!(!stress_workload_met(&profile, 3));
+        profile["oversized_413"] = json!(5);
+        profile["payload_bytes"] = json!(MAX_ENVELOPE_BYTES - 1);
+        assert!(!stress_workload_met(&profile, 3));
+    }
 }

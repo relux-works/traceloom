@@ -1,9 +1,9 @@
-use std::path::PathBuf;
+use std::{fmt, path::PathBuf, sync::Arc};
 use traceloom_core::CoreError;
 
 const QUEUE_BYTES: usize = 4 * 1024 * 1024;
 
-#[derive(Clone, Debug)]
+#[derive(Clone)]
 pub struct StoreConfig {
     pub data_dir: PathBuf,
     pub max_queue_items: usize,
@@ -11,15 +11,30 @@ pub struct StoreConfig {
     pub max_batch_items: usize,
     pub microbatch_wait_us: u64,
     pub dedup_ttl_secs: u64,
+    /// Sampled by the writer inside the transaction. None uses the caller's time.
+    pub clock: Option<Arc<dyn Fn() -> i64 + Send + Sync>>,
     pub max_event_rows_per_product: u64,
     pub max_event_bytes_per_product: u64,
     pub max_span_rows_per_product: u64,
     pub max_span_bytes_per_product: u64,
     pub max_issues_per_product: u64,
+    pub max_issue_bytes_per_product: u64,
     pub max_event_dedup_rows_per_product: u64,
+    pub max_event_dedup_bytes_per_product: u64,
     pub max_span_dedup_rows_per_product: u64,
+    pub max_span_dedup_bytes_per_product: u64,
     pub min_free_disk_bytes: u64,
     pub wal_checkpoint_threshold_bytes: u64,
+}
+
+impl fmt::Debug for StoreConfig {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("StoreConfig")
+            .field("max_queue_items", &self.max_queue_items)
+            .field("max_queue_bytes", &self.max_queue_bytes)
+            .field("has_clock", &self.clock.is_some())
+            .finish_non_exhaustive()
+    }
 }
 
 impl Default for StoreConfig {
@@ -31,13 +46,17 @@ impl Default for StoreConfig {
             max_batch_items: 32,
             microbatch_wait_us: 750,
             dedup_ttl_secs: 86_400,
+            clock: None,
             max_event_rows_per_product: 50_000,
             max_event_bytes_per_product: 128 * 1024 * 1024,
             max_span_rows_per_product: 100_000,
             max_span_bytes_per_product: 128 * 1024 * 1024,
             max_issues_per_product: 20_000,
+            max_issue_bytes_per_product: 32 * 1024 * 1024,
             max_event_dedup_rows_per_product: 200_000,
+            max_event_dedup_bytes_per_product: 32 * 1024 * 1024,
             max_span_dedup_rows_per_product: 400_000,
+            max_span_dedup_bytes_per_product: 64 * 1024 * 1024,
             min_free_disk_bytes: 64 * 1024 * 1024,
             wal_checkpoint_threshold_bytes: 8 * 1024 * 1024,
         }

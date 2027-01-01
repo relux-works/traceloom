@@ -18,6 +18,7 @@ pub const ENVELOPE_SCHEMA: &str = "traceloom-envelope/v1";
 pub const SPANS_SCHEMA: &str = "traceloom-spans/v1";
 pub(crate) const MESSAGE_LIMIT: usize = 2048;
 const ENVELOPE_LIMIT: usize = 256 * 1024;
+const DEBUG_META_LIMIT: usize = 4096;
 const SPANS_LIMIT: usize = 512 * 1024;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize)]
@@ -50,12 +51,7 @@ pub struct Breadcrumb {
     pub level: Level,
 }
 
-#[derive(Clone, Debug, Serialize)]
-#[serde(untagged)]
-pub enum DebugMeta {
-    Map(BTreeMap<String, String>),
-    List(Vec<String>),
-}
+pub type DebugMeta = BTreeMap<String, String>;
 
 #[derive(Clone, Debug, Serialize)]
 pub struct Envelope {
@@ -115,11 +111,18 @@ impl Envelope {
     }
 
     pub(crate) fn fits_queue(&self) -> bool {
-        let meta = match &self.debug_meta {
-            Some(DebugMeta::Map(map)) if map.len() <= 32 => map_bytes(map),
-            Some(DebugMeta::List(list)) if list.len() <= 32 => strings_bytes(list),
-            Some(_) => return false,
-            None => 0,
+        let meta = if let Some(map) = &self.debug_meta {
+            if map.len() > 16
+                || map.iter().any(|(k, v)| {
+                    k.len() > DEBUG_META_LIMIT || v.len() > DEBUG_META_LIMIT || k.trim().is_empty()
+                })
+                || encode(map, DEBUG_META_LIMIT).is_err()
+            {
+                return false;
+            }
+            map_bytes(map)
+        } else {
+            0
         };
         self.schema == ENVELOPE_SCHEMA
             && safe_event_id(&self.event_id)
@@ -181,18 +184,18 @@ impl Envelope {
             scrub(&mut crumb.category, 256, true);
             scrub(&mut crumb.message, MESSAGE_LIMIT, false);
         }
-        scrub_map(&mut self.tags);
+        scrub_map(&mut self.tags, MESSAGE_LIMIT);
         for hint in &mut self.fingerprint_hint {
             scrub(hint, 64, true);
         }
-        match &mut self.debug_meta {
-            Some(DebugMeta::Map(map)) => scrub_map(map),
-            Some(DebugMeta::List(list)) => {
-                for value in list {
-                    scrub(value, MESSAGE_LIMIT, true);
-                }
+        if let Some(map) = &mut self.debug_meta {
+            let count = map.len();
+            scrub_map(map, DEBUG_META_LIMIT);
+            if map.len() != count || map.contains_key("") {
+                return Err(serde::ser::Error::custom("invalid debug metadata key"));
             }
-            None => {}
+            // Redaction can expand values. Check the actual wire representation too.
+            encode(map, DEBUG_META_LIMIT)?;
         }
         encode(&self, ENVELOPE_LIMIT)
     }
@@ -269,7 +272,7 @@ impl SpanBatch {
         for span in &mut self.spans {
             scrub(&mut span.name, 256, true);
             scrub(&mut span.status, 64, true);
-            scrub_map(&mut span.attributes);
+            scrub_map(&mut span.attributes, MESSAGE_LIMIT);
         }
         encode(&self, SPANS_LIMIT)
     }
@@ -357,12 +360,12 @@ fn scrub(value: &mut String, limit: usize, single_line: bool) {
     *value = scrub_string(input, limit, single_line);
 }
 
-fn scrub_map(map: &mut BTreeMap<String, String>) {
+fn scrub_map(map: &mut BTreeMap<String, String>, limit: usize) {
     for (mut key, mut value) in std::mem::take(map) {
         if is_sensitive_key(&key, &[]) {
             value = REDACTED_MARKER.to_owned();
         } else {
-            scrub(&mut value, MESSAGE_LIMIT, true);
+            scrub(&mut value, limit, true);
         }
         scrub(&mut key, 256, true);
         map.insert(key, value);
