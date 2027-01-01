@@ -1,6 +1,6 @@
 # TraceLoom — Unified Compiled Specification
 
-- **Board Sequence (`board_seq`):** `196`
+- **Board Sequence (`board_seq`):** `217`
 - **Published Nodes:** `17` (`17` support edges)
 
 ## Table of Contents
