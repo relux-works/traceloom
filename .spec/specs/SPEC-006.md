@@ -1,72 +1,63 @@
-<!-- spec-sync: key=SPEC-006 type=spec state=accepted rev_no=1 rev_id=rev_4576hxg7kkyalobh6qznagtkca -->
+<!-- spec-sync: key=SPEC-006 type=spec state=accepted rev_no=2 rev_id=rev_wui66gghquuokdglpxsi4hue6q -->
 
-> **Key:** `SPEC-006` · **Type:** `spec` · **State:** `accepted` · **Support:** `supported` · **Revision:** `r1` (`rev_4576hxg7kkyalobh6qznagtkca`)
+> **Key:** `SPEC-006` · **Type:** `spec` · **State:** `accepted` · **Support:** `supported` · **Revision:** `r2` (`rev_wui66gghquuokdglpxsi4hue6q`)
 > **Grounded On:** [AXIOM-001](./AXIOM-001.md)
 > **Supports:** [CONF-006](./CONF-006.md)
 
-# SPEC-006: Embedded Strictly Read-Only WebUI Security, CSP, Origin/Host Enforcement & Authenticated Read Surface
+# SPEC-006: Embedded Strictly Read-Only WebUI, Fleet Projects Overview Board API & Strict CSP/Origin/Host Enforcement
 
 ## 1. Scope & Non-Goals
-This specification defines the security perimeter, browser cookie and CSRF/Origin/Host defenses, Content Security Policy (CSP), DOM rendering invariants, and read-only HTTP API surface for the Stage-1 embedded TraceLoom WebUI (`webui/`, embedded inside `traceloom-server`).
+This specification defines the security perimeter, browser cookie and CSRF/Origin/Host defenses, Content Security Policy (CSP), DOM rendering and principal-isolation invariants, and authenticated read-only HTTP API surface (`GET /v1/ui/products`, `GET /v1/ui/overview`) for the embedded TraceLoom WebUI (`webui/`, compiled into `traceloom-server`).
 
 ### In Scope
-- Serving self-hosted, zero-CDN static HTML, CSS, and ECMAScript module assets embedded directly in the server binary under `/`, `/ui`, and `/assets/*`.
-- Strictly read-only authenticated views: Federated Identity SSO login/logout, authorized product switcher, issue list with environment/state filters, issue detail (stacktrace frames, breadcrumbs, embedded RFC 9457 `ProblemDetails`, bounded `debug_meta`), correlated trace span summary, and copyable `traceloom m ...` CLI triage command hints.
-- Authenticated read-only product discovery endpoint `GET /v1/ui/products` returning ONLY active products for which the caller holds `issues.read` via dynamic `authorize_project_access`.
-- Strict HTTP response hardening (`Content-Security-Policy`, `X-Content-Type-Options: nosniff`, `X-Frame-Options: DENY`, `Referrer-Policy: no-referrer`, `Cross-Origin-Resource-Policy: same-origin`, `Cache-Control: no-store`).
-- Explicit `Host` header allowlist enforcement across all routes and strict `Origin` header validation for cookie-authenticated requests.
+- Serving self-hosted, zero-CDN static HTML, CSS (including compiled W3C DTCG OKLCH `tokens.css`), and ECMAScript module assets embedded directly in `traceloom-server` under `/`, `/ui`, `/assets/tokens.css`, `/assets/styles.css`, and `/assets/app.js`.
+- Strictly read-only Fleet Projects Overview Board (default authenticated landing at `/` and `/ui` when `?product=` is absent) and Tier-3 Product Issue Explorer (`/ui?product=<id>[&issue=<id>]`), with persistent `Dark | Light | HC` theme switching, `Cards | Compact Table` density toggle, severity pills, urgency/volume/name sort, environment filter, literal search, pure-SVG 24h sparklines and correlated trace waterfalls, and canonical version-checked `traceloom m --product <id> '...(issue_id="...", expected_version=N)'` CLI hints.
+- Single-snapshot, bounded, multi-tenant `GET /v1/ui/overview[?env=<env>]` and `GET /v1/ui/products` endpoints returning ONLY active products where the caller holds `issues.read`.
+- Strict HTTP response hardening, explicit `Host` allowlist, same-origin cookie `Origin` checks, and response session-ID binding (`X-TraceLoom-Session`) to prevent cross-principal stale UI state.
 
 ### Non-Goals
-- Stage-1 WebUI MUST NOT expose interactive mutation forms, triage write actions, key creation/rotation/revocation buttons, or webhook edit forms (all state-changing triage and admin operations remain CLI/API-first).
-- Stage-1 WebUI MUST NOT load third-party scripts, fonts, stylesheets, images, or CDN assets, and MUST NOT embed write-only `tlk_` ingest keys.
+- The embedded WebUI MUST NOT expose `<form>` elements, interactive mutation endpoints, triage write buttons, key creation/rotation/revocation controls, or webhook editors.
+- The embedded WebUI MUST NOT load third-party scripts, fonts, stylesheets, images, or CDN assets, MUST NOT embed `tlk_` keys, and MUST NOT persist session tokens or secrets in `localStorage` or `sessionStorage`.
 
 ## 2. Terminology & Normative Rules
-The key words "MUST", "MUST NOT", "REQUIRED", "SHALL", "SHALL NOT", "SHOULD", "SHOULD NOT", "RECOMMENDED", "MAY", and "OPTIONAL" in this document are to be interpreted as described in BCP 14 (RFC 2119 and RFC 8174) when, and only when, they appear in all capitals.
+The key words "MUST", "MUST NOT", "REQUIRED", "SHALL", "SHALL NOT", "SHOULD", "SHOULD NOT", "RECOMMENDED", "MAY", and "OPTIONAL" in this document are to be interpreted as described in BCP 14 [RFC 2119] [RFC 8174] when, and only when, they appear in all capitals.
 
-- **TL-UI-001 (Strict Read-Only Surface):** The embedded WebUI MUST NOT issue requests to `/v1/products/{product_id}/mutate`, `/v1/products/{product_id}/keys*`, `/v1/products/{product_id}/webhook*`, or `/v1/admin/*`. Triage workflows MUST be presented solely as copyable CLI command strings (`traceloom m ...`) rendered as plain text.
-- **TL-UI-002 (Strict Zero-CDN CSP):** All WebUI HTML and static asset responses MUST emit `Content-Security-Policy: default-src 'self'; script-src 'self'; style-src 'self'; object-src 'none'; frame-ancestors 'none'; base-uri 'none'`. Inline `<script>`, inline `<style>`, inline event handlers (`onclick=`, etc.), `eval`, `new Function`, and external URLs MUST NOT be present in embedded assets.
-- **TL-UI-003 (Text-Only Telemetry Rendering):** Every telemetry field (`error_type`, `message`, `frames`, `breadcrumbs`, `tags`, `problem`, `debug_meta`, `service`, `release_sha`, `product_id`, `issue_id`, span attributes) MUST be rendered strictly via DOM text nodes (`textContent` / `document.createTextNode`). Embedded UI scripts MUST NOT call `innerHTML`, `outerHTML`, `insertAdjacentHTML`, or `document.write`.
-- **TL-UI-004 (Cookie & Session Custody):** Session cookies issued by the Federated Identity Provider MUST set `HttpOnly` and `SameSite=Lax` (or `Strict`), and MUST set `Secure` whenever the server is not configured with explicit loopback-only `--allow-insecure-cookies`. Browser UI code MUST NOT persist session bearers or `tlk_` keys in `localStorage` or `sessionStorage`.
-- **TL-UI-005 (Origin Enforcement on Cookie-Authenticated Requests):**
-  1. Every cookie-authenticated non-safe method (`POST`, `PUT`, `PATCH`, `DELETE`, including `/auth/logout`, `/auth/invites/*`, `/v1/products/{product_id}/query`, `/v1/products/{product_id}/grep`, and `/v1/products/{product_id}/mutate`) MUST require an `Origin` header whose scheme, host, and effective port match the server's expected same-origin authority (`Host` / configured public origin). Missing or mismatched `Origin` MUST be refused with `403 Forbidden` (`FORBIDDEN`).
-  2. Every cookie-authenticated `GET` or `HEAD` read carrying an `Origin` header MUST validate that `Origin` matches the same-origin authority and MUST refuse mismatches with `403 Forbidden` (`FORBIDDEN`); omitted `Origin` on same-origin `GET`/`HEAD` reads is permitted.
-  3. Non-cookie `Authorization: Bearer ...` API/CLI requests and `tlk_` ingest requests are unaffected by browser cookie `Origin` checks, and the server MUST NOT emit permissive CORS (`Access-Control-Allow-Origin: *` or reflected untrusted origins).
-- **TL-UI-006 (Explicit Host Allowlist):** Every inbound request MUST validate the `Host` header against the configured explicit host allowlist (defaulting to loopback `localhost`/`127.0.0.1`/`[::1]` on loopback listeners, and requiring explicit `--allowed-hosts` on non-loopback listeners). Missing, duplicate, malformed, userinfo-bearing (`@`), or unlisted `Host` headers MUST be refused with `403 Forbidden` (`FORBIDDEN`) and `Connection: close`.
-- **TL-UI-007 (Product Switcher Isolation):** `GET /v1/ui/products` MUST require an authenticated session (`AuthenticatedCaller`), iterate active products, and include ONLY products for which dynamic `authorize_project_access(product_id, "issues.read")` succeeds. Unauthorized or archived products MUST NEVER appear in the list.
+- **TL-UI-001 (Strict Read-Only Surface & Zero `<form>`):** Embedded WebUI assets MUST NOT contain `<form` elements and MUST NOT reference or call `/mutate`, `/keys`, `/webhook`, or `/v1/admin`. Triage workflows MUST be presented solely as copyable canonical version-checked CLI commands (`traceloom m --product <id> '<op>(issue_id="...", expected_version=N)'`).
+- **TL-UI-002 (Strict Zero-CDN CSP & Zero Inline Style):** All WebUI HTML, static asset, and API responses MUST emit `Content-Security-Policy: default-src 'self'; script-src 'self'; style-src 'self'; object-src 'none'; frame-ancestors 'none'; base-uri 'none'`. Embedded assets MUST NOT contain inline `<script>`, inline `<style>`, `style=` attributes, `element.style.*` mutations, inline `on*=` handlers, `eval`, `new Function`, or external CDN URLs. Pure SVG sparklines and trace waterfalls MUST use `document.createElementNS("http://www.w3.org/2000/svg", ...)` with finite numeric geometry attributes and CSS classes only.
+- **TL-UI-003 (Text-Only Telemetry Rendering):** Every untrusted telemetry field MUST render strictly via DOM text nodes (`textContent` / `document.createTextNode`). Embedded scripts MUST NOT call `innerHTML`, `outerHTML`, `insertAdjacentHTML`, or `document.write`.
+- **TL-UI-004 (Cookie Custody & Narrow Theme-Only Storage):** Session cookies MUST set `HttpOnly`, `SameSite=Lax|Strict`, and `Secure` (unless loopback `--allow-insecure-cookies` is explicitly configured). `sessionStorage` MUST NOT be used. `localStorage` MUST be restricted exclusively to persisting the non-sensitive UI theme enum under key `traceloom_ui_theme_v1` validated strictly against `{"dark", "light", "high-contrast"}` (tolerating unavailable storage fail-safe); session tokens, identities, telemetry, or `tlk_` keys MUST NEVER enter browser storage.
+- **TL-UI-005 (Origin Enforcement on Cookie-Authenticated Requests):** Cookie-authenticated non-safe methods MUST require matching same-origin `Origin` (`403 FORBIDDEN` on missing/mismatched `Origin`). Cookie-authenticated `GET`/`HEAD` reads carrying `Origin` MUST validate same-origin (`403 FORBIDDEN` on mismatch; omitted `Origin` permitted). Zero permissive CORS headers.
+- **TL-UI-006 (Explicit Host Allowlist):** Every inbound request MUST validate `Host` against the configured allowlist (loopback default on loopback bind; explicit `--allowed-hosts` required on non-loopback). Missing, duplicate, malformed, userinfo-bearing (`@`), or unlisted `Host` MUST fail with `403 FORBIDDEN` and `Connection: close`.
+- **TL-UI-007 (Overview Multi-Tenant Isolation, Single Snapshot & Bounded Work):**
+  1. `GET /v1/ui/overview` MUST reject `X-TraceLoom-Key` (`401`), require `AuthenticatedCaller` (`401`/`503`), and reject unknown, duplicate, empty, or invalid query parameters (`400 INVALID_QUERY`; only optional validated `env` is accepted).
+  2. Overview execution MUST be gated by a dedicated 1-permit overview semaphore (held until SQLite worker exit; `503 OVERLOADED` when busy) and ONE `BEGIN DEFERRED` SQLite reader transaction with an installed `rusqlite` `progress_handler` enforcing a 5-second worker deadline (`503 OVERLOADED` on interruption).
+  3. Inside the single transaction, active non-archived products are streamed, authorized via `RoleRegistry` for `issues.read` (propagating storage/registry errors as `503 OVERLOADED`, omitting genuine denials, retaining `AuthorizedProductScope`), aggregated via O(1)-memory streaming passes with strict ASCII-decimal `u64` timestamp parsing (`window_start_ns <= ts_ns <= now_ns` into 24 hourly buckets `0..=23`, `events_24h == sum(hourly_24h)`, `last_event_at` = max valid `ts_ns <= now_ns` as RFC 3339 UTC, `top_issue` = highest `last_seq` among `regressed` else `open` else `null`), accumulated into exact `fleet_totals`, and ranked by `(regressed_count DESC, open_count DESC, last_event_at_ns DESC NULLS LAST, product_id ASC)` inside a bounded top-256 heap BEFORE returning `total_authorized` and `truncated`.
+  4. Zero authorized products MUST return `200 OK` with `products: []`, `total_authorized: 0`, `truncated: false` (zero existence oracle).
+- **TL-UI-008 (Session-Change & Principal-Switch Isolation):** Authenticated UI/read endpoints MUST emit non-secret `X-TraceLoom-Session: <session_id>`. The browser SPA MUST track a monotonic `authGeneration` and `activeSessionId`; on logout, `401` for the active generation, or any response whose `X-TraceLoom-Session` differs from `activeSessionId`, the SPA MUST increment `authGeneration`, abort all in-flight controllers, wipe all cached state and DOM, ignore stale completions/errors from prior generations, and re-authenticate via `/auth/me`.
 
 ## 3. State Machine & Data Model
-WebUI view state machine (client-side read-only states):
-- `Unauthenticated` -> fetches `GET /v1/auth/methods` and `GET /auth/me` -> on `200`, transitions to `Authenticated(caller)`; on `401`, renders Federated Identity SSO login instructions / signed-challenge verification form.
-- `Authenticated(caller)` -> fetches `GET /v1/ui/products` -> selects active `product_id` -> issues read-only `POST /v1/products/{product_id}/query` (`issues`, `detail`, `events`, `trace`, `stats`) and `POST /v1/products/{product_id}/grep` with `Content-Type: application/json` and same-origin credentials.
-- `Logout` -> issues `POST /auth/logout` (same-origin cookie + `Origin`) -> returns to `Unauthenticated` and clears in-memory view state.
+Response schema for `GET /v1/ui/overview[?env=<env>]`:
+`{ "window_hours": 24, "generated_at_ns": <u64>, "env": <string|null>, "total_authorized": <u64>, "truncated": <bool>, "fleet_totals": { "authorized_products": <u64>, "attention_count": <u64>, "regressed_issues": <u64>, "open_issues": <u64>, "events_24h": <u64> }, "products": [ { "product_id", "display_name", "open_count", "regressed_count", "triaged_count", "total_issues", "events_24h", "hourly_24h": [u64; 24], "last_event_at", "latest_release_sha", "top_issue" } ] }`.
 
-Response headers invariant on all WebUI routes (`/`, `/ui`, `/assets/*`):
-- `Content-Security-Policy: default-src 'self'; script-src 'self'; style-src 'self'; object-src 'none'; frame-ancestors 'none'; base-uri 'none'`
-- `X-Content-Type-Options: nosniff`
-- `X-Frame-Options: DENY`
-- `Referrer-Policy: no-referrer`
-- `Cross-Origin-Resource-Policy: same-origin`
-- `Cache-Control: no-store`
+Client SPA states: `Unauthenticated (#login)` -> `Authenticated Overview (#overview, / or /ui)` <-> `Authenticated Product Explorer (#explorer, /ui?product=<id>[&issue=<id>])` -> `Logout / Session Change -> Unauthenticated`.
 
 ## 4. Closed Contract & Refusal Codes
-- `GET /` and `GET /ui` -> `200 OK`, `text/html; charset=utf-8` (embedded `webui/index.html`).
-- `GET /assets/app.js` -> `200 OK`, `text/javascript; charset=utf-8`.
-- `GET /assets/styles.css` -> `200 OK`, `text/css; charset=utf-8`.
-- Any unknown asset path `/assets/*` -> `404 Not Found` (`NOT_FOUND`, RFC 9457 `application/problem+json`, zero path traversal).
-- `GET /v1/ui/products` -> `200 OK` `{"products":[{"product_id":...,"display_name":...}]}` for authenticated callers; `401 Unauthorized` (`UNAUTHORIZED`) for unauthenticated callers or `tlk_` keys.
-- Cookie-authenticated request with missing `Origin` on non-safe method or mismatched `Origin` on any method -> `403 Forbidden` (`FORBIDDEN`, RFC 9457 `application/problem+json`).
-- Unlisted/malformed/missing `Host` header -> `403 Forbidden` (`FORBIDDEN`, `Connection: close`).
+- `GET /`, `GET /ui` -> `200 OK` `text/html; charset=utf-8`.
+- `GET /assets/tokens.css`, `GET /assets/styles.css` -> `200 OK` `text/css; charset=utf-8`.
+- `GET /assets/app.js` -> `200 OK` `text/javascript; charset=utf-8`.
+- Any other `/assets/*` -> `404 NOT_FOUND` (RFC 9457 `application/problem+json`).
+- `GET /v1/ui/overview`, `GET /v1/ui/products` -> `200 OK` JSON with `X-TraceLoom-Session`; `401 UNAUTHORIZED` on missing/invalid session or `X-TraceLoom-Key`; `400 INVALID_QUERY` on invalid/duplicate/unknown query params; `403 FORBIDDEN` on Host/Origin refusal; `503 OVERLOADED` on semaphore saturation, deadline expiry, or auth/store outage.
 
 ## 5. Honest Threat Model
-- **Stored XSS via hostile telemetry:** Mitigated by server-side DTO sanitization (`SPEC-001`), strict zero-inline CSP (`TL-UI-002`), and DOM text-only rendering (`TL-UI-003`).
-- **Cross-Site Request Forgery (CSRF) & Cross-Origin Data Exfiltration:** Mitigated by `SameSite` cookies, zero permissive CORS, mandatory same-origin `Origin` checks on cookie-authenticated non-safe methods and `Origin`-bearing reads (`TL-UI-005`), and strictly read-only UI design (`TL-UI-001`).
-- **DNS Rebinding & Host Header Injection:** Mitigated by explicit `Host` allowlist enforcement (`TL-UI-006`) across all HTTP routes.
-- **Cross-Product Enumeration via Product Switcher:** Mitigated by filtering `GET /v1/ui/products` strictly through dynamic per-product `authorize_project_access` (`TL-UI-007`).
+- **Stored XSS via hostile telemetry:** Mitigated by server-side sanitization (`SPEC-001`), zero-inline CSP (`TL-UI-002`), and `textContent`-only DOM + pure SVG `createElementNS` (`TL-UI-003`).
+- **Cross-tenant data leakage & existence probing in Fleet Overview:** Mitigated by authorizing active products inside the single snapshot transaction before aggregation, zero-oracle empty `200`, and propagating registry outages as `503`.
+- **Cross-tab / Principal-switch stale UI pollution:** Mitigated by `X-TraceLoom-Session` verification on every response plus monotonic `authGeneration` cancellation and cache wipe (`TL-UI-008`).
+- **Overview DoS starving ingestion/queries:** Mitigated by single-permit overview concurrency bound, O(256) heap memory cap, and 5-second `progress_handler` deadline (`TL-UI-007`).
 
 ## 6. Conformance Matrix
-| Vector Group | Requirements | Expected Verification |
+| Vector Group (`CONF-006`) | Requirements | Expected Verification |
 |---|---|---|
-| `csp_header_cases` | `TL-UI-002` | Exact CSP, `X-Frame-Options`, `Referrer-Policy`, `CORP`, `nosniff`, `no-store` headers on `/`, `/ui`, `/assets/*` |
-| `origin_cookie_cases` | `TL-UI-005` | Cookie POST without/wrong `Origin` -> `403`; cookie GET with wrong `Origin` -> `403`; cookie GET same/omitted `Origin` -> allowed; bearer API unaffected |
-| `host_allowlist_cases` | `TL-UI-006` | Allowed hosts pass; unlisted, userinfo (`@`), duplicate, missing, or malformed `Host` -> `403` |
-| `static_asset_hygiene_cases` | `TL-UI-001..003` | Zero `innerHTML`/`outerHTML`/`insertAdjacentHTML`/`eval`/CDN URLs/mutation paths in embedded `webui/` assets |
+| `csp_header_cases` (5) | `TL-UI-002` | Exact CSP & hardening headers on `/`, `/ui`, `/assets/tokens.css`, `/assets/styles.css`, `/assets/app.js` |
+| `origin_cookie_cases` (8) | `TL-UI-005` | Cookie POST/GET Origin enforcement vs Bearer pass-through |
+| `host_allowlist_cases` (7) | `TL-UI-006` | Loopback & explicit Host allowlist enforcement |
+| `static_asset_hygiene_cases` (5) | `TL-UI-001..004` | Zero `innerHTML`/`eval`/CDN/`<form`/inline styles/`sessionStorage`/mutation paths; narrow theme-only `localStorage` check |
