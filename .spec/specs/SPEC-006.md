@@ -1,6 +1,6 @@
-<!-- spec-sync: key=SPEC-006 type=spec state=accepted rev_no=4 rev_id=rev_dzkjtsvijt2k6yt3bz6wcu5efe -->
+<!-- spec-sync: key=SPEC-006 type=spec state=accepted rev_no=5 rev_id=rev_sveuamwquo3ji25mk4krseg3dm -->
 
-> **Key:** `SPEC-006` · **Type:** `spec` · **State:** `accepted` · **Support:** `supported` · **Revision:** `r4` (`rev_dzkjtsvijt2k6yt3bz6wcu5efe`)
+> **Key:** `SPEC-006` · **Type:** `spec` · **State:** `accepted` · **Support:** `supported` · **Revision:** `r5` (`rev_sveuamwquo3ji25mk4krseg3dm`)
 > **Grounded On:** [AXIOM-001](./AXIOM-001.md)
 > **Supports:** [CONF-006](./CONF-006.md)
 
@@ -12,7 +12,7 @@ This specification defines the security perimeter, browser cookie and CSRF/Origi
 ### In Scope
 - Serving self-hosted, zero-CDN static HTML, CSS (including compiled W3C DTCG OKLCH `tokens.css`), SVG favicon, and ECMAScript module assets embedded directly in `traceloom-server` under `/`, `/ui`, `/assets/tokens.css`, `/assets/styles.css`, `/assets/app.js`, and `/assets/favicon.svg`.
 - Strictly read-only Fleet Projects Overview Board (default authenticated landing at `/` and `/ui` when `?product=` is absent) and Tier-3 Product Issue Explorer (`/ui?product=<id>[&issue=<id>]`), with persistent `Dark | Light | HC` theme switching, `Cards | Compact Table` density toggle, severity pills, urgency/volume/name sort, environment filter, literal search, pure-SVG 24h sparklines and correlated trace waterfalls (explicitly labeling partial duration when trace span queries truncate at 50 spans), and canonical version-checked `traceloom m --product <id> '...(issue_id="...", expected_version=N)'` CLI hints.
-- Single-snapshot, deadline-bounded, multi-tenant `GET /v1/ui/overview[?env=<env>]` and `GET /v1/ui/products` endpoints returning ONLY active products where the caller holds `issues.read`.
+- Single-snapshot, 1-permit, 5-second deadline-bounded multi-tenant `GET /v1/ui/overview[?env=<env>]` and single-revision-authorized `GET /v1/ui/products` endpoints returning ONLY active canonical products where the caller holds `issues.read`.
 - Strict HTTP response hardening (including early framing refusals), explicit `Host` allowlist, request-target scheme/authority checks, same-origin cookie `Origin` checks, and response session-ID binding (`X-TraceLoom-Session`) to prevent cross-principal stale UI state.
 
 ### Non-Goals
@@ -30,7 +30,7 @@ The key words "MUST", "MUST NOT", "REQUIRED", "SHALL", "SHALL NOT", "SHOULD", "S
 - **TL-UI-006 (Explicit Host Allowlist & Request-Target Validation):** Every inbound request MUST validate `Host` against the configured allowlist (loopback default on loopback bind; explicit `--allowed-hosts` required on non-loopback). Missing, duplicate, malformed, userinfo-bearing (`@`), or unlisted `Host`, as well as absolute-form request-targets whose scheme differs from the expected listener scheme or whose authority differs from `Host`, MUST fail with `403 FORBIDDEN` and `Connection: close`.
 - **TL-UI-007 (Overview Multi-Tenant Isolation, Single Snapshot & Bounded Work):**
   1. `GET /v1/ui/overview` MUST reject `X-TraceLoom-Key` (`401`), require `AuthenticatedCaller` (`401`/`503`), and reject unknown, duplicate, empty, or invalid query parameters (`400 INVALID_QUERY`; only optional validated `env` is accepted).
-  2. Overview execution MUST be gated by a dedicated 1-permit overview semaphore (held until background worker exit; `503 OVERLOADED` when busy), resolve the caller's `issues.read` capability snapshot once under the shared 5-second deadline BEFORE entering SQLite (avoiding per-product registry lock contention inside the transaction), perform deadline-aware non-blocking reader checkout across both pooled readers, and run ONE `BEGIN DEFERRED` SQLite reader transaction with an installed `rusqlite` `progress_handler` enforcing the 5-second deadline (`503 OVERLOADED` on interruption or timeout).
+  2. Overview execution MUST be gated by a dedicated 1-permit overview semaphore (held until background worker exit; `503 OVERLOADED` when busy), acquire ONE consistent role-preset revision asynchronously under the shared 5-second deadline BEFORE entering SQLite (cancelling cleanly on timeout so the sole permit is immediately reclaimed and evaluating non-canonical project IDs out without error), perform deadline-aware non-blocking reader checkout across both pooled readers, and run ONE `BEGIN DEFERRED` SQLite reader transaction with an installed `rusqlite` `progress_handler` enforcing the 5-second deadline (`503 OVERLOADED` on interruption or timeout).
   3. Inside the single transaction, active non-archived products authorized for `issues.read` (`AuthorizedProductScope`) are aggregated via O(1)-memory streaming passes with strict ASCII-decimal `u64` timestamp parsing (`window_start_ns <= ts_ns <= now_ns` into 24 hourly buckets `0..=23`, `events_24h == sum(hourly_24h)`, `last_event_at` = max valid `ts_ns <= now_ns` as RFC 3339 UTC, `top_issue` = highest `last_seq` among `regressed` else `open` else `null`), accumulated into exact `fleet_totals`, and ranked by `(regressed_count DESC, open_count DESC, last_event_at_ns DESC NULLS LAST, product_id ASC)` inside a bounded top-256 heap BEFORE returning `total_authorized` and `truncated`.
   4. Zero authorized products MUST return `200 OK` with `products: []`, `total_authorized: 0`, `truncated: false` (zero existence oracle).
 - **TL-UI-008 (Session-Change & Principal-Switch Isolation):** Authenticated UI/read endpoints MUST emit non-secret `X-TraceLoom-Session: <session_id>`. The browser SPA MUST track a monotonic `authGeneration` and `activeSessionId`; on logout, `401` for the active generation, or any response whose `X-TraceLoom-Session` differs from `activeSessionId`, the SPA MUST increment `authGeneration`, abort all in-flight controllers, wipe all cached state and DOM, ignore stale completions/errors from prior generations, and re-authenticate via `/auth/me`.
@@ -70,7 +70,8 @@ Normative `GET /v1/ui/overview[?env=<env>]` response fixture (this canonical Sta
         "error_type": "CheckoutPanicError",
         "service": "orders-api",
         "env": "prod",
-        "occurrence_count": 12
+        "occurrence_count": 12,
+        "last_release_sha": "434fb2683eda8f96dccd3169da13be55215977d1"
       }
     }
   ]

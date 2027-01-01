@@ -1,6 +1,6 @@
 <!-- spec-sync: key=CONF-006 type=conformance state=accepted rev_no=3 rev_id=rev_z6ufq54mbsmluyctxzdn4kjo2i -->
 
-> **Key:** `CONF-006` · **Type:** `conformance` · **State:** `accepted` · **Support:** `supported` · **Revision:** `r3` (`rev_z6ufq54mbsmluyctxzdn4kjo2i`)
+> **Key:** `CONF-006` · **Type:** `conformance` · **State:** `accepted` · **Support:** `unsupported` · **Revision:** `r3` (`rev_z6ufq54mbsmluyctxzdn4kjo2i`)
 > **Grounded On:** [SPEC-006](./SPEC-006.md)
 
 # CONF-006: WebUI Read-Only CSP, Overview Board, Origin/Host & DOM Hygiene Conformance Suite
