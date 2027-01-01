@@ -1057,10 +1057,29 @@ async fn stored_fingerprints_match_conformance_vectors() -> Test {
         }
         let p = Product::from_verified_rbac(product_id)?;
         let scope = key(&store, &p, env).await?;
+        let mut frames = case["frames"].clone();
+        if let (Some(prefixes), Some(items)) = (
+            vectors.get("path_prefixes").and_then(serde_json::Value::as_object),
+            frames.as_array_mut(),
+        ) {
+            for item in items {
+                if let Some(path) = item.get("path").and_then(serde_json::Value::as_str) {
+                    let mut expanded = path.to_owned();
+                    for (token, parts) in prefixes {
+                        let mut value = String::new();
+                        for part in parts.as_array().ok_or("parts")? {
+                            value.push_str(part.as_str().ok_or("part")?);
+                        }
+                        expanded = expanded.replace(token, &value);
+                    }
+                    item["path"] = json!(expanded);
+                }
+            }
+        }
         let raw = serde_json::to_vec(&json!({
             "schema": "traceloom-envelope/v1", "event_id": case["id"], "timestamp_ns": 1,
             "service": case["service"], "level": "error", "error_type": case["error_type"],
-            "message": case["message"], "frames": case["frames"], "fingerprint_hint": case["fingerprint_hint"]
+            "message": case["message"], "frames": frames, "fingerprint_hint": case["fingerprint_hint"]
         }))?;
         let envelope = SanitizedEnvelope::parse_and_sanitize(&raw)?;
         let receipt = store

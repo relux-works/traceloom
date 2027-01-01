@@ -2,6 +2,10 @@
   "schema_version": 1,
   "suite_id": "CONF-002",
   "spec_ref": "SPEC-002",
+  "path_prefixes": {
+    "{{MAC_HOME}}": ["/", "Users", "/"],
+    "{{LINUX_HOME}}": ["/", "home", "/"]
+  },
   "fingerprint_cases": [
     {
       "id": "fp001-top3-in-app-frames-canonical-sha256",
@@ -21,14 +25,14 @@
         {
           "module": "orders::repo",
           "function": "orders::repo::load::h0123456789abcdef",
-          "path": "\u002fUsers\u002falice/src/orders/src/repo.rs:142:9",
+          "path": "{{MAC_HOME}}alice/src/orders/src/repo.rs:142:9",
           "line": 142,
           "in_app": true
         },
         {
           "module": "orders::svc",
           "function": "orders::svc::create::{{closure}}#3",
-          "path": "\u002fhome\u002fdeploy/orders/src/svc.rs:55",
+          "path": "{{LINUX_HOME}}deploy/orders/src/svc.rs:55",
           "line": 55,
           "in_app": true
         },

@@ -2,6 +2,11 @@
   "schema_version": 1,
   "suite_id": "CONF-001",
   "spec_ref": "SPEC-001",
+  "path_prefixes": {
+    "{{MAC_HOME}}": ["/", "Users", "/"],
+    "{{LINUX_HOME}}": ["/", "home", "/"],
+    "{{WIN_HOME_JSON}}": ["C:\\\\", "Users", "\\\\"]
+  },
   "envelope_cases": [
     {
       "id": "env001-valid-minimal",
@@ -17,7 +22,7 @@
     },
     {
       "id": "env002-scrubs-tlk-home-bidi-ansi-email-userinfo",
-      "raw_json": "{\"schema\": \"traceloom-envelope/v1\", \"event_id\": \"evt-002\", \"timestamp_ns\": 1798761600000000000, \"service\": \"billing\\u202esvc\\u001b[31m\", \"level\": \"error\", \"error_type\": \"Auth\\nFail\\u2066Error\", \"message\": \"key=tlk_0123456789abcdef.AQIDBAUGBwgJCgsMDQ4PEBESExQVFhcYGRobHB0eHyA file=\u002fUsers\u002fjane/work/app/src/main.rs:42 home=\u002fhome\u002fbob/svc/lib.rs win=C:\\\\\u0055sers\\\\carol\\\\proj\\\\app.rs tok=Bearer shorttok mail=ops@example.test. url=https://u:p@db.example.test/x \\u001b[31mRED\\u001b[0m \\u202ebidi\\u202c\", \"frames\": [{\"module\": \"app::auth\", \"function\": \"check\\u001b[31m_token\", \"path\": \"\u002fUsers\u002fjane/work/app/src/auth.rs\", \"line\": 88, \"col\": 12, \"in_app\": true}], \"tags\": {\"owner\": \"help@example.test\", \"env_note\": \"line1\\nline2\"}}",
+      "raw_json": "{\"schema\": \"traceloom-envelope/v1\", \"event_id\": \"evt-002\", \"timestamp_ns\": 1798761600000000000, \"service\": \"billing\\u202esvc\\u001b[31m\", \"level\": \"error\", \"error_type\": \"Auth\\nFail\\u2066Error\", \"message\": \"key=tlk_0123456789abcdef.AQIDBAUGBwgJCgsMDQ4PEBESExQVFhcYGRobHB0eHyA file={{MAC_HOME}}jane/work/app/src/main.rs:42 home={{LINUX_HOME}}bob/svc/lib.rs win={{WIN_HOME_JSON}}carol\\\\proj\\\\app.rs tok=Bearer shorttok mail=ops@example.test. url=https://u:p@db.example.test/x \\u001b[31mRED\\u001b[0m \\u202ebidi\\u202c\", \"frames\": [{\"module\": \"app::auth\", \"function\": \"check\\u001b[31m_token\", \"path\": \"{{MAC_HOME}}jane/work/app/src/auth.rs\", \"line\": 88, \"col\": 12, \"in_app\": true}], \"tags\": {\"owner\": \"help@example.test\", \"env_note\": \"line1\\nline2\"}}",
       "expect_ok": true,
       "expected": {
         "service": "billingsvc",

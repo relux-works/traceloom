@@ -121,12 +121,39 @@ fn projection(case: &Value, stored: &Value) -> TestResult {
     Ok(())
 }
 
+fn expand_prefixes(suite: &Value, input: &str) -> TestResult<String> {
+    let mut expanded = input.to_owned();
+    if let Some(map) = suite.get("path_prefixes").and_then(Value::as_object) {
+        for (token, parts) in map {
+            let mut value = String::new();
+            for part in parts.as_array().ok_or("path_prefixes parts must be array")? {
+                value.push_str(part.as_str().ok_or("path_prefixes part must be string")?);
+            }
+            expanded = expanded.replace(token, &value);
+        }
+    }
+    Ok(expanded)
+}
+
+fn expand_frames(suite: &Value, frames: &Value) -> TestResult<Value> {
+    let mut cloned = frames.clone();
+    if let Some(items) = cloned.as_array_mut() {
+        for item in items {
+            if let Some(path) = item.get("path").and_then(Value::as_str) {
+                item["path"] = json!(expand_prefixes(suite, path)?);
+            }
+        }
+    }
+    Ok(cloned)
+}
+
 #[test]
 fn conf_001_ingest() -> TestResult {
     let suite: Value = serde_json::from_str(INGEST)?;
     for (group, count) in [("envelope_cases", 18), ("span_cases", 6)] {
         for case in cases(&suite, group, count)? {
-            let raw = field(case, "raw_json")?.as_bytes();
+            let expanded = expand_prefixes(&suite, field(case, "raw_json")?)?;
+            let raw = expanded.as_bytes();
             let parsed = if group == "envelope_cases" {
                 SanitizedEnvelope::parse_and_sanitize(raw).map(serde_json::to_value)
             } else {
@@ -158,6 +185,7 @@ fn conf_001_ingest() -> TestResult {
 fn conf_002_fingerprints() -> TestResult {
     let suite: Value = serde_json::from_str(GROUPING)?;
     for case in cases(&suite, "fingerprint_cases", 8)? {
+        let frames = expand_frames(&suite, &case["frames"])?;
         let raw = serde_json::to_vec(&json!({
             "schema": "traceloom-envelope/v1",
             "event_id": case["id"],
@@ -166,7 +194,7 @@ fn conf_002_fingerprints() -> TestResult {
             "level": "error",
             "error_type": case["error_type"],
             "message": case["message"],
-            "frames": case["frames"],
+            "frames": frames,
             "fingerprint_hint": case["fingerprint_hint"],
         }))?;
         let event = SanitizedEnvelope::parse_and_sanitize(&raw)?;
