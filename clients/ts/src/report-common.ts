@@ -1,4 +1,4 @@
-import { exceedsKeyLimit, isSensitiveKey, REDACTED_MARKER, REDACTED_OVERSIZED, scrubString } from "./redact.js";
+import { isSensitiveKey, REDACTED_MARKER, scrubString } from "./redact.js";
 import { CLIENT_RELEASE_SHA, CLIENT_SERVICE } from "./retry.js";
 import type { ClientStats, TraceLoomClient } from "./retry.js";
 import { SPANS_SCHEMA } from "./wire.js";
@@ -92,10 +92,9 @@ function copyBoundedLabels(input: Readonly<Record<string, string>>, maxEntries: 
   }
   const labels: Record<string, string> = Object.create(null);
   for (const raw of keys) {
-    const oversized = exceedsKeyLimit(raw);
-    const key = oversized ? REDACTED_OVERSIZED : scrubString(raw, 256, true);
+    const key = scrubString(raw, 256, true);
     if (!key || Object.hasOwn(labels, key)) return null;
-    if (oversized || isSensitiveKey(raw) || (key !== raw && isSensitiveKey(key))) {
+    if (isSensitiveKey(raw) || (key !== raw && isSensitiveKey(key))) {
       labels[key] = REDACTED_MARKER;
       continue;
     }

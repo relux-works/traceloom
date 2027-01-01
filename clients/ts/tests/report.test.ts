@@ -7,8 +7,8 @@ import { test } from "node:test";
 import type { TestContext } from "node:test";
 import { createBrowserRelayReporter, isTraceLoomRequest } from "../src/browser.js";
 import {
-  createTraceLoomClient, createTraceLoomReporter, ENVELOPE_SCHEMA, isSensitiveKey, REDACTED_MARKER, SPANS_SCHEMA,
-  tokenizeKey,
+  createTraceLoomClient, createTraceLoomReporter, ENVELOPE_SCHEMA, isSensitiveKey, isSensitiveKeyWithExtras,
+  REDACTED_MARKER, SPANS_SCHEMA, tokenizeKey,
 } from "../src/index.js";
 import type { Envelope, SpanBatch } from "../src/index.js";
 import {
@@ -332,10 +332,20 @@ test("CONF-003 k001..k010 classify whole words, acronym and digit boundaries, an
   ];
   for (const [raw, tokens, sensitive, extra] of cases) {
     assert.deepEqual(tokenizeKey(raw), tokens);
-    assert.equal(isSensitiveKey(raw, extra), sensitive, raw);
+    assert.equal(extra ? isSensitiveKeyWithExtras(raw, extra) : isSensitiveKey(raw), sensitive, raw);
   }
   assert.equal(isSensitiveKey("custom-Tenant-Code"), false);
-  assert.equal(isSensitiveKey("httpStatus"), false);
+  assert.equal(isSensitiveKeyWithExtras("custom-Tenant-Code", ["other"]), false);
+  assert.equal(isSensitiveKeyWithExtras("dbpassword", []), true);
+  // @ts-expect-error JavaScript callers may pass a non-array.
+  assert.equal(isSensitiveKeyWithExtras("status", 1), false);
+});
+
+test("isSensitiveKey is a unary filter callback", () => {
+  assert.equal(isSensitiveKey.length, 1);
+  assert.deepEqual(["status", "password"].filter(isSensitiveKey), ["password"]);
+  assert.deepEqual(["status", "password", "dbpassword", "shipping", "user_pin"].filter(isSensitiveKey),
+    ["password", "dbpassword", "user_pin"]);
 });
 
 test("TraceLoom exact keys and embedded compounds extend CONF-003", () => {
@@ -349,10 +359,33 @@ test("TraceLoom exact keys and embedded compounds extend CONF-003", () => {
   assert.equal(isSensitiveKey("é".repeat(32768) + "a"), true);
 });
 
-const safeLabels = { region: "west", shipping: "ground", spinner: "idle" };
-const sensitiveKeys = ["OBS_KEY", "token", "user_pin", "pass\u200bword", "email.person@example.test", "a".repeat(65537)];
+const safeLabels = {
+  status: "ok", HTTPStatus: "200", httpStatus: "200", shipping: "ground", spinner: "idle",
+  region: "west", env: "test", service: "api",
+};
+// Use separate maps for keys that collide after scrubbing.
+const sensitiveLabelCases: [raw: string, wireKey?: string][] = [
+  ["OBS_KEY"], ["token"], ["password"], ["dbpassword"], ["x-authtoken"], ["form[password]"], ["api#key"],
+  ["my_secret_val"], ["userEmailAddr"], ["clientPhoneNum"], ["userPassword"], ["xAPIKey"], ["oauth2Token"],
+  ["user_pin"], ["email.person@example.test", "[REDACTED]"], ["email:person@example.test", "email:[REDACTED]"],
+  ["pass\u200bword", "password"], ["form[pass\u200bword]", "form[password]"], ["pass\u200bphrase", "passphrase"],
+  ["a".repeat(65537), "[REDACTED_OVERSIZED]"], ["é".repeat(32768) + "a", "[REDACTED_OVERSIZED]"],
+];
 
-function sensitiveLabels(keys = sensitiveKeys, safe: Record<string, string> = safeLabels) {
+test("legacy folded keys and CONF-003 both classify sensitive labels", () => {
+  for (const [raw] of sensitiveLabelCases) assert.equal(isSensitiveKey(raw), true, raw.slice(0, 64));
+  for (const raw of Object.keys(safeLabels)) assert.equal(isSensitiveKey(raw), false, raw);
+  for (const part of ["password", "passwd", "passphrase", "secret", "token", "apikey", "authorization", "cookie",
+    "privatekey", "signingkey", "encryptionkey", "masterkey", "credential", "ingestkey", "traceloomkey",
+    "sessionid", "creditcard", "cardnumber", "email", "phone"]) {
+    assert.equal(isSensitiveKey("prefix" + part + "suffix"), true, part);
+  }
+  for (const exact of ["obskey", "obskeyfile", "pwd", "auth", "bearer", "session", "ssn", "cvv", "cvc", "pin", "iban"]) {
+    assert.equal(isSensitiveKey("[" + exact + "]"), true, exact);
+  }
+});
+
+function sensitiveLabels(keys: string[], safe: Record<string, string> = safeLabels) {
   let reads = 0;
   const labels: Record<string, string> = { ...safe };
   for (const key of keys) {
@@ -363,48 +396,55 @@ function sensitiveLabels(keys = sensitiveKeys, safe: Record<string, string> = sa
   return { labels, get reads() { return reads; } };
 }
 
-const redactedLabels = {
-  ...safeLabels, OBS_KEY: "[REDACTED]", token: "[REDACTED]", user_pin: "[REDACTED]", password: "[REDACTED]",
-  "[REDACTED]": "[REDACTED]", "[REDACTED_OVERSIZED]": "[REDACTED]",
-};
+function redactionCases() {
+  // The last key becomes a sensitive word only after the format control is removed.
+  const cases: typeof sensitiveLabelCases = [...sensitiveLabelCases, ["user_p\u200bin", "user_pin"]];
+  return cases.map(([raw, wireKey = raw]) => ({
+    input: sensitiveLabels([raw]), expected: { ...safeLabels, [wireKey]: "[REDACTED]" },
+  }));
+}
 
 for (const target of ["node", "browser"] as const) {
-  test(target + " tryError redacts CONF-003 k007, o016 and obfuscated tags without getter reads", async () => {
+  test(target + " tryError redacts legacy and CONF-003 tags without getter reads", async () => {
     const { reporter, bodies } = recordingReporter<Envelope>(target);
-    const tags = sensitiveLabels();
-    assert.equal(reporter.tryError({ ...event, tags: tags.labels }), true);
+    const cases = redactionCases();
+    for (const { input } of cases) assert.equal(reporter.tryError({ ...event, tags: input.labels }), true);
     assert.equal(await reporter.shutdown(1000), true);
-    assert.equal(tags.reads, 0);
-    assert.deepEqual(bodies.map(b => b.tags), [{ ...redactedLabels, request_id: event.request_id }]);
+    for (const { input } of cases) assert.equal(input.reads, 0);
+    assert.deepEqual(bodies.map(b => b.tags), cases.map(c => ({ ...c.expected, request_id: event.request_id })));
   });
 
-  test(target + " trySpans redacts CONF-003 k007, o016 and obfuscated attributes without getter reads", async () => {
+  test(target + " trySpans redacts legacy and CONF-003 attributes without getter reads", async () => {
     const { reporter, bodies } = recordingReporter<SpanBatch>(target);
-    const attributes = sensitiveLabels();
-    assert.equal(reporter.trySpans([{ ...span, attributes: attributes.labels }]), true);
+    const cases = redactionCases();
+    assert.equal(reporter.trySpans(cases.map(c => ({ ...span, attributes: c.input.labels }))), true);
     assert.equal(await reporter.shutdown(1000), true);
-    assert.equal(attributes.reads, 0);
-    assert.deepEqual(bodies.map(b => b.spans.map(s => s.attributes)), [[redactedLabels]]);
+    for (const { input } of cases) assert.equal(input.reads, 0);
+    assert.deepEqual(bodies.map(b => b.spans.map(s => s.attributes)), [cases.map(c => c.expected)]);
   });
 }
 
-test("native captureEnvelope redacts CONF-003 k007, o016 and obfuscated tags without getter reads", async () => {
+test("native captureEnvelope redacts legacy and CONF-003 tags and debug_meta without getter reads", async () => {
   const { reporter, bodies } = recordingReporter<Envelope>();
-  const tags = sensitiveLabels();
-  const debug = sensitiveLabels(["password", "user_pin", "pass\u200bphrase"]);
-  assert.equal(reporter.client.captureEnvelope({
-    error_type: event.code, message: event.message, tags: tags.labels, debug_meta: debug.labels,
-  }), true);
+  const cases = redactionCases();
+  const debugCases = cases.filter(c => !Object.hasOwn(c.expected, "[REDACTED_OVERSIZED]"));
+  for (const { input } of cases) {
+    assert.equal(reporter.client.captureEnvelope({
+      error_type: event.code, message: event.message, tags: input.labels,
+    }), true);
+  }
+  for (const { input } of debugCases) {
+    assert.equal(reporter.client.captureEnvelope({
+      error_type: event.code, message: event.message, debug_meta: input.labels,
+    }), true);
+  }
   assert.equal(await reporter.shutdown(1000), true);
-  assert.equal(tags.reads, 0);
-  assert.equal(debug.reads, 0);
-  assert.deepEqual(bodies.map(b => b.tags), [redactedLabels]);
-  assert.deepEqual(bodies[0].debug_meta, {
-    ...safeLabels, password: "[REDACTED]", user_pin: "[REDACTED]", passphrase: "[REDACTED]",
-  });
+  for (const { input } of cases) assert.equal(input.reads, 0);
+  assert.deepEqual(bodies.slice(0, cases.length).map(b => b.tags), cases.map(c => c.expected));
+  assert.deepEqual(bodies.slice(cases.length).map(b => b.debug_meta), debugCases.map(c => c.expected));
 });
 
-test("oversized UTF-8 keys cost only the marker and remain invalid in debug metadata", async () => {
+test("oversized UTF-8 keys cost only the marker in tags and remain refused in debug metadata", async () => {
   const { reporter, bodies } = recordingReporter<Envelope>();
   const tags = sensitiveLabels(["é".repeat(32768) + "a"], {});
   // Leave exactly enough of the envelope's input text budget for the marker.
@@ -426,7 +466,19 @@ test("empty or colliding sanitized keys decline admission without getter reads",
     const tags = sensitiveLabels(keys);
     assert.equal(reporter.tryError({ ...event, tags: tags.labels }), false);
     assert.equal(reporter.client.captureEnvelope({ error_type: event.code, message: "", tags: tags.labels }), false);
+    assert.equal(reporter.client.captureEnvelope({ error_type: event.code, message: "", debug_meta: tags.labels }), false);
     assert.equal(tags.reads, 0);
+  }
+  assert.equal(await reporter.shutdown(1000), true);
+  assert.deepEqual(bodies, []);
+});
+
+test("debug metadata monotonically refuses keys over 4096 bytes without getter reads", async () => {
+  const { reporter, bodies } = recordingReporter<Envelope>();
+  for (const length of [4096, 4097, 65536, 65537]) {
+    const debug = sensitiveLabels(["password".padEnd(length, "a")], {});
+    assert.equal(reporter.client.captureEnvelope({ error_type: event.code, message: "", debug_meta: debug.labels }), false);
+    assert.equal(debug.reads, 0);
   }
   assert.equal(await reporter.shutdown(1000), true);
   assert.deepEqual(bodies, []);
@@ -518,6 +570,10 @@ test("browser reporter refuses unsafe destinations and credentials before creati
     { relayUrl: "/relay?OBS_KEY_FILE=unused" }, { relayUrl: "/relay?api%4Bey=unused" },
     { relayUrl: "/relay/" + structured.replace("_", "%5F") },
   ];
+  for (const name of ["dbpassword", "x-authtoken", "form[password]", "api#key", "user_pin"]) {
+    const fields = { [name]: "unused" };
+    forbidden.push(fields, { headers: fields });
+  }
   for (const extra of forbidden) {
     assert.throws(() => browserFactory({ origin, fetch: accept, ...extra }), {
       name: "TypeError", message: "Ingest credentials are forbidden in browser relay configuration",
@@ -531,6 +587,22 @@ test("browser reporter refuses unsafe destinations and credentials before creati
   assert.throws(() => browserFactory(new Options()), /credentials are forbidden/);
   const hidden = Object.defineProperty({ origin, fetch: accept }, "OBS_KEY", { value: undefined });
   assert.throws(() => browserFactory(hidden), /credentials are forbidden/);
+});
+
+test("browser relay forwards both CSRF token headers", async () => {
+  const sent: Headers[] = [];
+  const reporter = createBrowserRelayReporter({
+    origin, headers: { "x-csrf-token": "app-csrf", "X-XSRF-Token": "app-xsrf" },
+    fetch: (input, init) => {
+      sent.push(new Headers(init?.headers));
+      return accept(input, init);
+    },
+  });
+  assert.equal(reporter.tryError(event), true);
+  assert.equal(await reporter.shutdown(1000), true);
+  assert.equal(sent.length, 1);
+  assert.equal(sent[0].get("x-csrf-token"), "app-csrf");
+  assert.equal(sent[0].get("X-XSRF-Token"), "app-xsrf");
 });
 
 test("without async context the browser reporter requires an explicit fetch", async t => {

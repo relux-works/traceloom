@@ -45,12 +45,23 @@ export function tokenizeKey(key: string) {
   return tokens;
 }
 
-export function isSensitiveKey(key: string, extraSensitiveKeys: readonly string[] = []): boolean {
+export function isSensitiveKey(key: string): boolean {
   if (exceedsKeyLimit(key)) return true;
+  // Legacy TraceLoom matching also covers embedded words and arbitrary punctuation.
+  const folded = key.toLowerCase().replace(/[^a-z0-9]/g, "");
+  const legacySensitive =
+    /password|passwd|passphrase|secret|token|apikey|authorization|cookie|privatekey|signingkey|encryptionkey|masterkey|credential|ingestkey|traceloomkey|sessionid|creditcard|cardnumber|email|phone/.test(folded)
+    || /^(?:obskey(?:file)?|pwd|auth|bearer|session|ssn|cvv|cvc|pin|iban)$/.test(folded);
   const tokens = tokenizeKey(key), compact = tokens.join("");
-  return EXACT_SENSITIVE_KEYS.has(compact) || tokens.some(t => SENSITIVE_WORDS.has(t))
-    || SENSITIVE_COMPOUNDS.some(part => compact.includes(part))
-    || extraSensitiveKeys.some(k => !exceedsKeyLimit(k) && tokenizeKey(k).join("") === compact);
+  return legacySensitive || EXACT_SENSITIVE_KEYS.has(compact) || tokens.some(t => SENSITIVE_WORDS.has(t))
+    || SENSITIVE_COMPOUNDS.some(part => compact.includes(part));
+}
+
+export function isSensitiveKeyWithExtras(key: string, extraSensitiveKeys: readonly string[]): boolean {
+  if (isSensitiveKey(key)) return true;
+  if (!Array.isArray(extraSensitiveKeys) || !extraSensitiveKeys.length) return false;
+  const compact = tokenizeKey(key).join("");
+  return extraSensitiveKeys.some(k => typeof k === "string" && !exceedsKeyLimit(k) && tokenizeKey(k).join("") === compact);
 }
 
 /** Drop terminal/format controls before matching, then truncate only scrubbed UTF-8. */
