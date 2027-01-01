@@ -1,0 +1,908 @@
+use crate::{Counters, DbResult, Readers, Store, StoreConfig, reader, schema, types::*};
+use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
+use std::{
+    collections::VecDeque,
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicUsize, Ordering::Relaxed},
+    },
+    thread,
+    time::{Duration, Instant},
+};
+use tokio::sync::{mpsc, oneshot, watch};
+use traceloom_core::{
+    AuthorizedIngestScope, AuthorizedProductScope,
+    CoreError::{self, *},
+    SanitizedEnvelope, SanitizedSpanBatch,
+    fingerprint::compute_fingerprint_v1,
+    fsm::{self, EventIngestOutcome},
+    keys::generate_ingest_key,
+    query::MutationCmd,
+    sanitize::sanitize_text,
+    scope::{validate_env, validate_product_id},
+};
+
+struct Reservation(Arc<AtomicUsize>, usize);
+
+impl Drop for Reservation {
+    fn drop(&mut self) {
+        self.0.fetch_sub(self.1, Relaxed);
+    }
+}
+
+#[derive(PartialEq, Eq, Clone, Copy)]
+enum Kind {
+    Ingest,
+    Admin,
+    Maintenance,
+}
+
+type Status = Result<(), CoreError>;
+type Reply = Box<dyn FnOnce(Status) + Send>;
+type Work = Box<dyn FnOnce(DbResult<&mut Write<'_>>) -> (Outcome, Reply) + Send>;
+
+enum Outcome {
+    Applied,
+    Refused(CoreError),
+    Abort(CoreError),
+}
+
+struct Command {
+    kind: Kind,
+    work: Work,
+    _charge: Reservation,
+}
+
+#[derive(Clone)]
+pub(crate) struct Writer {
+    sender: Arc<Mutex<Option<mpsc::Sender<Command>>>>,
+    queued_bytes: Arc<AtomicUsize>,
+    cap: usize,
+    counters: Arc<Counters>,
+    thread: thread::Thread,
+    stopped: watch::Receiver<Option<Status>>,
+}
+
+impl Writer {
+    async fn submit<T: Send + 'static>(
+        &self,
+        kind: Kind,
+        bytes: usize,
+        op: impl FnOnce(&mut Write<'_>) -> DbResult<T> + Send + 'static,
+    ) -> Result<T, CoreError> {
+        let (send, recv) = oneshot::channel();
+        let counters = self.counters.clone();
+        let work: Work = Box::new(move |ctx| {
+            let (outcome, result) = match ctx.and_then(op) {
+                Ok(value) => (Outcome::Applied, Ok(value)),
+                Err(crate::Fault::Domain(e)) => (Outcome::Refused(e), Err(e)),
+                Err(fault) => {
+                    let e = counters.error(fault);
+                    (Outcome::Abort(e), Err(e))
+                }
+            };
+            let reply: Reply = Box::new(move |status| {
+                let _ = send.send(status.and(result));
+            });
+            (outcome, reply)
+        });
+        {
+            let lock = self.sender.lock().map_err(|_| Overloaded)?;
+            let tx = lock.as_ref().ok_or(Overloaded)?;
+            let permit = tx.try_reserve().map_err(|_| Overloaded)?;
+            let bytes = bytes.max(1);
+            self.queued_bytes
+                .fetch_update(Relaxed, Relaxed, |n| {
+                    n.checked_add(bytes).filter(|&sum| sum <= self.cap)
+                })
+                .map_err(|_| Overloaded)?;
+            let depth = tx.max_capacity() - tx.capacity();
+            self.counters
+                .queue_depth_max
+                .fetch_max(depth as u64, Relaxed);
+            permit.send(Command {
+                kind,
+                work,
+                _charge: Reservation(self.queued_bytes.clone(), bytes),
+            });
+            self.thread.unpark();
+        }
+        recv.await.map_err(|_| Overloaded)?
+    }
+
+    pub async fn maintenance(&self) -> Status {
+        self.submit(Kind::Maintenance, 1, |_| Ok(())).await
+    }
+
+    pub async fn shutdown(&self) -> Status {
+        drop(self.sender.lock().map_err(|_| Overloaded)?.take());
+        self.thread.unpark();
+        let mut closed = self.stopped.clone();
+        let result = *closed
+            .wait_for(Option::is_some)
+            .await
+            .map_err(|_| Overloaded)?;
+        result.ok_or(Overloaded)?
+    }
+}
+
+pub fn start(
+    mut db: Connection,
+    config: StoreConfig,
+    readers: Readers,
+    counters: Arc<Counters>,
+) -> Result<Writer, CoreError> {
+    counters.sizes(&db).map_err(|e| counters.error(e.into()))?;
+    let (tx, mut rx) = mpsc::channel(config.max_queue_items);
+    let (stop, stopped) = watch::channel(None);
+    let cap = config.max_queue_bytes;
+    let stats = counters.clone();
+    let handle = thread::Builder::new()
+        .name("traceloom-sqlite-writer".into())
+        .spawn(move || {
+            run(&mut db, &config, &stats, &mut rx);
+            let result = readers
+                .write()
+                .map_err(|_| Overloaded)
+                .and_then(|mut pool| {
+                    drop(pool.take());
+                    maintain(&db, &config, &stats).map_err(|e| stats.error(e))
+                });
+            drop(db);
+            let _ = stop.send(Some(result));
+        })
+        .map_err(|_| Overloaded)?;
+    Ok(Writer {
+        sender: Arc::new(Mutex::new(Some(tx))),
+        queued_bytes: Arc::default(),
+        cap,
+        counters,
+        thread: handle.thread().clone(),
+        stopped,
+    })
+}
+
+fn drain(rx: &mut mpsc::Receiver<Command>, first: Command, c: &StoreConfig) -> VecDeque<Command> {
+    let deadline = Instant::now() + Duration::from_micros(c.microbatch_wait_us);
+    let ingest = first.kind == Kind::Ingest;
+    let mut batch = VecDeque::from([first]);
+    while batch.len() < c.max_batch_items {
+        if let Ok(cmd) = rx.try_recv() {
+            batch.push_back(cmd);
+        } else if ingest && !rx.is_closed() && Instant::now() < deadline {
+            thread::park_timeout(deadline.saturating_duration_since(Instant::now()));
+        } else {
+            break;
+        }
+    }
+    batch
+}
+
+struct Write<'a> {
+    db: &'a Connection,
+    cfg: &'a StoreConfig,
+    disk: &'a mut Option<(Instant, bool)>,
+    evicted: u64,
+}
+
+fn commit(
+    db: &mut Connection,
+    cfg: &StoreConfig,
+    disk: &mut Option<(Instant, bool)>,
+    batch: &mut VecDeque<Command>,
+    replies: &mut Vec<(Kind, Reply)>,
+) -> DbResult<u64> {
+    let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    let mut ctx = Write {
+        db: &tx,
+        cfg,
+        disk,
+        evicted: 0,
+    };
+    // A lone failure can roll back the transaction itself. In a shared batch
+    // the rollback point must precede partial span inserts or sequence advances.
+    let shared = batch.len() > 1;
+    while !batch.is_empty() {
+        if shared {
+            tx.prepare_cached("SAVEPOINT item")?.execute([])?;
+        }
+        let cmd = batch.pop_front().ok_or(Overloaded)?;
+        let before = ctx.evicted;
+        let (outcome, reply) = (cmd.work)(Ok(&mut ctx));
+        replies.push((cmd.kind, reply));
+        match outcome {
+            Outcome::Applied => {}
+            Outcome::Refused(_) if shared => {
+                tx.prepare_cached("ROLLBACK TO item")?.execute([])?;
+                ctx.evicted = before;
+            }
+            Outcome::Refused(e) | Outcome::Abort(e) => return Err(e.into()),
+        }
+        if shared {
+            tx.prepare_cached("RELEASE item")?.execute([])?;
+        }
+    }
+    let evicted = ctx.evicted;
+    tx.commit()?;
+    Ok(evicted)
+}
+
+fn wal_size(c: &StoreConfig, stats: &Counters) -> u64 {
+    let size = std::fs::metadata(c.data_dir.join("traceloom.db-wal")).map_or(0, |m| m.len());
+    stats.wal_high_water_bytes.fetch_max(size, Relaxed);
+    size
+}
+
+fn maintain(db: &Connection, c: &StoreConfig, stats: &Counters) -> DbResult<()> {
+    wal_size(c, stats);
+    let mut vacuum = db.prepare("PRAGMA incremental_vacuum(256)")?;
+    let mut pages = vacuum.query([])?;
+    while pages.next()?.is_some() {}
+    wal_size(c, stats);
+    db.execute_batch("PRAGMA wal_checkpoint(PASSIVE)")?;
+    schema::permissions(&c.data_dir, false)?;
+    stats.sizes(db)?;
+    Ok(())
+}
+
+fn run(db: &mut Connection, c: &StoreConfig, stats: &Counters, rx: &mut mpsc::Receiver<Command>) {
+    let mut disk = None;
+    let mut checkpoint_size = 0;
+    while let Some(first) = rx.blocking_recv() {
+        let mut batch = drain(rx, first, c);
+        let mut replies = Vec::with_capacity(batch.len());
+        stats.batches_total.fetch_add(1, Relaxed);
+        let result = commit(db, c, &mut disk, &mut batch, &mut replies);
+        let evicted = match result {
+            Ok(n) => n,
+            Err(e) => {
+                let error = stats.error(e);
+                for cmd in batch {
+                    let (_, reply) = (cmd.work)(Err(error.into()));
+                    reply(Err(error));
+                }
+                for (_, reply) in replies {
+                    reply(Err(error));
+                }
+                continue;
+            }
+        };
+        stats.events_evicted.fetch_add(evicted, Relaxed);
+        let commits = stats.commits_total.fetch_add(1, Relaxed) + 1;
+        let size = wal_size(c, stats);
+        // PASSIVE recycles the WAL without shrinking its physical file.
+        let due = size > c.wal_checkpoint_threshold_bytes && size > checkpoint_size;
+        let explicit = replies.iter().any(|(kind, _)| *kind == Kind::Maintenance);
+        let mut status = Ok(());
+        if explicit || due || commits.is_multiple_of(64) {
+            status = maintain(db, c, stats).map_err(|e| stats.error(e));
+            checkpoint_size = size;
+        }
+        for (kind, reply) in replies {
+            reply(if kind == Kind::Maintenance {
+                status
+            } else {
+                Ok(())
+            });
+        }
+    }
+}
+
+fn label(value: &str) -> Result<String, CoreError> {
+    if value.len() > 256 || value.chars().any(char::is_control) {
+        return Err(ValidationFailed);
+    }
+    let clean = sanitize_text(value, 256, true);
+    if clean.trim().is_empty() {
+        return Err(ValidationFailed);
+    }
+    Ok(clean)
+}
+
+fn insert_key(
+    db: &Connection,
+    p: &str,
+    env: &str,
+    label: &str,
+    now: i64,
+) -> DbResult<CreatedKeyRecord> {
+    let generated = generate_ingest_key()?;
+    db.execute(
+        "INSERT INTO ingest_keys(product_id,key_id,env,label,secret_sha256,state,created_at)
+                VALUES(?1,?2,?3,?4,?5,'active',?6)",
+        params![
+            p,
+            generated.key_id(),
+            env,
+            label,
+            generated.secret_sha256(),
+            now
+        ],
+    )?;
+    Ok(CreatedKeyRecord {
+        metadata: reader::key(db, p, generated.key_id())?,
+        plaintext_key: generated.into_plaintext(),
+    })
+}
+
+impl Store {
+    pub async fn create_product(
+        &self,
+        product_id: &str,
+        display_name: &str,
+        now_unix: i64,
+    ) -> Result<ProductRecord, CoreError> {
+        validate_product_id(product_id)?;
+        let p = product_id.to_owned();
+        let name = label(display_name)?;
+        self.writer.submit(Kind::Admin, name.len() + p.len(), move |w| {
+            if w.db.execute("INSERT OR IGNORE INTO products(product_id,display_name,created_at) VALUES(?1,?2,?3)",
+                params![p, name, now_unix])? == 0 {
+                return Err(ValidationFailed.into());
+            }
+            w.db.execute("INSERT INTO product_sequences(product_id) VALUES(?1)", [&p])?;
+            w.db.execute("INSERT INTO product_usage(product_id) VALUES(?1)", [&p])?;
+            Ok(ProductRecord { product_id: p, display_name: name, created_at: now_unix, archived: false })
+        }).await
+    }
+
+    pub async fn archive_product(&self, product_id: &str) -> Result<ProductRecord, CoreError> {
+        validate_product_id(product_id)?;
+        let p = product_id.to_owned();
+        self.writer
+            .submit(Kind::Admin, p.len(), move |w| {
+                Ok(w.db
+                    .query_row(
+                        "UPDATE products SET archived=1 WHERE product_id=?1
+                RETURNING product_id,display_name,created_at,archived",
+                        [p],
+                        reader::product,
+                    )
+                    .optional()?
+                    .ok_or(NotFound)?)
+            })
+            .await
+    }
+
+    async fn admin<T: Send + 'static>(
+        &self,
+        scope: &AuthorizedProductScope,
+        bytes: usize,
+        op: impl FnOnce(&Connection, &str) -> DbResult<T> + Send + 'static,
+    ) -> Result<T, CoreError> {
+        let p = scope.product_id().to_owned();
+        self.writer
+            .submit(Kind::Admin, bytes + p.len(), move |w| {
+                reader::require_active(w.db, &p)?;
+                op(w.db, &p)
+            })
+            .await
+    }
+
+    pub async fn create_ingest_key(
+        &self,
+        scope: &AuthorizedProductScope,
+        env: &str,
+        label: &str,
+        now_unix: i64,
+    ) -> Result<CreatedKeyRecord, CoreError> {
+        validate_env(env)?;
+        let env = env.to_owned();
+        let name = self::label(label)?;
+        self.admin(scope, env.len() + name.len(), move |db, p| {
+            insert_key(db, p, &env, &name, now_unix)
+        })
+        .await
+    }
+
+    pub async fn rotate_ingest_key(
+        &self,
+        scope: &AuthorizedProductScope,
+        key_id: &str,
+        drain_secs: u64,
+        now_unix: i64,
+    ) -> Result<RotatedKeyRecord, CoreError> {
+        if key_id.len() != 16 {
+            return Err(NotFound);
+        }
+        let id = key_id.to_owned();
+        self.admin(scope, id.len(), move |db, p| {
+            let mut old = reader::key(db, p, &id)?;
+            let (draining, _, until) = old.state.rotate(now_unix, drain_secs)?;
+            db.execute("UPDATE ingest_keys SET state='draining',drain_until=?3 WHERE product_id=?1 AND key_id=?2",
+                params![p, id, until])?;
+            old.state = draining;
+            old.drain_until = Some(until);
+            let new = insert_key(db, p, &old.env, &old.label, now_unix)?;
+            Ok(RotatedKeyRecord { old_key: old, new_key: new.metadata, plaintext_key: new.plaintext_key })
+        }).await
+    }
+
+    pub async fn revoke_ingest_key(
+        &self,
+        scope: &AuthorizedProductScope,
+        key_id: &str,
+        now_unix: i64,
+    ) -> Result<IngestKeyMetadata, CoreError> {
+        if key_id.len() != 16 {
+            return Err(NotFound);
+        }
+        let id = key_id.to_owned();
+        self.admin(scope, id.len(), move |db, p| {
+            let mut old = reader::key(db, p, &id)?;
+            old.state = old.state.revoke();
+            old.revoked_at.get_or_insert(now_unix);
+            db.execute("UPDATE ingest_keys SET state='revoked',revoked_at=?3 WHERE product_id=?1 AND key_id=?2",
+                params![p, id, old.revoked_at])?;
+            Ok(old)
+        }).await
+    }
+
+    pub async fn execute_mutation(
+        &self,
+        scope: &AuthorizedProductScope,
+        cmd: &MutationCmd,
+        now_unix: i64,
+    ) -> Result<IssueSummary, CoreError> {
+        let _ = now_unix;
+        let size = cmd.issue_id().len()
+            + match cmd {
+                MutationCmd::Triage {
+                    assignee, priority, ..
+                } => {
+                    assignee.as_ref().map_or(0, String::len)
+                        + priority.as_ref().map_or(0, String::len)
+                }
+                MutationCmd::LinkRef { ref_value, .. } => ref_value.len(),
+                _ => 0,
+            };
+        if size > 576 {
+            return Err(InvalidTransition);
+        }
+        let cmd = cmd.clone();
+        self.admin(scope, size, move |db, p| {
+            let mut issue = reader::issue(db, p, cmd.issue_id())?.ok_or(NotFound)?;
+            let next = fsm::apply_mutation_to_issue(&issue, &cmd)?;
+            let changes = db
+                .prepare_cached(
+                    "UPDATE issues SET state=?4,issue_version=?5,transition_gen=?6,
+                resolved_watermark_seq=?7,assignee=?8,priority=?9,ref_value=?10
+                WHERE product_id=?1 AND issue_id=?2 AND issue_version=?3",
+                )?
+                .execute(params![
+                    p,
+                    cmd.issue_id(),
+                    cmd.expected_version(),
+                    next.state.as_str(),
+                    next.issue_version,
+                    next.transition_gen,
+                    next.resolved_watermark_seq,
+                    next.assignee,
+                    next.priority,
+                    next.ref_value
+                ])?;
+            if changes != 1 {
+                return Err(VersionConflict.into());
+            }
+            issue.record = next;
+            Ok(issue)
+        })
+        .await
+    }
+
+    pub async fn ingest_envelope(
+        &self,
+        scope: &AuthorizedIngestScope,
+        env: SanitizedEnvelope,
+        raw_bytes: usize,
+        now_unix: i64,
+    ) -> Result<IngestEventReceipt, CoreError> {
+        let scope = scope.clone();
+        self.writer
+            .submit(Kind::Ingest, raw_bytes, move |w| {
+                w.authorize(&scope, now_unix)?;
+                w.event(&scope, &env, now_unix)
+            })
+            .await
+    }
+
+    pub async fn ingest_spans(
+        &self,
+        scope: &AuthorizedIngestScope,
+        batch: SanitizedSpanBatch,
+        raw_bytes: usize,
+        now_unix: i64,
+    ) -> Result<IngestSpansReceipt, CoreError> {
+        let scope = scope.clone();
+        self.writer
+            .submit(Kind::Ingest, raw_bytes, move |w| {
+                w.authorize(&scope, now_unix)?;
+                w.spans(&scope, &batch, now_unix)
+            })
+            .await
+    }
+}
+
+#[derive(Clone, Copy)]
+enum Ring {
+    Event,
+    Span,
+}
+
+impl Ring {
+    fn name(self) -> &'static str {
+        match self {
+            Self::Event => "event",
+            Self::Span => "span",
+        }
+    }
+
+    // A full prune can leave expired rows. Count the live range only when
+    // those rows could affect admission, including a whole 128-span batch.
+    fn live(self, db: &Connection, product: &str, now: i64, cap: u64) -> DbResult<u64> {
+        let name = self.name();
+        let pruned = db
+            .prepare_cached(&format!(
+                "DELETE FROM {name}_dedup WHERE rowid IN (
+            SELECT rowid FROM {name}_dedup WHERE product_id=?1 AND expires_at<=?2
+            ORDER BY expires_at LIMIT 256)"
+            ))?
+            .execute(params![product, now])?;
+        let total = db
+            .prepare_cached(&format!(
+                "SELECT {name}_keys FROM product_usage WHERE product_id=?1"
+            ))?
+            .query_row([product], |r| r.get::<_, u64>(0))?;
+        if pruned < 256 || total.saturating_add(128) <= cap {
+            return Ok(total);
+        }
+        Ok(db
+            .prepare_cached(&format!(
+                "SELECT count(*) FROM {name}_dedup WHERE product_id=?1 AND expires_at>?2"
+            ))?
+            .query_row(params![product, now], |r| r.get(0))?)
+    }
+
+    fn trim(self, db: &Connection, c: &StoreConfig, p: &str) -> DbResult<u64> {
+        let name = self.name();
+        let (row_cap, byte_cap, order) = match self {
+            Self::Event => (
+                c.max_event_rows_per_product,
+                c.max_event_bytes_per_product,
+                "server_seq",
+            ),
+            Self::Span => (
+                c.max_span_rows_per_product,
+                c.max_span_bytes_per_product,
+                "id",
+            ),
+        };
+        let (mut count, mut bytes) = db
+            .prepare_cached(&format!(
+                "SELECT {name}_rows,{name}_bytes FROM product_usage WHERE product_id=?1"
+            ))?
+            .query_row([p], |r| Ok((r.get::<_, u64>(0)?, r.get::<_, u64>(1)?)))?;
+        let initial = count;
+        while count > row_cap || bytes > byte_cap {
+            let victims = db
+                .prepare_cached(&format!(
+                    "SELECT rowid,payload_bytes FROM {name}s
+                WHERE product_id=?1 ORDER BY {order} ASC LIMIT 32"
+                ))?
+                .query_map([p], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, u64>(1)?)))?
+                .collect::<rusqlite::Result<Vec<_>>>()?;
+            if victims.is_empty() {
+                return Err(InsufficientStorage.into());
+            }
+            let mut delete = db.prepare_cached(&format!(
+                "DELETE FROM {name}s WHERE product_id=?1 AND rowid=?2"
+            ))?;
+            for (id, size) in victims {
+                if let Self::Event = self {
+                    db.prepare_cached("INSERT INTO events_fts(events_fts,rowid,error_type,message,top_frames,service,release_sha)
+                        SELECT 'delete',rowid,error_type,message,top_frames,service,release_sha FROM events
+                        WHERE product_id=?1 AND rowid=?2")?.execute(params![p, id])?;
+                }
+                delete.execute(params![p, id])?;
+                count = count.checked_sub(1).ok_or(InsufficientStorage)?;
+                bytes = bytes.checked_sub(size).ok_or(InsufficientStorage)?;
+                if count <= row_cap && bytes <= byte_cap {
+                    break;
+                }
+            }
+        }
+        if count < initial {
+            db.prepare_cached(&format!(
+                "UPDATE product_usage SET {name}_rows=?2,{name}_bytes=?3
+                WHERE product_id=?1"
+            ))?
+            .execute(params![p, count, bytes])?;
+        }
+        Ok(initial - count)
+    }
+}
+
+impl Write<'_> {
+    fn authorize(&mut self, s: &AuthorizedIngestScope, now: i64) -> DbResult<()> {
+        let (state, until) = self
+            .db
+            .prepare_cached(
+                "SELECT state,drain_until FROM ingest_keys JOIN products USING(product_id)
+             WHERE product_id=?1 AND key_id=?2 AND env=?3 AND archived=0",
+            )?
+            .query_row(params![s.product_id(), s.key_id(), s.env()], |r| {
+                Ok((reader::key_state(r, 0)?, r.get(1)?))
+            })
+            .optional()?
+            .ok_or(IngestUnauthorized)?;
+        state.authorize_ingest(now, until)?;
+        if self.cfg.min_free_disk_bytes != 0 {
+            if self
+                .disk
+                .is_none_or(|(t, _)| t.elapsed() >= Duration::from_millis(250))
+            {
+                #[cfg(unix)]
+                let available = {
+                    let fs =
+                        rustix::fs::statvfs(&self.cfg.data_dir).map_err(|_| InsufficientStorage)?;
+                    fs.f_bavail.saturating_mul(fs.f_frsize)
+                };
+                #[cfg(not(unix))]
+                let available = 0u64;
+                *self.disk = Some((Instant::now(), available >= self.cfg.min_free_disk_bytes));
+            }
+            if !self.disk.is_some_and(|(_, ok)| ok) {
+                return Err(InsufficientStorage.into());
+            }
+        }
+        Ok(())
+    }
+
+    fn event(
+        &mut self,
+        scope: &AuthorizedIngestScope,
+        e: &SanitizedEnvelope,
+        now: i64,
+    ) -> DbResult<IngestEventReceipt> {
+        let (db, p, env) = (self.db, scope.product_id(), scope.env());
+        let hit = db
+            .prepare_cached(
+                "SELECT accepted_seq,issue_id FROM event_dedup
+            WHERE product_id=?1 AND env=?2 AND event_id=?3 AND expires_at>?4",
+            )?
+            .query_row(params![p, env, e.event_id(), now], |r| {
+                Ok((r.get(0)?, r.get::<_, String>(1)?))
+            })
+            .optional()?;
+        if let Some((server_seq, issue_id)) = hit {
+            let issue = reader::issue(db, p, &issue_id)?.ok_or(InsufficientStorage)?;
+            return Ok(IngestEventReceipt {
+                deduplicated: true,
+                server_seq,
+                issue_id,
+                issue_state: issue.state,
+                issue_version: issue.issue_version,
+            });
+        }
+        let cap = self.cfg.max_event_dedup_rows_per_product;
+        let decision = fsm::decide_dedup(false, Ring::Event.live(db, p, now, cap)?, cap)?;
+        let expires = now
+            .checked_add_unsigned(self.cfg.dedup_ttl_secs)
+            .ok_or(ValidationFailed)?;
+        let seq: u64 = db
+            .prepare_cached(
+                "UPDATE product_sequences SET server_seq=server_seq+1
+            WHERE product_id=?1 RETURNING server_seq",
+            )?
+            .query_row([p], |r| r.get(0))?;
+        let fp = compute_fingerprint_v1(&AuthorizedProductScope::from_ingest_scope(scope), env, e)?;
+        let id = format!("iss_{}", fp.get(..16).ok_or(InvalidTransition)?);
+        db.prepare_cached("INSERT INTO event_dedup(product_id,env,event_id,accepted_seq,expires_at,issue_id)
+            VALUES(?1,?2,?3,?4,?5,?6) ON CONFLICT(product_id,env,event_id) DO UPDATE SET
+            accepted_seq=excluded.accepted_seq,expires_at=excluded.expires_at,issue_id=excluded.issue_id
+            WHERE expires_at<=?7")?.execute(params![p, env, e.event_id(), seq, expires, id, now])?;
+        let current = reader::issue(db, p, &id)?;
+        if let Some(old) = &current {
+            if old.fingerprint != fp || old.env != env {
+                return Err(InvalidTransition.into());
+            }
+        } else if db
+            .prepare_cached("SELECT issue_rows FROM product_usage WHERE product_id=?1")?
+            .query_row([p], |r| r.get::<_, u64>(0))?
+            >= self.cfg.max_issues_per_product
+        {
+            return Err(RateLimited.into());
+        }
+        let EventIngestOutcome::Accepted(next) =
+            fsm::apply_event_to_issue(current.as_deref(), e, decision, seq)?
+        else {
+            return Err(InvalidTransition.into());
+        };
+        db.prepare_cached("INSERT INTO issues(product_id,issue_id,env,fingerprint,service,error_type,message,
+            state,issue_version,transition_gen,first_seq,last_seq,occurrence_count,last_release_sha)
+            VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14)
+            ON CONFLICT(product_id,env,fingerprint) DO UPDATE SET message=excluded.message,
+            state=excluded.state,issue_version=excluded.issue_version,transition_gen=excluded.transition_gen,
+            last_seq=excluded.last_seq,occurrence_count=excluded.occurrence_count,last_release_sha=excluded.last_release_sha")?
+            .execute(params![p, id, env, fp, e.service(), e.error_type(), e.message(), next.state.as_str(),
+                next.issue_version, next.transition_gen, next.first_seq, next.last_seq, next.occurrence_count, next.last_release_sha])?;
+        let payload = serde_json::to_string(e).map_err(|_| ValidationFailed)?;
+        db.prepare_cached("INSERT INTO events(product_id,env,event_id,issue_id,server_seq,service,level,error_type,
+            message,top_frames,release_sha,trace_id,timestamp_ns,payload,payload_bytes)
+            VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15)")?
+            .execute(params![p, env, e.event_id(), id, seq, e.service(), e.level(), e.error_type(), e.message(),
+                e.top_frames_fts_text(), e.release_sha(), e.trace_id(), e.timestamp_ns().to_string(), payload, payload.len()])?;
+        let rowid = db.last_insert_rowid();
+        db.prepare_cached("INSERT INTO events_fts(rowid,error_type,message,top_frames,service,release_sha)
+            SELECT rowid,error_type,message,top_frames,service,release_sha FROM events WHERE product_id=?1 AND rowid=?2")?
+            .execute(params![p, rowid])?;
+        db.prepare_cached(
+            "UPDATE product_usage SET event_rows=event_rows+1,event_bytes=event_bytes+?2,
+            issue_rows=issue_rows+?3 WHERE product_id=?1",
+        )?
+        .execute(params![p, payload.len(), current.is_none()])?;
+        self.evicted += Ring::Event.trim(db, self.cfg, p)?;
+        Ok(IngestEventReceipt {
+            deduplicated: false,
+            server_seq: seq,
+            issue_id: id,
+            issue_state: next.state,
+            issue_version: next.issue_version,
+        })
+    }
+
+    fn spans(
+        &self,
+        scope: &AuthorizedIngestScope,
+        batch: &SanitizedSpanBatch,
+        now: i64,
+    ) -> DbResult<IngestSpansReceipt> {
+        let (db, p, env) = (self.db, scope.product_id(), scope.env());
+        let expires = now
+            .checked_add_unsigned(self.cfg.dedup_ttl_secs)
+            .ok_or(ValidationFailed)?;
+        let cap = self.cfg.max_span_dedup_rows_per_product;
+        let live = Ring::Span.live(db, p, now, cap)?;
+        let mut receipt = IngestSpansReceipt::default();
+        let mut bytes = 0;
+        let mut dedup = db.prepare_cached(
+            "INSERT INTO span_dedup(product_id,env,trace_id,span_id,expires_at)
+            VALUES(?1,?2,?3,?4,?5) ON CONFLICT(product_id,env,trace_id,span_id) DO UPDATE SET
+            expires_at=excluded.expires_at WHERE expires_at<=?6",
+        )?;
+        let mut insert = db.prepare_cached("INSERT INTO spans(product_id,env,trace_id,span_id,start_ns,service,payload,payload_bytes)
+            VALUES(?1,?2,?3,?4,?5,?6,?7,?8)")?;
+        for span in batch.spans() {
+            if dedup.execute(params![p, env, span.trace_id, span.span_id, expires, now])? == 0 {
+                receipt.deduplicated += 1;
+                continue;
+            }
+            fsm::decide_dedup(false, live + receipt.accepted, cap)?;
+            let payload = serde_json::to_string(span).map_err(|_| ValidationFailed)?;
+            // Fixed-width decimal preserves unsigned ordering above i64::MAX.
+            insert.execute(params![
+                p,
+                env,
+                span.trace_id,
+                span.span_id,
+                format!("{:020}", span.start_ns),
+                batch.service(),
+                payload,
+                payload.len()
+            ])?;
+            bytes += payload.len();
+            receipt.accepted += 1;
+        }
+        if receipt.accepted != 0 {
+            db.prepare_cached(
+                "UPDATE product_usage SET span_rows=span_rows+?2,span_bytes=span_bytes+?3
+                WHERE product_id=?1",
+            )?
+            .execute(params![p, receipt.accepted, bytes])?;
+            Ring::Span.trim(db, self.cfg, p)?;
+        }
+        Ok(receipt)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    // Hold the receiver so queue occupancy is deterministic without a timing race.
+    fn queue(items: usize, cap: usize) -> (Writer, mpsc::Receiver<Command>) {
+        let (tx, rx) = mpsc::channel(items);
+        let (_, stopped) = watch::channel(None);
+        let writer = Writer {
+            sender: Arc::new(Mutex::new(Some(tx))),
+            queued_bytes: Arc::default(),
+            cap,
+            counters: Arc::default(),
+            thread: thread::current(),
+            stopped,
+        };
+        (writer, rx)
+    }
+
+    #[tokio::test]
+    async fn queue_count_bytes_overflow_and_release() {
+        for (items, cap) in [(1, 8), (2, 4)] {
+            let (w, mut rx) = queue(items, cap);
+            let (first, second, ()) = tokio::join!(biased;
+                w.submit(Kind::Ingest, 4, |_| Ok(())),
+                w.submit(Kind::Ingest, 1, |_| Ok(())),
+                async {
+                    assert_eq!(w.queued_bytes.load(Relaxed), 4);
+                    assert_eq!(rx.len(), 1);
+                    rx.close();
+                    drop(rx.recv().await);
+                }
+            );
+            assert_eq!(first, Err(Overloaded));
+            assert_eq!(second, Err(Overloaded));
+            assert_eq!(w.queued_bytes.load(Relaxed), 0);
+        }
+    }
+
+    #[tokio::test]
+    async fn mixed_batch_isolates_partial_failure_and_defers_replies() -> rusqlite::Result<()> {
+        let mut db = Connection::open_in_memory()?;
+        db.execute_batch("CREATE TABLE records(id INTEGER PRIMARY KEY)")?;
+        let cfg = StoreConfig::default();
+        let (writer, mut rx) = queue(3, 16);
+        let send = |id| {
+            writer.submit(Kind::Admin, 1, move |w| {
+                w.db.execute("INSERT INTO records VALUES(?1)", [id])?;
+                if id == 2 {
+                    return Err(DedupQuotaExceeded.into());
+                }
+                Ok(id)
+            })
+        };
+        let (a, b, c, ()) = tokio::join!(biased; send(1), send(2), send(3), async {
+            rx.close();
+            let mut batch = VecDeque::new();
+            while let Some(cmd) = rx.recv().await {
+                batch.push_back(cmd);
+            }
+            assert_eq!(batch.len(), 3);
+            let mut replies = Vec::new();
+            assert!(commit(&mut db, &cfg, &mut None, &mut batch, &mut replies).is_ok());
+            assert!(db.is_autocommit());
+            for (_, reply) in replies {
+                reply(Ok(()));
+            }
+        });
+        assert_eq!((a, b, c), (Ok(1), Err(DedupQuotaExceeded), Ok(3)));
+        assert_eq!(
+            db.query_row("SELECT sum(id) FROM records", [], |r| r.get::<_, i64>(0))?,
+            4
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn failed_commit_cannot_acknowledge_success() -> Result<(), Box<dyn std::error::Error>> {
+        let root = tempfile::tempdir()?;
+        let cfg = StoreConfig {
+            data_dir: root.path().join("data"),
+            ..StoreConfig::default()
+        };
+        let store = Store::open(cfg).await?;
+        let result = store
+            .writer
+            .submit(Kind::Admin, 1, |w| {
+                w.db.execute_batch(
+                    "PRAGMA defer_foreign_keys=ON;
+                INSERT INTO product_sequences(product_id) VALUES('missing');",
+                )?;
+                Ok(())
+            })
+            .await;
+        assert_eq!(result, Err(Overloaded));
+        assert_eq!(store.metrics().commits_total, 0);
+        store.create_product("missing", "Example", 1).await?;
+        store.shutdown().await?;
+        Ok(())
+    }
+}

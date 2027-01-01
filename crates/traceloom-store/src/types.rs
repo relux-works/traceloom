@@ -1,0 +1,131 @@
+use serde::Serialize;
+use traceloom_core::{
+    envelope::Span,
+    fsm::{IssueRecord, IssueState},
+    keys::KeyState,
+};
+use zeroize::Zeroizing;
+
+#[derive(Clone, Debug, Serialize)]
+pub struct ProductRecord {
+    pub product_id: String,
+    pub display_name: String,
+    pub created_at: i64,
+    pub archived: bool,
+}
+
+/// Only for the ingest verifier. Deliberately neither Debug nor Serialize.
+pub struct StoredIngestKey {
+    pub product_id: String,
+    pub env: String,
+    pub secret_sha256: [u8; 32],
+    pub state: KeyState,
+    pub drain_until: Option<i64>,
+}
+
+#[derive(Clone, Debug, Serialize)]
+pub struct IngestKeyMetadata {
+    pub key_id: String,
+    pub product_id: String,
+    pub env: String,
+    pub label: String,
+    pub state: KeyState,
+    pub created_at: i64,
+    pub drain_until: Option<i64>,
+    pub revoked_at: Option<i64>,
+}
+
+pub struct CreatedKeyRecord {
+    pub metadata: IngestKeyMetadata,
+    pub plaintext_key: Zeroizing<String>,
+}
+
+pub struct RotatedKeyRecord {
+    pub old_key: IngestKeyMetadata,
+    pub new_key: IngestKeyMetadata,
+    pub plaintext_key: Zeroizing<String>,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize)]
+pub struct IngestEventReceipt {
+    pub deduplicated: bool,
+    pub server_seq: u64,
+    pub issue_id: String,
+    pub issue_state: IssueState,
+    pub issue_version: u64,
+}
+
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Serialize)]
+pub struct IngestSpansReceipt {
+    pub accepted: u64,
+    pub deduplicated: u64,
+}
+
+#[derive(Clone, Debug, Serialize)]
+pub struct IssueSummary {
+    pub issue_id: String,
+    pub env: String,
+    pub fingerprint: String,
+    pub service: String,
+    pub error_type: String,
+    pub message: String,
+    #[serde(flatten)]
+    pub record: IssueRecord,
+}
+
+impl std::ops::Deref for IssueSummary {
+    type Target = IssueRecord;
+    fn deref(&self) -> &Self::Target {
+        &self.record
+    }
+}
+
+#[derive(Clone, Debug, Serialize)]
+pub struct EventRecord {
+    pub server_seq: u64,
+    pub issue_id: String,
+    pub env: String,
+    pub payload: serde_json::Value,
+}
+
+#[derive(Clone, Debug, Serialize)]
+pub struct SpanRecord {
+    pub env: String,
+    pub service: String,
+    #[serde(flatten)]
+    pub span: Span,
+}
+
+#[derive(Clone, Debug, Serialize)]
+pub struct StatsSummary {
+    pub issues: u64,
+    pub events: u64,
+    pub spans: u64,
+    pub occurrences: u64,
+}
+
+#[derive(Clone, Debug, Serialize)]
+#[serde(untagged)]
+pub enum QueryResponseData {
+    Issues(Vec<IssueSummary>),
+    Detail(Box<IssueSummary>),
+    Events(Vec<EventRecord>),
+    Trace(Vec<SpanRecord>),
+    Regressions(Vec<IssueSummary>),
+    Stats(StatsSummary),
+}
+
+#[derive(Clone, Debug, Serialize)]
+pub struct GrepHit {
+    pub server_seq: u64,
+    pub event_id: String,
+    pub issue_id: String,
+    pub env: String,
+    pub service: String,
+    pub level: String,
+    pub error_type: String,
+    pub message: String,
+    pub release_sha: Option<String>,
+    pub trace_id: Option<String>,
+    pub timestamp_ns: u64,
+}
