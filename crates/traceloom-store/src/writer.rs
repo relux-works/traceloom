@@ -155,7 +155,7 @@ pub fn start(
                 .map_err(|_| Overloaded)
                 .and_then(|mut pool| {
                     drop(pool.take());
-                    maintain(&db, &config, &stats).map_err(|e| stats.error(e))
+                    maintain(&db, &config, &stats, true).map_err(|e| stats.error(e))
                 });
             drop(db);
             let _ = stop.send(Some(result));
@@ -242,21 +242,31 @@ fn wal_size(c: &StoreConfig, stats: &Counters) -> u64 {
     size
 }
 
-fn maintain(db: &Connection, c: &StoreConfig, stats: &Counters) -> DbResult<()> {
+fn maintain(db: &Connection, c: &StoreConfig, stats: &Counters, full: bool) -> DbResult<()> {
     wal_size(c, stats);
-    let mut vacuum = db.prepare("PRAGMA incremental_vacuum(256)")?;
-    let mut pages = vacuum.query([])?;
-    while pages.next()?.is_some() {}
-    wal_size(c, stats);
+    let freelist: u64 = db.query_row("PRAGMA freelist_count", [], |r| r.get(0))?;
+    if full || freelist >= 256 {
+        let mut vacuum = db.prepare("PRAGMA incremental_vacuum(256)")?;
+        let mut pages = vacuum.query([])?;
+        while pages.next()?.is_some() {}
+    }
+    let before = wal_size(c, stats);
     db.execute_batch("PRAGMA wal_checkpoint(PASSIVE)")?;
+    let after = wal_size(c, stats);
+    let truncate_limit = c.wal_checkpoint_threshold_bytes.saturating_mul(2);
+    if full || (truncate_limit > 0 && after > truncate_limit && after >= before) {
+        db.execute_batch("PRAGMA wal_checkpoint(TRUNCATE)")?;
+        wal_size(c, stats);
+    }
     schema::permissions(&c.data_dir, false)?;
-    stats.sizes(db)?;
+    if full {
+        stats.sizes(db)?;
+    }
     Ok(())
 }
 
 fn run(db: &mut Connection, c: &StoreConfig, stats: &Counters, rx: &mut mpsc::Receiver<Command>) {
     let mut disk = None;
-    let mut checkpoint_size = 0;
     while let Some(first) = rx.blocking_recv() {
         let mut batch = drain(rx, first, c);
         let mut replies = Vec::with_capacity(batch.len());
@@ -278,21 +288,25 @@ fn run(db: &mut Connection, c: &StoreConfig, stats: &Counters, rx: &mut mpsc::Re
         };
         stats.events_evicted.fetch_add(evicted, Relaxed);
         let commits = stats.commits_total.fetch_add(1, Relaxed) + 1;
-        let size = wal_size(c, stats);
-        // PASSIVE recycles the WAL without shrinking its physical file.
-        let due = size > c.wal_checkpoint_threshold_bytes && size > checkpoint_size;
-        let explicit = replies.iter().any(|(kind, _)| *kind == Kind::Maintenance);
-        let mut status = Ok(());
-        if explicit || due || commits.is_multiple_of(64) {
-            status = maintain(db, c, stats).map_err(|e| stats.error(e));
-            checkpoint_size = size;
-        }
+        // Acknowledge committed ingest/admin callers immediately before maintenance.
+        let mut maintenance_replies = Vec::new();
         for (kind, reply) in replies {
-            reply(if kind == Kind::Maintenance {
-                status
+            if kind == Kind::Maintenance {
+                maintenance_replies.push(reply);
             } else {
-                Ok(())
-            });
+                reply(Ok(()));
+            }
+        }
+        let size = wal_size(c, stats);
+        let due = size > c.wal_checkpoint_threshold_bytes;
+        let explicit = !maintenance_replies.is_empty();
+        let mut status = Ok(());
+        if explicit || due || commits.is_multiple_of(256) {
+            let full = explicit || commits.is_multiple_of(512);
+            status = maintain(db, c, stats, full).map_err(|e| stats.error(e));
+        }
+        for reply in maintenance_replies {
+            reply(status);
         }
     }
 }
