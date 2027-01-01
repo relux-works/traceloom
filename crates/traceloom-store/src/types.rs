@@ -129,3 +129,33 @@ pub struct GrepHit {
     pub trace_id: Option<String>,
     pub timestamp_ns: u64,
 }
+
+// URLs may contain sensitive path components. Keep them out of Debug output.
+#[derive(Clone, Default, Serialize)]
+pub struct WebhookConfigRecord {
+    pub enabled: bool,
+    pub url: String,
+    pub cooldown_secs: u64,
+    pub max_per_hour: u64,
+    #[serde(skip)]
+    pub updated_at: i64,
+}
+
+#[derive(Clone, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct WebhookUpdate {
+    pub enabled: bool,
+    pub url: String,
+    pub cooldown_secs: u64,
+    pub max_per_hour: u64,
+}
+
+pub struct OutboxEntry {
+    pub id: i64,
+    pub product_id: String,
+    pub notification_id: String,
+    pub url: String,
+    pub payload_json: String,
+    pub attempts: u32,
+    pub expires_at: i64,
+}

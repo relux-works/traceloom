@@ -12,6 +12,8 @@ pub struct StoreMetrics {
     pub commits_total: u64,
     pub batches_total: u64,
     pub events_evicted: u64,
+    pub outbox_delivered_total: u64,
+    pub outbox_dropped_total: u64,
 }
 
 #[derive(Default)]
@@ -24,6 +26,9 @@ pub(crate) struct Counters {
     pub commits_total: AtomicU64,
     pub batches_total: AtomicU64,
     pub events_evicted: AtomicU64,
+    pub outbox_delivered_total: AtomicU64,
+    pub outbox_dropped_total: AtomicU64,
+    pub outbox_notify: std::sync::Arc<tokio::sync::Notify>,
 }
 
 impl Counters {
@@ -37,6 +42,8 @@ impl Counters {
             commits_total: self.commits_total.load(Relaxed),
             batches_total: self.batches_total.load(Relaxed),
             events_evicted: self.events_evicted.load(Relaxed),
+            outbox_delivered_total: self.outbox_delivered_total.load(Relaxed),
+            outbox_dropped_total: self.outbox_dropped_total.load(Relaxed),
         }
     }
 

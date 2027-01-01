@@ -23,6 +23,10 @@ pub struct StoreConfig {
     pub max_event_dedup_bytes_per_product: u64,
     pub max_span_dedup_rows_per_product: u64,
     pub max_span_dedup_bytes_per_product: u64,
+    pub max_outbox_rows_per_product: u64,
+    pub outbox_ttl_secs: u64,
+    pub public_base_url: Option<String>,
+    pub allow_loopback_webhook_http: bool,
     pub min_free_disk_bytes: u64,
     pub wal_checkpoint_threshold_bytes: u64,
 }
@@ -57,6 +61,10 @@ impl Default for StoreConfig {
             max_event_dedup_bytes_per_product: 32 * 1024 * 1024,
             max_span_dedup_rows_per_product: 400_000,
             max_span_dedup_bytes_per_product: 64 * 1024 * 1024,
+            max_outbox_rows_per_product: 256,
+            outbox_ttl_secs: 3600,
+            public_base_url: None,
+            allow_loopback_webhook_http: false,
             min_free_disk_bytes: 64 * 1024 * 1024,
             wal_checkpoint_threshold_bytes: 8 * 1024 * 1024,
         }
@@ -71,6 +79,18 @@ impl StoreConfig {
             || !(1..=32).contains(&self.max_batch_items)
             || self.microbatch_wait_us > 1000
             || self.dedup_ttl_secs == 0
+            || self.max_outbox_rows_per_product == 0
+            || self.outbox_ttl_secs == 0
+            || self.public_base_url.as_deref().is_some_and(|base| {
+                base.len() > 2048
+                    || base.contains(['?', '#', '@', '\\'])
+                    || base.contains("tlk_")
+                    || base.chars().any(|c| c.is_control() || c.is_whitespace())
+                    || base
+                        .strip_prefix("https://")
+                        .or_else(|| base.strip_prefix("http://"))
+                        .is_none_or(|rest| rest.is_empty() || rest.starts_with('/'))
+            })
         {
             return Err(CoreError::ValidationFailed);
         }

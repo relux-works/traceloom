@@ -873,6 +873,8 @@ async fn benchmark(opts: &Options) -> Result<Value> {
         bootstrap_admin: vec![ADMIN.into()],
         loopback_static_identities_file: Some(file),
         allow_insecure_cookies: false,
+        allow_loopback_webhook_http: false,
+        public_base_url: None,
         rate_events_per_sec: 2000,
         rate_bytes_per_sec: 32 * 1024 * 1024,
         max_event_rows: opts.initial_events,

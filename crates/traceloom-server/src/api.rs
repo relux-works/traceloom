@@ -210,6 +210,7 @@ pub(crate) async fn execute(
         Route::Query => return query(state, input, &caller, &product_id).await,
         Route::Mutate => CAP_ISSUES_TRIAGE,
         Route::Grep => CAP_SEARCH_READ,
+        Route::GetWebhook | Route::PutWebhook | Route::DeleteWebhook => CAP_WEBHOOK_MANAGE,
         Route::ListKeys | Route::CreateKey | Route::Rotate | Route::Revoke => CAP_KEYS_MANAGE,
         _ => return Err(CoreError::NotFound),
     };
@@ -233,6 +234,22 @@ pub(crate) async fn execute(
                 "product_id": product_id, "query": sanitize_text(&req.query, 256, true),
                 "match_expr": sanitize_text(q.match_expr(), 272, true), "items": hits,
             })
+        }
+        Route::GetWebhook => {
+            let record = store.get_webhook(&scope).await?;
+            if record.url.is_empty() {
+                json!({ "enabled": false })
+            } else {
+                json!(record)
+            }
+        }
+        Route::PutWebhook => {
+            let update = body(state, input).await?;
+            json!(store.put_webhook(&scope, update, now()).await?)
+        }
+        Route::DeleteWebhook => {
+            let record = store.delete_webhook(&scope, now()).await?;
+            json!({ "enabled": record.enabled })
         }
         Route::CreateKey => {
             let req: Key = body(state, input).await?;

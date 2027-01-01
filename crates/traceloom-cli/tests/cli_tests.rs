@@ -226,6 +226,35 @@ async fn sends_exact_product_and_admin_requests() -> TestResult {
             Some(json!({"env":"prod","label":"SDK"})),
         ),
         (
+            &["admin", "webhook", "get"],
+            "GET /v1/products/demo/webhook",
+            None,
+        ),
+        (
+            &["admin", "webhook", "set", "--url", "https://hooks.example.test/one"],
+            "PUT /v1/products/demo/webhook",
+            Some(json!({
+                "enabled":true, "url":"https://hooks.example.test/one",
+                "cooldown_secs":300, "max_per_hour":60
+            })),
+        ),
+        (
+            &[
+                "admin", "webhook", "set", "--url=https://hooks.example.test/two",
+                "--cooldown-secs", "0", "--max-per-hour", "7", "--disabled",
+            ],
+            "PUT /v1/products/demo/webhook",
+            Some(json!({
+                "enabled":false, "url":"https://hooks.example.test/two",
+                "cooldown_secs":0, "max_per_hour":7
+            })),
+        ),
+        (
+            &["admin", "webhook", "delete"],
+            "DELETE /v1/products/demo/webhook",
+            None,
+        ),
+        (
             &["admin", "keys", "list"],
             "GET /v1/products/demo/keys",
             None,

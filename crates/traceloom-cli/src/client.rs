@@ -1,7 +1,7 @@
 use std::time::Duration;
 
 use reqwest::{
-    Client, StatusCode,
+    Client, Method, StatusCode,
     header::{AUTHORIZATION, HeaderValue},
 };
 use seallink_sdk::cli_auth::validate_base_url;
@@ -15,6 +15,7 @@ pub(crate) const LOGOUT_PATH: &str = "/auth/logout";
 
 pub(crate) struct Request {
     pub path: String,
+    method: Method,
     body: Option<Value>,
     pub authenticated: bool,
 }
@@ -23,6 +24,7 @@ impl Request {
     pub(crate) fn get(path: impl Into<String>) -> Self {
         Self {
             path: path.into(),
+            method: Method::GET,
             body: None,
             authenticated: true,
         }
@@ -31,8 +33,23 @@ impl Request {
     pub(crate) fn post(path: impl Into<String>, body: Value) -> Self {
         Self {
             path: path.into(),
+            method: Method::POST,
             body: Some(body),
             authenticated: true,
+        }
+    }
+
+    pub(crate) fn put(path: impl Into<String>, body: Value) -> Self {
+        Self {
+            method: Method::PUT,
+            ..Self::post(path, body)
+        }
+    }
+
+    pub(crate) fn delete(path: impl Into<String>) -> Self {
+        Self {
+            method: Method::DELETE,
+            ..Self::get(path)
         }
     }
 
@@ -71,10 +88,10 @@ impl ApiClient {
         token: Option<&str>,
     ) -> Result<Value, CliError> {
         let url = format!("{}{}", self.base_url, request.path);
-        let mut outgoing = match request.body {
-            Some(body) => self.http.post(url).json(&body),
-            None => self.http.get(url),
-        };
+        let mut outgoing = self.http.request(request.method, url);
+        if let Some(body) = request.body {
+            outgoing = outgoing.json(&body);
+        }
         if let Some(token) = token.filter(|_| request.authenticated) {
             let mut value =
                 HeaderValue::from_str(&format!("Bearer {token}")).map_err(|_| invalid_token())?;

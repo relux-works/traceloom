@@ -6,6 +6,20 @@ const SCHEMA: &str = "
 CREATE TABLE IF NOT EXISTS products(
  product_id TEXT PRIMARY KEY, display_name TEXT NOT NULL, created_at INTEGER NOT NULL,
  archived INTEGER NOT NULL DEFAULT 0);
+CREATE TABLE IF NOT EXISTS product_webhooks(
+ product_id TEXT PRIMARY KEY REFERENCES products, enabled INTEGER NOT NULL, url TEXT NOT NULL,
+ cooldown_secs INTEGER NOT NULL, max_per_hour INTEGER NOT NULL, next_eligible_at INTEGER NOT NULL,
+ window_start INTEGER NOT NULL, window_count INTEGER NOT NULL, updated_at INTEGER NOT NULL);
+CREATE TABLE IF NOT EXISTS notification_outbox(
+ id INTEGER PRIMARY KEY AUTOINCREMENT, product_id TEXT NOT NULL REFERENCES products,
+ notification_id TEXT NOT NULL, issue_id TEXT NOT NULL, transition_gen INTEGER NOT NULL,
+ payload_json TEXT NOT NULL, url TEXT NOT NULL,
+ status TEXT NOT NULL CHECK(status IN ('pending','delivered','dropped')),
+ attempts INTEGER NOT NULL, next_attempt_at INTEGER NOT NULL, expires_at INTEGER NOT NULL,
+ created_at INTEGER NOT NULL, UNIQUE(product_id,notification_id));
+CREATE INDEX IF NOT EXISTS idx_outbox_due ON notification_outbox(status,next_attempt_at);
+CREATE INDEX IF NOT EXISTS idx_outbox_product_pending ON notification_outbox(product_id,status,id);
+CREATE INDEX IF NOT EXISTS idx_outbox_expiry ON notification_outbox(expires_at);
 CREATE TABLE IF NOT EXISTS product_sequences(
  product_id TEXT PRIMARY KEY REFERENCES products, server_seq INTEGER NOT NULL DEFAULT 0);
 CREATE TABLE IF NOT EXISTS product_usage(

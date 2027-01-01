@@ -6,7 +6,7 @@ use axum::{
     extract::{DefaultBodyLimit, Request, State},
     middleware::{self, Next},
     response::{IntoResponse, Response},
-    routing::{get, post},
+    routing::{delete, get, post, put},
 };
 use http::{HeaderMap, HeaderValue, Method, header, request::Parts};
 use http_body_util::BodyExt;
@@ -31,6 +31,9 @@ pub(crate) enum Route {
     ListKeys,
     Rotate,
     Revoke,
+    GetWebhook,
+    PutWebhook,
+    DeleteWebhook,
     CreateProduct,
     ListProducts,
     UiProducts,
@@ -64,6 +67,12 @@ pub fn router(state: AppState) -> Router {
         .route("/v1/products/{product_id}/query", send(Query))
         .route("/v1/products/{product_id}/mutate", send(Mutate))
         .route("/v1/products/{product_id}/grep", send(Grep))
+        .route(
+            "/v1/products/{product_id}/webhook",
+            read(GetWebhook)
+                .merge(put(handle).layer(Extension(PutWebhook)))
+                .merge(delete(handle).layer(Extension(DeleteWebhook))),
+        )
         .route(
             "/v1/products/{product_id}/keys",
             read(ListKeys).merge(send(CreateKey)),

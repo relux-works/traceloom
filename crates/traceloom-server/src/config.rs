@@ -18,7 +18,7 @@ use traceloom_store::StoreConfig;
 
 #[derive(Debug, thiserror::Error)]
 pub enum StartupError {
-    #[error("Static identities and insecure cookies require a loopback listener.")]
+    #[error("Local identity, cookie and webhook options require a loopback listener.")]
     LoopbackOnly,
     #[error("A non-loopback listener requires a SealLink registry URL.")]
     RegistryRequired,
@@ -73,6 +73,11 @@ pub struct ServerConfig {
     pub loopback_static_identities_file: Option<PathBuf>,
     #[arg(long, env = "TRACELOOM_ALLOW_INSECURE_COOKIES")]
     pub allow_insecure_cookies: bool,
+    /// Permit HTTP webhook receivers on loopback for testing.
+    #[arg(long, env = "TRACELOOM_ALLOW_LOOPBACK_WEBHOOK_HTTP")]
+    pub allow_loopback_webhook_http: bool,
+    #[arg(long, env = "TRACELOOM_PUBLIC_BASE_URL")]
+    pub public_base_url: Option<String>,
     /// Per product, with two seconds of burst credit.
     #[arg(long, env = "TRACELOOM_RATE_EVENTS_PER_SEC", default_value_t = 2000)]
     pub rate_events_per_sec: u64,
@@ -94,6 +99,8 @@ impl ServerConfig {
         let mut config = StoreConfig {
             data_dir: storage_path(&self.data_dir),
             max_event_rows_per_product: self.max_event_rows,
+            allow_loopback_webhook_http: self.allow_loopback_webhook_http,
+            public_base_url: self.public_base_url.clone(),
             ..StoreConfig::default()
         };
         config.min_free_disk_bytes = self
@@ -109,7 +116,7 @@ impl ServerConfig {
         let file = self.loopback_static_identities_file.as_deref();
         let registry = self.seallink_registry_url.as_deref();
         if !self.listen.ip().is_loopback() {
-            if file.is_some() || self.allow_insecure_cookies {
+            if file.is_some() || self.allow_insecure_cookies || self.allow_loopback_webhook_http {
                 return Err(StartupError::LoopbackOnly);
             }
             if registry.is_none_or(str::is_empty) {

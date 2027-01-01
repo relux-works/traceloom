@@ -2285,6 +2285,7 @@ dependencies = [
  "http-body-util",
  "obs-kit-rs",
  "reqwest",
+ "rusqlite",
  "seallink-sdk",
  "serde",
  "serde_json",
