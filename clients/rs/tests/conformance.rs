@@ -308,6 +308,7 @@ fn panic_capture(reentrant: bool, expected_drops: u64) -> TestResult {
             installed(info);
         }
     }));
+    #[allow(clippy::panic)]
     let caught = panic::catch_unwind(|| panic::panic_any("captured test panic"));
     panic::set_hook(original);
     assert!(caught.is_err());
