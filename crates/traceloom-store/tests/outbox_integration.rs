@@ -267,6 +267,122 @@ async fn cap_and_cancellation_are_product_local_and_invalidate_due_snapshots() -
 }
 
 #[tokio::test]
+async fn capacity_two_evicts_only_the_unclaimed_row() -> Test {
+    let dir = tempfile::tempdir()?;
+    let mut cfg = config(&dir)?;
+    cfg.max_outbox_rows_per_product = 2;
+    let store = Store::open(cfg).await?;
+    let (p, s) = provision(&store, "demo").await?;
+    store.put_webhook(&p, hook(), 0).await?;
+    ingest(&store, &s, "a", "First", 1).await?;
+    ingest(&store, &s, "b", "Second", 2).await?;
+    let rows = store.due_outbox(2, 10).await?;
+    assert_eq!(rows.len(), 2);
+    let gate = store
+        .begin_outbox_delivery(&rows[0], 2)
+        .await?
+        .ok_or("missing claim")?;
+    let third = ingest(&store, &s, "c", "Third", 3).await?;
+    let due = store.due_outbox(3, 10).await?;
+    assert_eq!(due.len(), 1);
+    assert_eq!(
+        due[0].notification_id,
+        compute_notification_id_v1("demo", &third.issue_id, 1)
+    );
+    assert_eq!(store.metrics().outbox_dropped_total, 1);
+    store.finish_outbox(rows[0].id, Delivered, 3).await?;
+    drop(gate);
+    assert_eq!(store.metrics().outbox_delivered_total, 1);
+    assert!(store.begin_outbox_delivery(&rows[1], 3).await?.is_none());
+    store.shutdown().await?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn full_claimed_capacity_drops_new_row_without_charging_budget() -> Test {
+    let dir = tempfile::tempdir()?;
+    let mut cfg = config(&dir)?;
+    cfg.max_outbox_rows_per_product = 1;
+    cfg.outbox_ttl_secs = 2;
+    let store = Store::open(cfg).await?;
+    let (p, s) = provision(&store, "demo").await?;
+    store
+        .put_webhook(
+            &p,
+            WebhookUpdate {
+                max_per_hour: 2,
+                ..hook()
+            },
+            0,
+        )
+        .await?;
+    ingest(&store, &s, "a", "First", 1).await?;
+    let first = store.due_outbox(1, 1).await?.pop().ok_or("missing row")?;
+    let gate = store
+        .begin_outbox_delivery(&first, 1)
+        .await?
+        .ok_or("missing claim")?;
+    ingest(&store, &s, "b", "Second", 2).await?;
+    assert!(store.due_outbox(2, 10).await?.is_empty());
+    // A sweep at the TTL boundary must leave an in-flight POST alone.
+    assert!(store.due_outbox(3, 10).await?.is_empty());
+    assert_eq!(store.metrics().outbox_dropped_total, 1);
+    store.finish_outbox(first.id, Delivered, 3).await?;
+    drop(gate);
+    assert_eq!(store.metrics().outbox_delivered_total, 1);
+    ingest(&store, &s, "c", "Third", 4).await?;
+    let due = store.due_outbox(4, 10).await?;
+    assert_eq!(due.len(), 1);
+    assert!(due[0].payload_json.contains("Third"));
+    assert_eq!(store.metrics().outbox_dropped_total, 1);
+    store.shutdown().await?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn upgrade_and_restart_recover_an_unfinished_claim() -> Test {
+    let dir = tempfile::tempdir()?;
+    let cfg = config(&dir)?;
+    let path = cfg.data_dir.join("traceloom.db");
+    let store = Store::open(cfg.clone()).await?;
+    let (p, s) = provision(&store, "demo").await?;
+    store.put_webhook(&p, hook(), 0).await?;
+    ingest(&store, &s, "a", "First", 1).await?;
+    store.shutdown().await?;
+
+    // Recreate the pre-claim schema with a queued notification.
+    Connection::open(&path)?
+        .execute("ALTER TABLE notification_outbox DROP COLUMN claimed_at", [])?;
+    let store = Store::open(cfg.clone()).await?;
+    let first = store.due_outbox(1, 1).await?.pop().ok_or("missing row")?;
+    let gate = store
+        .begin_outbox_delivery(&first, 2)
+        .await?
+        .ok_or("missing claim")?;
+    drop(gate);
+    assert!(store.due_outbox(2, 1).await?.is_empty());
+    assert!(store.begin_outbox_delivery(&first, 2).await?.is_none());
+    store.shutdown().await?;
+
+    let claimed_at = || {
+        Connection::open(&path)?.query_row(
+            "SELECT claimed_at FROM notification_outbox WHERE id=?1 AND status='pending'",
+            [first.id],
+            |r| r.get::<_, Option<i64>>(0),
+        )
+    };
+    assert_eq!(claimed_at()?, Some(2));
+    let store = Store::open(cfg).await?;
+    assert_eq!(claimed_at()?, None);
+    let resumed = store.due_outbox(3, 1).await?.pop().ok_or("missing retry")?;
+    assert_eq!(resumed.id, first.id);
+    assert_eq!(resumed.notification_id, first.notification_id);
+    assert_eq!(resumed.attempts, first.attempts);
+    store.shutdown().await?;
+    Ok(())
+}
+
+#[tokio::test]
 async fn retry_schedule_receipts_ttl_and_restart() -> Test {
     let dir = tempfile::tempdir()?;
     let mut cfg = config(&dir)?;
@@ -280,13 +396,20 @@ async fn retry_schedule_receipts_ttl_and_restart() -> Test {
     let rows = store.due_outbox(1, 4).await?;
     assert_eq!(rows.len(), 4);
     let id = rows[0].id;
+    let gate = store
+        .begin_outbox_delivery(&rows[0], 1)
+        .await?
+        .ok_or("missing claim")?;
     store.finish_outbox(id, Retry, 1).await?;
+    drop(gate);
     store.finish_outbox(rows[1].id, Delivered, 1).await?;
     store.finish_outbox(rows[1].id, Delivered, 1).await?;
     store.finish_outbox(rows[2].id, Dropped, 1).await?;
     assert_eq!(store.metrics().outbox_delivered_total, 1);
     assert_eq!(store.metrics().outbox_dropped_total, 1);
     assert_eq!(store.due_outbox(1, 10).await?.len(), 1);
+    assert!(store.begin_outbox_delivery(&rows[0], 2).await?.is_none());
+    assert_eq!(store.due_outbox(2, 1).await?[0].id, id);
     store.shutdown().await?;
 
     let store = Store::open(cfg).await?;

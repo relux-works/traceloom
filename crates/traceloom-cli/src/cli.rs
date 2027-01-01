@@ -293,3 +293,26 @@ fn validate_key_id(key_id: &str) -> Result<(), CliError> {
         ))
     }
 }
+
+#[test]
+fn skill_bash_commands_parse() -> Result<(), String> {
+    let mut in_bash = false;
+    let mut parsed = 0;
+    for (index, line) in include_str!("../../../SKILL.md").lines().enumerate() {
+        let line = line.trim();
+        if line.starts_with("```") {
+            in_bash = line == "```bash";
+            continue;
+        }
+        if !in_bash || line.split_whitespace().next() != Some("traceloom") {
+            continue;
+        }
+        let number = index + 1;
+        let args = shlex::split(line)
+            .ok_or_else(|| format!("SKILL.md:{number} has invalid shell quoting"))?;
+        Cli::try_parse_from(args).map_err(|error| format!("SKILL.md:{number} {error}"))?;
+        parsed += 1;
+    }
+    assert!(parsed > 0, "no traceloom commands found in bash blocks");
+    Ok(())
+}

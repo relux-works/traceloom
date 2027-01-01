@@ -16,7 +16,7 @@ CREATE TABLE IF NOT EXISTS notification_outbox(
  payload_json TEXT NOT NULL, url TEXT NOT NULL,
  status TEXT NOT NULL CHECK(status IN ('pending','delivered','dropped')),
  attempts INTEGER NOT NULL, next_attempt_at INTEGER NOT NULL, expires_at INTEGER NOT NULL,
- created_at INTEGER NOT NULL, UNIQUE(product_id,notification_id));
+ created_at INTEGER NOT NULL, claimed_at INTEGER, UNIQUE(product_id,notification_id));
 CREATE INDEX IF NOT EXISTS idx_outbox_due ON notification_outbox(status,next_attempt_at);
 CREATE INDEX IF NOT EXISTS idx_outbox_product_pending ON notification_outbox(product_id,status,id);
 CREATE INDEX IF NOT EXISTS idx_outbox_expiry ON notification_outbox(expires_at);
@@ -221,6 +221,24 @@ pub fn open(config: &StoreConfig) -> DbResult<(Connection, [Connection; 2])> {
     let tx = db.transaction()?;
     tx.execute_batch(SCHEMA)?;
     usage_schema(&tx)?;
+    let needs_claim_column: bool = tx.query_row(
+        "SELECT NOT EXISTS(SELECT 1 FROM pragma_table_info('notification_outbox')
+                           WHERE name='claimed_at')",
+        [],
+        |r| r.get(0),
+    )?;
+    if needs_claim_column {
+        tx.execute(
+            "ALTER TABLE notification_outbox ADD COLUMN claimed_at INTEGER",
+            [],
+        )?;
+    }
+    // The single dispatcher cannot still own a claim from a previous run.
+    tx.execute(
+        "UPDATE notification_outbox SET claimed_at=NULL
+         WHERE status='pending' AND claimed_at IS NOT NULL",
+        [],
+    )?;
     tx.commit()?;
     let reader = || -> DbResult<Connection> {
         let db = connect(OpenFlags::SQLITE_OPEN_READ_ONLY)?;

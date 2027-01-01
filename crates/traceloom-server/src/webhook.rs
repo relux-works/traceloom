@@ -161,12 +161,17 @@ fn spawn_worker(
         ) {
             if let Ok(mut due) = store.due_outbox(clock(), 1).await
                 && let Some(entry) = due.pop()
-                && let Ok(Some(_gate)) = store.begin_outbox_delivery(&entry, clock()).await
             {
+                // Leave the row unclaimed if the transport cannot start.
                 if http.is_none() {
-                    http = client(allow_loopback).ok();
+                    match client(allow_loopback) {
+                        Ok(client) => http = Some(client),
+                        Err(_) => tracing::error!("cannot initialize webhook transport"),
+                    }
                 }
-                if let Some(client) = &http {
+                if let Some(client) = &http
+                    && let Ok(Some(_gate)) = store.begin_outbox_delivery(&entry, clock()).await
+                {
                     let id = entry.id;
                     let outcome = if entry.expires_at <= clock() {
                         WebhookOutcome::Dropped
@@ -183,7 +188,6 @@ fn spawn_worker(
                     }
                     continue;
                 }
-                tracing::error!("cannot initialize webhook transport");
             }
             tokio::select! {
                 _ = &mut shutdown_rx => break,
