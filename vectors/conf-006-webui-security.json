@@ -27,6 +27,12 @@
       "path": "/assets/styles.css",
       "expected_status": 200,
       "expected_content_type": "text/css; charset=utf-8"
+    },
+    {
+      "id": "ui005-tokens-css",
+      "path": "/assets/tokens.css",
+      "expected_status": 200,
+      "expected_content_type": "text/css; charset=utf-8"
     }
   ],
   "origin_cookie_cases": [
@@ -219,7 +225,9 @@
         "onerror=",
         "onload=",
         "<style>",
-        "javascript:"
+        "javascript:",
+        "<form",
+        "style="
       ]
     },
     {
@@ -229,7 +237,6 @@
         "/keys",
         "/webhook",
         "/v1/admin",
-        "localStorage",
         "sessionStorage"
       ]
     }

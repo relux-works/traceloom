@@ -1,117 +1,165 @@
 <!doctype html>
-<html lang="en">
+<html lang="en" data-theme="dark">
 <head>
   <meta charset="utf-8">
-  <meta name="viewport" content="width=device-width, initial-scale=1">
-  <title>TraceLoom · Telemetry explorer</title>
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+  <title>TraceLoom — Fleet Projects Overview Board</title>
+  <link rel="stylesheet" href="/assets/tokens.css">
   <link rel="stylesheet" href="/assets/styles.css">
   <script type="module" src="/assets/app.js"></script>
 </head>
 <body>
-  <a class="skip" href="#main">Skip to content</a>
-  <header>
-    <div class="bar wrap">
-      <div class="brand">
-        <svg width="34" height="34" viewBox="0 0 36 36" aria-hidden="true">
-          <rect width="36" height="36" rx="9" fill="#075e55"/>
-          <path d="M7 10h5c8 0 4 16 12 16h5M7 18h22M7 26h5c8 0 4-16 12-16h5" stroke="#a2f6d2" stroke-width="2.6" stroke-linecap="round" fill="none"/>
-        </svg>
-        TraceLoom
+  <a class="skip-link" href="#main">Skip to content</a>
+
+  <header class="topbar">
+    <div class="topbar-inner">
+      <div class="topbar-left">
+        <a class="brand-link" href="/ui" aria-label="TraceLoom Projects Home">
+          <span class="brand-mark" aria-hidden="true">
+            <svg width="32" height="32" fill="none" aria-hidden="true" viewBox="0 0 32 32"><rect width="28" height="28" x="2" y="2" stroke="currentColor" stroke-opacity=".28" stroke-width="2" rx="7"/><path stroke="currentColor" stroke-linecap="round" stroke-opacity=".38" stroke-width="2" d="M9 8v16m7-16v16m7-16v16"/><path stroke="currentColor" stroke-linecap="round" stroke-width="2.4" d="M7 12h11.5m-5 8H25"/><path stroke="currentColor" stroke-linecap="round" stroke-linejoin="round" stroke-width="2.4" d="M9 16h5l2-4 2 8 2-4h3"/><circle cx="9" cy="12" r="2" fill="currentColor"/><circle cx="23" cy="20" r="2" fill="currentColor"/></svg>
+          </span>
+          <span>TraceLoom</span>
+        </a>
+        <nav class="breadcrumb-nav" aria-label="Breadcrumb" id="crumbs" hidden>
+          <span class="crumb-sep" aria-hidden="true">/</span>
+          <a id="projects" class="crumb-link" href="/ui" aria-current="page">Projects</a>
+          <span class="crumb-sep" id="product-separator" aria-hidden="true" hidden>/</span>
+          <select id="product-switcher" class="product-switcher" aria-label="Switch active product" hidden></select>
+        </nav>
       </div>
-      <span class="readonly">Read only</span>
-      <div id="account" hidden>
-        <span id="identity"></span>
-        <button id="logout" type="button">Sign out</button>
+
+      <div class="topbar-right">
+        <div class="theme-toggle" role="group" aria-label="Color theme">
+          <button type="button" class="theme-btn" data-theme-set="dark" aria-pressed="true">Dark</button>
+          <button type="button" class="theme-btn" data-theme-set="light" aria-pressed="false">Light</button>
+          <button type="button" class="theme-btn" data-theme-set="high-contrast" aria-pressed="false">HC</button>
+        </div>
+        <span class="badge-readonly">Read only</span>
+        <span class="identity-pill" id="identity" hidden></span>
+        <button type="button" class="btn-ghost" id="logout" hidden>Sign out</button>
       </div>
     </div>
   </header>
 
-  <main class="wrap" id="main" tabindex="-1">
+  <main id="main" class="page-main" tabindex="-1">
     <noscript>Enable JavaScript to sign in and explore issues.</noscript>
-    <p role="status" id="notice">Checking your session…</p>
-    <section class="login panel" id="login" aria-labelledby="signin-title" hidden>
-      <div class="intro">
-        <div class="kicker">Telemetry explorer</div>
-        <h2>From issue to trace</h2>
-        <p>Inspect stack frames, review recent events and follow requests across services.</p>
-        <svg viewBox="0 0 420 190" fill="none" aria-hidden="true">
-          <g stroke="#568782" stroke-dasharray="2 6">
-            <path d="M62 10v176M155 10v176M270 10v176M355 10v176"/>
-          </g>
-          <g stroke-width="3">
-            <path d="M0 47h105c50 0 50 96 100 96h215" stroke="#b5b9ff"/>
-            <path d="M0 143h77c50 0 50-96 100-96h243" stroke="#f6c675"/>
-            <path d="M0 95h170c50 0 50-48 100-48s50 48 100 48h50" stroke="#65e1ba"/>
-          </g>
-          <g stroke="#103b38" stroke-width="4">
-            <circle cx="62" cy="143" r="8" fill="#f6c675"/>
-            <circle cx="155" cy="95" r="8" fill="#65e1ba"/>
-            <circle cx="270" cy="47" r="10" fill="#65e1ba"/>
-            <circle cx="355" cy="143" r="8" fill="#b5b9ff"/>
-          </g>
-        </svg>
+    <div role="status" id="notice">Checking your session…</div>
+
+    <section id="login" class="login-card" aria-labelledby="signin-title" hidden>
+      <h1 class="page-title" id="signin-title">Sign in with SealLink</h1>
+      <p class="header-meta" id="methods"></p>
+      <p>Request a challenge and sign it locally with your SealLink identity. Keep your private key on your device.</p>
+      <button id="challenge" type="button" class="btn-primary">Request challenge</button>
+      <div id="verify" role="group" aria-label="Signed challenge verification" hidden>
+        <div id="draft"></div>
+        <label for="signed">Signed challenge JSON</label>
+        <textarea id="signed" class="control-input mono" autocomplete="off" rows="6" required spellcheck="false" autocapitalize="off"></textarea>
+        <button id="sign-in" class="btn-primary" type="button">Verify and sign in</button>
       </div>
-      <div class="signin">
-        <h1 id="signin-title">Sign in with SealLink</h1>
-        <p id="methods"></p>
-        <p>Request a challenge and sign it locally with your SealLink identity. Keep your private key on your device.</p>
-        <button id="challenge" type="button" class="primary">Request challenge</button>
-        <form id="verify" autocomplete="off" hidden>
-          <div id="draft"></div>
-          <label for="signed">Signed challenge JSON</label>
-          <textarea id="signed" rows="5" required spellcheck="false" autocapitalize="off"></textarea>
-          <button type="submit" class="primary">Verify and sign in</button>
-        </form>
-        <p role="alert" id="auth-error"></p>
-        <section class="cli">
-          <h2>Sign in to the CLI</h2>
-          <code id="login-hint"></code>
-        </section>
-      </div>
+      <p role="alert" id="auth-error"></p>
+      <section class="login-cli">
+        <h2 class="panel-title">Sign in to the CLI</h2>
+        <code id="login-hint" class="cli-code"></code>
+      </section>
     </section>
 
-    <section id="explorer" aria-labelledby="title" hidden>
-      <div class="heading">
-        <h1 id="title">Issue explorer</h1>
-        <label for="product">Product</label>
-        <select id="product"></select>
-        <button id="refresh" type="button">Refresh</button>
+    <section id="overview" aria-labelledby="fleet-title" hidden>
+      <div class="page-header">
+        <div>
+          <h1 id="fleet-title" class="page-title">Fleet Projects Overview</h1>
+          <p class="page-subtitle">Review open issues, regressions and event volume across your projects.</p>
+        </div>
+        <div class="header-meta tabular">
+          <span>Trailing 24 hours</span>
+          <button type="button" class="btn-ghost" id="fleet-refresh">Refresh</button>
+        </div>
       </div>
+
+      <div id="fleet-banner" aria-live="polite"></div>
+
+      <section id="kpi-strip" class="kpi-strip" aria-label="Fleet pulse KPI summary"></section>
+
+      <section id="triage-bar" class="triage-bar" aria-label="Fleet triage filters and density controls">
+        <div class="filter-pills" role="group" aria-label="Filter by severity">
+          <button type="button" class="pill-btn" data-filter-severity="all" aria-pressed="true">All</button>
+          <button type="button" class="pill-btn" data-filter-severity="attention" aria-pressed="false">Attention</button>
+          <button type="button" class="pill-btn" data-filter-severity="regressed" aria-pressed="false">Regressed</button>
+          <button type="button" class="pill-btn" data-filter-severity="quiet" aria-pressed="false">Quiet</button>
+        </div>
+
+        <div class="triage-controls">
+          <label class="sr-only" for="sort-select">Sort products</label>
+          <select id="sort-select" class="control-select">
+            <option value="urgency">Urgency (Regressed → Open → Recent)</option>
+            <option value="volume">24h Volume</option>
+            <option value="name">Name (A–Z)</option>
+          </select>
+
+          <label class="sr-only" for="env-select">Filter by environment</label>
+          <select id="env-select" class="control-select">
+            <option value="all">Env: All</option>
+            <option value="prod">prod</option>
+            <option value="staging">staging</option>
+            <option value="local">local</option>
+          </select>
+
+          <label class="sr-only" for="search-input">Search products or top error</label>
+          <input id="search-input" class="control-input" type="search" maxlength="256" autocomplete="off" placeholder="Search product or error…">
+
+          <div class="density-switch" role="group" aria-label="Layout density">
+            <button type="button" class="density-btn" data-density-set="cards" aria-pressed="true">Cards</button>
+            <button type="button" class="density-btn" data-density-set="table" aria-pressed="false">Compact Table</button>
+          </div>
+        </div>
+      </section>
+
+      <section id="fleet-content" aria-label="Authorized fleet projects" aria-live="polite"></section>
+    </section>
+
+    <section id="explorer" aria-labelledby="explorer-product-title" hidden>
+      <div class="explorer-header-row">
+        <div class="explorer-title-group">
+          <a class="btn-ghost" href="/ui">← All Projects</a>
+          <div>
+            <h1 id="explorer-product-title" class="page-title">Product Issue Explorer</h1>
+            <p id="explorer-product-meta" class="page-subtitle mono"></p>
+          </div>
+        </div>
+        <button id="refresh" class="btn-ghost" type="button">Refresh</button>
+      </div>
+      <div id="explorer-notice" role="status"></div>
       <div id="workspace" hidden>
-        <dl class="stats panel" aria-label="Product totals">
-          <div><dt>Issues</dt><dd id="issues">—</dd></div>
-          <div><dt>Events</dt><dd id="events">—</dd></div>
-          <div><dt>Spans</dt><dd id="spans">—</dd></div>
-          <div><dt>Occurrences</dt><dd id="occurrences">—</dd></div>
-        </dl>
-        <form class="filters" id="filters" role="search" autocomplete="off">
-          <label>Search events
-            <input type="search" id="search" placeholder="Literal words or a quoted phrase" maxlength="256">
-          </label>
-          <label>Environment
-            <input type="text" id="env" placeholder="All" pattern="[a-z0-9][a-z0-9_\-]{0,31}" maxlength="32" title="Use a lowercase environment ID" autocapitalize="off">
-          </label>
-          <label>State
-            <select id="state">
-              <option value="">All</option>
-              <option value="open">Open</option>
+        <div id="filters" role="search" aria-label="Product issue filters" class="triage-bar">
+          <div class="triage-controls">
+            <label class="sr-only" for="env">Environment</label>
+            <input type="text" id="env" class="control-input" placeholder="All environments" autocomplete="off"
+              pattern="[a-z0-9][a-z0-9_\-]{0,31}" maxlength="32" title="Use a lowercase environment ID" autocapitalize="off">
+            <label class="sr-only" for="state">Issue state</label>
+            <select id="state" class="control-select">
+              <option value="">All states</option>
               <option value="regressed">Regressed</option>
+              <option value="open">Open</option>
               <option value="triaged">Triaged</option>
               <option value="muted">Muted</option>
               <option value="resolved">Resolved</option>
             </select>
-          </label>
-          <label class="toggle"><input type="checkbox" id="regressions"> Regressions</label>
-          <button class="primary" type="submit">Apply</button>
-          <button type="reset">Clear</button>
-        </form>
-        <div class="columns">
-          <section class="panel results" id="results" aria-labelledby="list-title" tabindex="-1">
-            <h2 id="list-title">Issues</h2>
-            <p id="count" role="status"></p>
-            <ul id="list"></ul>
+            <label class="toggle"><input type="checkbox" id="regressions"> Regressions</label>
+            <label class="sr-only" for="search">FTS5 literal event search</label>
+            <input type="search" id="search" class="control-input" autocomplete="off" placeholder="FTS5 literal search…" maxlength="256">
+            <button type="button" id="apply" class="btn-primary">Apply</button>
+            <button type="button" id="clear" class="btn-ghost">Clear</button>
+          </div>
+          <span class="header-meta tabular" id="stats"></span>
+        </div>
+        <div class="explorer-split">
+          <section class="issue-list-panel" id="results" aria-labelledby="list-title" tabindex="-1">
+            <div class="panel-head">
+              <h2 class="panel-title" id="list-title">Issues</h2>
+              <span class="cell-muted" id="count" role="status"></span>
+            </div>
+            <ul class="issue-list" id="list"></ul>
           </section>
-          <article id="detail" class="panel" aria-label="Issue details" tabindex="-1"></article>
+          <article id="detail" class="issue-detail-panel" aria-label="Issue details" tabindex="-1"></article>
         </div>
       </div>
     </section>
