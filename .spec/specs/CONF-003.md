@@ -1,8 +1,8 @@
-<!-- spec-sync: key=CONF-003 type=conformance state=accepted rev_no=2 rev_id=rev_ptko7rej5kygrdh32gl3i3tdjq -->
+<!-- spec-sync: key=CONF-003 type=conformance state=accepted rev_no=3 rev_id=rev_3cz6avzojja6aux2rrl26ctqke -->
 
-> **Key:** `CONF-003` · **Type:** `conformance` · **State:** `accepted` · **Support:** `unsupported` · **Revision:** `r2` (`rev_ptko7rej5kygrdh32gl3i3tdjq`)
+> **Key:** `CONF-003` · **Type:** `conformance` · **State:** `accepted` · **Support:** `supported` · **Revision:** `r3` (`rev_3cz6avzojja6aux2rrl26ctqke`)
 > **Grounded On:** [SPEC-003](./SPEC-003.md)
 
-# CONF-003: Dual Auth Perimeter, Product RBAC & Key Custody Conformance Suite
+# CONF-003: Dual Auth Perimeter, Product & Global Admin RBAC & Key Custody Conformance Suite
 
-Shared language-neutral JSON conformance vectors (`vectors/conf-003-auth-rbac-keys.json`) verifying `SPEC-003`: canonical `tlk_<16hex>.<43b64url>` parsing & refusal matrix, role/capability authorization matrix (`viewer`/`triager`/`product_admin`/`superadmin`/`guest`), indistinguishable `404` vs `403`, atomic `rotate` + `drain_until`, duplicate-rotate `409`, and commit-time `revoke`.
+Executable conformance suite at `vectors/conf-003-auth-rbac-keys.json` covering `SPEC-003` r5: `tlk_` key format/canonical base64url/SHA-256 verification (`kf001..kf008`), closed 16-capability RBAC matrix across `viewer`, `triager`, `product_admin`, built-in global `admin` (granted vs ungranted product `404`, archive `403`, `superadmin.manage` `403`, `roles.manage` `403`), `superadmin`, and `guest` (`rb001..rb016`), crash-/revocation-safe creator provisioning, and key rotate/drain/revoke lifecycle (`kl001..kl004`).

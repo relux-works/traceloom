@@ -1,5 +1,5 @@
 {
-  "board_seq": 186,
+  "board_seq": 188,
   "edges": [
     {
       "kind": "supports",
@@ -198,11 +198,11 @@
       "entity_id": "ent_q4t3ysantzn5jftogecqdebosq",
       "file": "specs/CONF-003.md",
       "key": "CONF-003",
-      "rev_id": "rev_ptko7rej5kygrdh32gl3i3tdjq",
-      "rev_no": 2,
+      "rev_id": "rev_3cz6avzojja6aux2rrl26ctqke",
+      "rev_no": 3,
       "state": "accepted",
-      "support_state": "unsupported",
-      "title": "CONF-003: Dual Auth Perimeter, Product RBAC & Key Custody Conformance Suite",
+      "support_state": "supported",
+      "title": "CONF-003: Dual Auth Perimeter, Product & Global Admin RBAC & Key Custody Conformance Suite",
       "type": "conformance"
     },
     {

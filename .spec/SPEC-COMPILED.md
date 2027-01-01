@@ -1,6 +1,6 @@
 # TraceLoom — Unified Compiled Specification
 
-- **Board Sequence (`board_seq`):** `186`
+- **Board Sequence (`board_seq`):** `188`
 - **Published Nodes:** `15` (`14` support edges)
 
 ## Table of Contents
@@ -18,7 +18,7 @@
 - **9. Executable Conformance Suites**
   - [`CONF-001` — CONF-001: Native JSON Ingest & Server-Side Sanitized DTO Conformance Suite](./specs/CONF-001.md) (`accepted`)
   - [`CONF-002` — CONF-002: Fingerprinting, Transactional Dedup & Issue FSM Conformance Suite](./specs/CONF-002.md) (`accepted`)
-  - [`CONF-003` — CONF-003: Dual Auth Perimeter, Product RBAC & Key Custody Conformance Suite](./specs/CONF-003.md) (`accepted`)
+  - [`CONF-003` — CONF-003: Dual Auth Perimeter, Product & Global Admin RBAC & Key Custody Conformance Suite](./specs/CONF-003.md) (`accepted`)
   - [`CONF-004` — CONF-004: Scoped SQL Translation, Literal-Only FTS5 & Quota Admission Conformance Suite](./specs/CONF-004.md) (`accepted`)
   - [`CONF-005` — CONF-005: Thin Client Retry Classification, Backoff & Ring Drop Conformance Suite](./specs/CONF-005.md) (`accepted`)
   - [`CONF-006` — CONF-006: WebUI Read-Only CSP, Origin/Host & DOM Text-Only Conformance Suite](./specs/CONF-006.md) (`accepted`)
@@ -575,14 +575,14 @@ Shared language-neutral JSON conformance vectors (`vectors/conf-002-fingerprint-
 
 ---
 
-### CONF-003: Dual Auth Perimeter, Product RBAC & Key Custody Conformance Suite
+### CONF-003: Dual Auth Perimeter, Product & Global Admin RBAC & Key Custody Conformance Suite
 
-- **Key:** `CONF-003` · **Type:** `conformance` · **State:** `accepted` · **Support:** `unsupported` · **Depth:** `2` · **Revision:** `r2` (`rev_ptko7rej5kygrdh32gl3i3tdjq`)
+- **Key:** `CONF-003` · **Type:** `conformance` · **State:** `accepted` · **Support:** `supported` · **Depth:** `2` · **Revision:** `r3` (`rev_3cz6avzojja6aux2rrl26ctqke`)
 - **Grounded On:** `SPEC-003`
 
-# CONF-003: Dual Auth Perimeter, Product RBAC & Key Custody Conformance Suite
+# CONF-003: Dual Auth Perimeter, Product & Global Admin RBAC & Key Custody Conformance Suite
 
-Shared language-neutral JSON conformance vectors (`vectors/conf-003-auth-rbac-keys.json`) verifying `SPEC-003`: canonical `tlk_<16hex>.<43b64url>` parsing & refusal matrix, role/capability authorization matrix (`viewer`/`triager`/`product_admin`/`superadmin`/`guest`), indistinguishable `404` vs `403`, atomic `rotate` + `drain_until`, duplicate-rotate `409`, and commit-time `revoke`.
+Executable conformance suite at `vectors/conf-003-auth-rbac-keys.json` covering `SPEC-003` r5: `tlk_` key format/canonical base64url/SHA-256 verification (`kf001..kf008`), closed 16-capability RBAC matrix across `viewer`, `triager`, `product_admin`, built-in global `admin` (granted vs ungranted product `404`, archive `403`, `superadmin.manage` `403`, `roles.manage` `403`), `superadmin`, and `guest` (`rb001..rb016`), crash-/revocation-safe creator provisioning, and key rotate/drain/revoke lifecycle (`kl001..kl004`).
 
 ---
 
