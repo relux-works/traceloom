@@ -489,15 +489,17 @@ async fn default_sampling_is_deterministic_for_ten_thousand_traces() -> TestResu
         spans[spans.len() - 1].trace_id().to_string(),
         trace_number(9969)
     );
-    for pair in spans.chunks_exact(2) {
-        let (child, parent) = (&pair[0], &pair[1]);
+    let (pairs, remainder) = spans.as_chunks::<2>();
+    assert!(remainder.is_empty());
+    for [child, parent] in pairs {
         assert_eq!((child.operation(), parent.operation()), ("child", "parent"));
         assert_eq!(child.trace_id(), parent.trace_id());
         assert_eq!(child.parent_span_id(), Some(parent.span_id()));
         assert!(parent.parent_span_id().is_none());
         assert_ne!(child.span_id(), parent.span_id());
         assert!(
-            pair.iter()
+            [child, parent]
+                .into_iter()
                 .all(|s| s.status() == SpanStatus::Ok && s.end_ns() >= s.start_ns())
         );
     }
