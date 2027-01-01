@@ -1,5 +1,5 @@
 {
-  "board_seq": 146,
+  "board_seq": 148,
   "edges": [
     {
       "kind": "supports",
@@ -246,10 +246,10 @@
       "entity_id": "ent_wjm6weqwh6i5wruxgq57kklo6i",
       "file": "specs/CONF-007.md",
       "key": "CONF-007",
-      "rev_id": "rev_6cdittchych2icqq6ftqumpvce",
-      "rev_no": 1,
+      "rev_id": "rev_4u6kope3uisrjc6625ft6nwss4",
+      "rev_no": 2,
       "state": "accepted",
-      "support_state": "unsupported",
+      "support_state": "supported",
       "title": "CONF-007: Webhook Outbox Idempotency, SSRF Refusal & Minimal Payload Conformance Suite",
       "type": "conformance"
     }

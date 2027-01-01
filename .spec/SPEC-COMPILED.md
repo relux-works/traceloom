@@ -1,6 +1,6 @@
 # TraceLoom — Unified Compiled Specification
 
-- **Board Sequence (`board_seq`):** `146`
+- **Board Sequence (`board_seq`):** `148`
 - **Published Nodes:** `15` (`14` support edges)
 
 ## Table of Contents
@@ -628,7 +628,7 @@ Covers stored XSS sink regression, inline script/style drift, CSRF via missing o
 
 ### CONF-007: Webhook Outbox Idempotency, SSRF Refusal & Minimal Payload Conformance Suite
 
-- **Key:** `CONF-007` · **Type:** `conformance` · **State:** `accepted` · **Support:** `unsupported` · **Depth:** `2` · **Revision:** `r1` (`rev_6cdittchych2icqq6ftqumpvce`)
+- **Key:** `CONF-007` · **Type:** `conformance` · **State:** `accepted` · **Support:** `supported` · **Depth:** `2` · **Revision:** `r2` (`rev_4u6kope3uisrjc6625ft6nwss4`)
 - **Grounded On:** `SPEC-007`
 
 # CONF-007: Webhook Outbox Idempotency, SSRF Refusal & Minimal Payload Conformance Suite
