@@ -8,6 +8,7 @@ pub mod config;
 mod ingest;
 pub mod rbac;
 mod router;
+pub mod webui;
 
 use std::sync::Arc;
 
@@ -26,6 +27,8 @@ pub struct AppState {
     roles: Arc<RoleRegistry>,
     admission: Arc<Admission>,
     loopback: bool,
+    allowed_hosts: Arc<[String]>,
+    expected_scheme: &'static str,
 }
 
 impl FromRef<AppState> for SsoState {
@@ -59,6 +62,12 @@ impl AppState {
             roles,
             admission,
             loopback: config.listen.ip().is_loopback(),
+            allowed_hosts: config.allowed_hosts.clone().into(),
+            expected_scheme: if config.allow_insecure_cookies {
+                "http"
+            } else {
+                "https"
+            },
         })
     }
 

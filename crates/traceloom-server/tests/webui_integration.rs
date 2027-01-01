@@ -1,0 +1,644 @@
+#![forbid(unsafe_code)]
+#![deny(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+
+use std::{fs, time::Duration};
+
+use http::{HeaderMap, Method, StatusCode, header};
+use reqwest::{Client, RequestBuilder, Response};
+use seallink_sdk::{
+    SdkError, SigAlg, SigningKey,
+    model::ApproveInput,
+    seallink_wire::schema::{AuthChallengePayload, ChallengeResponse},
+    sso::sign_auth_challenge,
+};
+use serde::Deserialize;
+use serde_json::{Value, json};
+use tempfile::TempDir;
+use tokio::{net::TcpListener, sync::oneshot, task::JoinHandle};
+use traceloom_core::CoreError;
+use traceloom_server::{
+    AppState, ServerConfig, StartupError, router,
+    webui::{CSP_VALUE, validate_cookie_origin, validate_host_header},
+};
+
+type Test<T = ()> = Result<T, Box<dyn std::error::Error>>;
+const VECTORS: &str = include_str!("../../../vectors/conf-006-webui-security.json");
+const PRODUCTS: &str = "/v1/ui/products";
+const QUERY: &str = "/v1/products/prod-a/query";
+const OTHER: &str = "https://other.example.test";
+
+// Fixed sizes make omission of a case a fixture error.
+#[derive(Deserialize)]
+struct Suite {
+    expected_csp: String,
+    csp_header_cases: [Asset; 4],
+    origin_cookie_cases: [Origin; 8],
+    host_allowlist_cases: [Host; 7],
+    static_asset_hygiene_cases: [Hygiene; 5],
+}
+
+#[derive(Deserialize)]
+struct Asset {
+    path: String,
+    expected_status: u16,
+    expected_content_type: String,
+}
+
+#[derive(Deserialize)]
+struct Origin {
+    id: String,
+    method: String,
+    has_cookie: bool,
+    has_bearer: bool,
+    host: String,
+    origin: Option<String>,
+    scheme: String,
+    expect_allow: bool,
+    expected_status: u16,
+    expected_code: String,
+}
+
+#[derive(Deserialize)]
+struct Host {
+    id: String,
+    host: Option<String>,
+    loopback: bool,
+    allowlist: Vec<String>,
+    expect_allow: bool,
+}
+
+#[derive(Deserialize)]
+struct Hygiene {
+    id: String,
+    forbidden_patterns: Vec<String>,
+}
+
+fn config(dir: &TempDir) -> Test<ServerConfig> {
+    Ok(ServerConfig {
+        listen: "127.0.0.1:0".parse()?,
+        allowed_hosts: vec![],
+        data_dir: dir.path().canonicalize()?.join("collector"),
+        seallink_service_id: "traceloom".into(),
+        seallink_network: "seallink-mainnet".into(),
+        seallink_genesis: "ab".repeat(32),
+        seallink_registry_url: None,
+        bootstrap_admin: vec!["id/root".into()],
+        loopback_static_identities_file: None,
+        allow_insecure_cookies: true,
+        rate_events_per_sec: 2000,
+        rate_bytes_per_sec: 32 << 20,
+        max_event_rows: 100,
+        min_free_disk_mb: 0,
+    })
+}
+
+struct Server {
+    base: String,
+    http: Client,
+    state: AppState,
+    stop: oneshot::Sender<()>,
+    task: JoinHandle<std::io::Result<()>>,
+    dir: TempDir,
+}
+
+impl Server {
+    async fn start(
+        insecure: bool,
+        allowed_hosts: Vec<String>,
+        keys: &[(&str, SigningKey)],
+    ) -> Test<Self> {
+        let dir = tempfile::tempdir()?;
+        let mut cfg = config(&dir)?;
+        cfg.allow_insecure_cookies = insecure;
+        cfg.allowed_hosts = allowed_hosts;
+        if !keys.is_empty() {
+            let identities: Vec<_> = keys
+                .iter()
+                .map(|(name, key)| {
+                    json!({"name": name, "alg": "ed25519", "public_key_hex": key.public_key_hex()})
+                })
+                .collect();
+            let path = dir.path().join("identities.json");
+            fs::write(&path, serde_json::to_vec(&json!({"identities": identities}))?)?;
+            cfg.loopback_static_identities_file = Some(path);
+        }
+        let state = AppState::open(&cfg).await?;
+        let listener = TcpListener::bind(cfg.listen).await?;
+        let base = format!("http://{}", listener.local_addr()?);
+        let app = router(state.clone());
+        let (stop, shutdown) = oneshot::channel();
+        let task = tokio::spawn(async move {
+            axum::serve(listener, app)
+                .with_graceful_shutdown(async move {
+                    let _ = shutdown.await;
+                })
+                .await
+        });
+        Ok(Self {
+            base,
+            state,
+            stop,
+            task,
+            dir,
+            http: Client::builder()
+                .no_proxy()
+                .redirect(reqwest::redirect::Policy::none())
+                .timeout(Duration::from_secs(10))
+                .build()?,
+        })
+    }
+
+    fn get(&self, path: &str) -> RequestBuilder {
+        self.http.get(format!("{}{path}", self.base))
+    }
+
+    fn post(&self, path: &str) -> RequestBuilder {
+        self.http.post(format!("{}{path}", self.base))
+    }
+
+    async fn shutdown(self) -> Test {
+        self.stop.send(()).map_err(|_| "server stopped early")?;
+        self.task.await??;
+        self.state.store().shutdown().await?;
+        self.dir.close()?;
+        Ok(())
+    }
+}
+
+fn security_headers(headers: &HeaderMap) {
+    for (name, value) in [
+        ("content-security-policy", CSP_VALUE),
+        ("x-content-type-options", "nosniff"),
+        ("x-frame-options", "DENY"),
+        ("referrer-policy", "no-referrer"),
+        ("cross-origin-resource-policy", "same-origin"),
+        ("cache-control", "no-store"),
+    ] {
+        assert_eq!(headers.get_all(name).iter().count(), 1, "{name}");
+        assert_eq!(headers[name], value, "{name}");
+    }
+    assert!(
+        !headers
+            .keys()
+            .any(|h| h.as_str().starts_with("access-control-"))
+    );
+}
+
+async fn checked(request: RequestBuilder, status: u16) -> Test<Response> {
+    let response = request.send().await?;
+    assert_eq!(response.status().as_u16(), status);
+    security_headers(response.headers());
+    Ok(response)
+}
+
+async fn refusal(request: RequestBuilder, error: CoreError) -> Test {
+    let response = checked(request, error.http_status()).await?;
+    let h = response.headers();
+    assert_eq!(h[header::CONTENT_TYPE], "application/problem+json");
+    if error == CoreError::Forbidden {
+        assert_eq!(h[header::CONNECTION], "close");
+    }
+    let expected = json!({
+        "type": "about:blank",
+        "title": response.status().canonical_reason(),
+        "status": error.http_status(),
+        "code": error.error_code(),
+        "detail": error.safe_message(),
+        "trace_id": h["x-trace-id"].to_str()?,
+        "request_id": h["x-request-id"].to_str()?,
+    });
+    assert_eq!(response.json::<Value>().await?, expected);
+    Ok(())
+}
+
+#[tokio::test]
+async fn conf_006_embedded_assets_and_hygiene() -> Test {
+    let suite: Suite = serde_json::from_str(VECTORS)?;
+    assert_eq!(CSP_VALUE, suite.expected_csp);
+    let server = Server::start(true, vec![], &[]).await?;
+    for case in suite.csp_header_cases {
+        let response = checked(server.get(&case.path), case.expected_status).await?;
+        assert_eq!(
+            response.headers()[header::CONTENT_TYPE],
+            case.expected_content_type.as_str()
+        );
+        let source = match case.path.as_str() {
+            "/" | "/ui" => include_str!("../../../webui/index.html"),
+            "/assets/app.js" => include_str!("../../../webui/app.js"),
+            "/assets/styles.css" => include_str!("../../../webui/styles.css"),
+            _ => return Err("unexpected asset vector".into()),
+        };
+        assert_eq!(response.bytes().await?.as_ref(), source.as_bytes());
+        for check in &suite.static_asset_hygiene_cases {
+            for pattern in &check.forbidden_patterns {
+                assert!(
+                    !source.contains(pattern.as_str()),
+                    "{} {}",
+                    check.id,
+                    case.path
+                );
+            }
+        }
+        if case.path == "/" {
+            assert_eq!(source.matches("<script").count(), 1);
+            assert!(source.contains(r#"<script type="module" src="/assets/app.js"></script>"#));
+            assert!(source.contains(r#"href="/assets/styles.css""#));
+            assert!(!source.contains(" style="));
+        }
+    }
+    for path in [
+        "/assets/foo.js",
+        "/assets/nested/file",
+        "/assets/..%2Findex.html",
+    ] {
+        refusal(server.get(path), CoreError::NotFound).await?;
+    }
+    server.shutdown().await
+}
+
+#[tokio::test]
+async fn conf_006_cookie_origin() -> Test {
+    let suite: Suite = serde_json::from_str(VECTORS)?;
+    let dev = Server::start(true, vec![], &[]).await?;
+    let secure = Server::start(false, vec!["app.example.test".into()], &[]).await?;
+    for case in suite.origin_cookie_cases {
+        let method = case.method.parse::<Method>()?;
+        let verdict = validate_cookie_origin(
+            &method,
+            case.has_cookie,
+            case.has_bearer,
+            &case.host,
+            case.origin.as_deref(),
+            &case.scheme,
+        );
+        let expected = if case.expect_allow {
+            Ok(())
+        } else {
+            Err(CoreError::Forbidden)
+        };
+        assert_eq!(verdict, expected, "{}", case.id);
+        let server = match case.scheme.as_str() {
+            "http" => &dev,
+            "https" => &secure,
+            _ => return Err("unexpected scheme".into()),
+        };
+        // Both routes work without a session, isolating the middleware verdict.
+        let mut req = match method {
+            Method::GET => server.get("/"),
+            Method::POST => server.post("/auth/challenge").json(&json!({})),
+            _ => return Err("unexpected method".into()),
+        }
+        .header(header::HOST, case.host);
+        if case.has_cookie {
+            req = req.header(header::COOKIE, "probe=1");
+        }
+        if case.has_bearer {
+            req = req.bearer_auth("probe");
+        }
+        if let Some(origin) = case.origin {
+            req = req.header(header::ORIGIN, origin);
+        }
+        if case.expect_allow {
+            assert_eq!(case.expected_code, "OK");
+            checked(req, case.expected_status).await?;
+        } else {
+            assert_eq!(case.expected_status, CoreError::Forbidden.http_status());
+            assert_eq!(case.expected_code, CoreError::Forbidden.error_code());
+            refusal(req, CoreError::Forbidden).await?;
+        }
+    }
+    secure.shutdown().await?;
+    dev.shutdown().await
+}
+
+#[tokio::test]
+async fn conf_006_host_allowlist() -> Test {
+    let suite: Suite = serde_json::from_str(VECTORS)?;
+    let local = Server::start(true, vec![], &[]).await?;
+    for case in suite.host_allowlist_cases {
+        let verdict = validate_host_header(case.host.as_deref(), case.loopback, &case.allowlist);
+        assert_eq!(verdict.is_ok(), case.expect_allow, "{}", case.id);
+        let explicit = if case.allowlist.is_empty() {
+            None
+        } else {
+            Some(Server::start(false, case.allowlist, &[]).await?)
+        };
+        let server = explicit.as_ref().unwrap_or(&local);
+        let req = server
+            .get("/healthz")
+            .header(header::HOST, case.host.ok_or("host")?);
+        if case.expect_allow {
+            checked(req, 200).await?;
+        } else {
+            assert_eq!(verdict, Err(CoreError::Forbidden));
+            refusal(req, CoreError::Forbidden).await?;
+        }
+        if let Some(server) = explicit {
+            server.shutdown().await?;
+        }
+    }
+    for request in [
+        local.get("/"),
+        local.get("/auth/me"),
+        local.get(PRODUCTS),
+        local.post("/v1/ingest/envelope"),
+    ] {
+        let duplicate = request
+            .header(header::HOST, "localhost")
+            .header(header::HOST, "localhost");
+        refusal(duplicate, CoreError::Forbidden).await?;
+    }
+    local.shutdown().await
+}
+
+#[test]
+fn strict_authorities_and_effective_ports() -> Test {
+    use CoreError::Forbidden;
+
+    for host in [
+        None,
+        Some(""),
+        Some(" localhost"),
+        Some("localhost "),
+        Some("localhost,localhost"),
+        Some("localhost:"),
+        Some("localhost:65536"),
+        Some("localhost:+80"),
+        Some("localhost:abc"),
+        Some("localhost/path"),
+        Some("[localhost]"),
+        Some("::1"),
+        Some("[::1]extra"),
+        Some("user@localhost"),
+    ] {
+        assert_eq!(validate_host_header(host, true, &[]), Err(Forbidden));
+    }
+    assert_eq!(
+        validate_host_header(Some("localhost"), false, &[]),
+        Err(Forbidden)
+    );
+    validate_host_header(Some("127.0.0.7:8000"), true, &[])?;
+    validate_host_header(Some("[::1]:8080"), false, &["::1".into()])?;
+    let hosts = ["UI.Example.Test:443".to_owned(), "[::1]:8080".to_owned()];
+    validate_host_header(Some("ui.example.test:443"), false, &hosts)?;
+    validate_host_header(Some("[0:0:0:0:0:0:0:1]:8080"), false, &hosts)?;
+    for host in ["localhost", "ui.example.test", "ui.example.test:80", "[::1]"] {
+        assert_eq!(
+            validate_host_header(Some(host), true, &hosts),
+            Err(Forbidden)
+        );
+    }
+
+    let origin = |method: Method, value: Option<&str>| {
+        validate_cookie_origin(&method, true, true, "UI.example.test:443", value, "https")
+    };
+    for method in [Method::HEAD, Method::OPTIONS, Method::GET] {
+        origin(method.clone(), None)?;
+        assert_eq!(origin(method, Some(OTHER)), Err(Forbidden));
+    }
+    for method in [Method::POST, Method::PUT, Method::PATCH, Method::DELETE] {
+        assert_eq!(origin(method.clone(), None), Err(Forbidden));
+        origin(method, Some("https://ui.example.test"))?;
+    }
+    for raw in [
+        "",
+        "null",
+        "ui.example.test",
+        "https://ui.example.test/",
+        "https://ui.example.test/a",
+        "https://ui.example.test?q",
+        "https://ui.example.test#fragment",
+        "https://ui.example.test:",
+        "https://user@ui.example.test",
+        "https://ui.example.test https://ui.example.test",
+    ] {
+        assert_eq!(origin(Method::GET, Some(raw)), Err(Forbidden), "{raw}");
+    }
+    validate_cookie_origin(
+        &Method::POST,
+        true,
+        false,
+        "[::1]",
+        Some("http://[::1]:80"),
+        "http",
+    )?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn startup_rejects_missing_or_malformed_allowlist_before_storage() -> Test {
+    let dir = tempfile::tempdir()?;
+    let mut cfg = config(&dir)?;
+    cfg.listen = "0.0.0.0:8080".parse()?;
+    cfg.allow_insecure_cookies = false;
+    cfg.seallink_registry_url = Some("https://registry.example.test".into());
+    assert!(matches!(
+        AppState::open(&cfg).await,
+        Err(StartupError::AllowedHostsRequired)
+    ));
+    for bad in ["", "user@localhost", "host ", "app.example.test:bad", "[x]"] {
+        cfg.allowed_hosts = vec!["localhost".into(), bad.into()];
+        assert!(matches!(
+            AppState::open(&cfg).await,
+            Err(StartupError::InvalidAllowedHost)
+        ));
+    }
+    assert!(!cfg.data_dir.exists());
+    Ok(())
+}
+
+#[tokio::test]
+async fn missing_host_is_rejected_even_in_process() -> Test {
+    use axum::body::{Body, to_bytes};
+    use tower::ServiceExt;
+
+    let dir = tempfile::tempdir()?;
+    let state = AppState::open(&config(&dir)?).await?;
+    let request = http::Request::get("/").body(Body::empty())?;
+    let response = router(state.clone()).oneshot(request).await?;
+    assert_eq!(response.status(), StatusCode::FORBIDDEN);
+    security_headers(response.headers());
+    assert_eq!(response.headers()[header::CONNECTION], "close");
+    let body = to_bytes(response.into_body(), 4096).await?;
+    assert_eq!(serde_json::from_slice::<Value>(&body)?["code"], "FORBIDDEN");
+    state.store().shutdown().await?;
+    Ok(())
+}
+
+fn signing_key() -> Test<SigningKey> {
+    Ok(SigningKey::generate(SigAlg::Ed25519).map_err(SdkError::from)?)
+}
+
+async fn login(server: &Server, name: &str, key: &SigningKey, secure: bool) -> Test<String> {
+    let origin = if secure {
+        server.base.replacen("http://", "https://", 1)
+    } else {
+        server.base.clone()
+    };
+    let challenge = server
+        .post("/auth/challenge")
+        .header(header::ORIGIN, &origin)
+        .json(&json!({"audience": "traceloom"}));
+    let draft: ChallengeResponse = checked(challenge, 200).await?.json().await?;
+    let signed = sign_auth_challenge(
+        key,
+        AuthChallengePayload {
+            type_: String::new(),
+            network: draft.network,
+            genesis: draft.genesis,
+            service_id: draft.service_id,
+            audience: draft.audience,
+            channel_binding: draft.channel_binding,
+            name: Some(name.into()),
+            nonce: draft.nonce,
+            issued_at: draft.issued_at.try_into()?,
+            expires_at: draft.expires_at.try_into()?,
+            auth_alg: key.alg().as_str().into(),
+            auth_pubkey: key.public_key_hex(),
+        },
+    )?;
+    let challenge = String::from_utf8(signed)?;
+    let verify = server
+        .post("/auth/verify")
+        .header(header::ORIGIN, origin)
+        .json(&json!({"challenge": challenge, "set_cookie": true}));
+    let response = checked(verify, 200).await?;
+    let raw = response.headers()[header::SET_COOKIE].to_str()?;
+    let (cookie, flags) = raw.split_once(';').ok_or("missing cookie flags")?;
+    let flags = flags.to_ascii_lowercase();
+    assert!(flags.contains("httponly"));
+    assert!(flags.contains("samesite=strict") || flags.contains("samesite=lax"));
+    assert_eq!(flags.contains("secure"), secure);
+    let cookie = cookie.to_owned();
+    let body: Value = response.json().await?;
+    assert!(body["token"].as_str().is_none_or(str::is_empty));
+    Ok(cookie)
+}
+
+#[tokio::test]
+async fn secure_cookie_behind_https_termination() -> Test {
+    let keys = [("id/root", signing_key()?)];
+    let server = Server::start(false, vec![], &keys).await?;
+    let cookie = login(&server, keys[0].0, &keys[0].1, true).await?;
+    let get = || server.get(PRODUCTS).header(header::COOKIE, &cookie);
+    refusal(
+        get().header(header::ORIGIN, &server.base),
+        CoreError::Forbidden,
+    )
+    .await?;
+    let origin = server.base.replacen("http://", "https://", 1);
+    checked(get().header(header::ORIGIN, origin), 200).await?;
+    server.shutdown().await
+}
+
+#[tokio::test]
+async fn live_product_isolation_and_cookie_origin() -> Test {
+    use CoreError::{Forbidden, IngestUnauthorized, Unauthorized};
+
+    let keys = [
+        ("id/root", signing_key()?),
+        ("id/viewer-a", signing_key()?),
+        ("id/triager-a", signing_key()?),
+    ];
+    let server = Server::start(true, vec![], &keys).await?;
+    let store = server.state.store();
+    for (id, display) in [("prod-a", "Alpha"), ("prod-b", "Beta"), ("retired", "Old")] {
+        store.create_product(id, display, 1).await?;
+    }
+    let methods: Value = checked(server.get("/v1/auth/methods"), 200)
+        .await?
+        .json()
+        .await?;
+    assert_eq!(methods["service_id"], "traceloom");
+    refusal(server.get(PRODUCTS), Unauthorized).await?;
+    refusal(server.get(PRODUCTS).bearer_auth("invalid"), Unauthorized).await?;
+    refusal(
+        server.get(PRODUCTS).header("x-traceloom-key", "probe"),
+        Unauthorized,
+    )
+    .await?;
+
+    let root = login(&server, keys[0].0, &keys[0].1, false).await?;
+    let mut sessions = Vec::new();
+    for ((name, key), role) in keys[1..].iter().zip(["viewer", "triager"]) {
+        let cookie = login(&server, name, key, false).await?;
+        let before = server.get(PRODUCTS).header(header::COOKIE, &cookie);
+        assert_eq!(
+            checked(before, 200).await?.json::<Value>().await?,
+            json!({"products": []})
+        );
+        // Grant on the existing sessions, including a product archived below.
+        for id in ["prod-a", "retired"] {
+            let grant = ApproveInput {
+                name: (*name).into(),
+                project_id: id.into(),
+                level: role.into(),
+                ..ApproveInput::default()
+            };
+            let req = server
+                .post("/v1/sso/approve")
+                .header(header::COOKIE, &root)
+                .header(header::ORIGIN, &server.base)
+                .json(&grant);
+            checked(req, 200).await?;
+        }
+        let granted = server.get(PRODUCTS).header(header::COOKIE, &cookie);
+        let active: Value = checked(granted, 200).await?.json().await?;
+        assert_eq!(
+            active,
+            json!({"products": [
+                {"product_id": "prod-a", "display_name": "Alpha"},
+                {"product_id": "retired", "display_name": "Old"}
+            ]})
+        );
+        sessions.push((*name, cookie));
+    }
+    store.archive_product("retired").await?;
+    for (name, cookie) in sessions {
+        let get = |path| server.get(path).header(header::COOKIE, &cookie);
+        for path in [PRODUCTS, "/auth/me"] {
+            refusal(get(path).header(header::ORIGIN, OTHER), Forbidden).await?;
+            for req in [get(path), get(path).header(header::ORIGIN, &server.base)] {
+                let data: Value = checked(req, 200).await?.json().await?;
+                if path == PRODUCTS {
+                    assert_eq!(
+                        data,
+                        json!({"products": [{"product_id": "prod-a", "display_name": "Alpha"}]})
+                    );
+                } else {
+                    assert_eq!(data["name"], name);
+                }
+            }
+        }
+        refusal(
+            get(PRODUCTS).header("x-traceloom-key", "probe"),
+            Unauthorized,
+        )
+        .await?;
+        let duplicate = get(PRODUCTS)
+            .header(header::ORIGIN, &server.base)
+            .header(header::ORIGIN, &server.base);
+        refusal(duplicate, Forbidden).await?;
+        for path in ["/v1/ingest/envelope", "/v1/ingest/spans"] {
+            let req = server.post(path).header(header::COOKIE, &cookie);
+            refusal(req, IngestUnauthorized).await?;
+        }
+        for (path, body) in [
+            (QUERY, json!({"dsl": "stats()"})),
+            ("/v1/products/prod-a/grep", json!({"query": "timeout"})),
+            ("/auth/logout", json!({})),
+        ] {
+            let post = || server.post(path).header(header::COOKIE, &cookie).json(&body);
+            refusal(post(), Forbidden).await?;
+            refusal(post().bearer_auth("probe"), Forbidden).await?;
+            refusal(post().header(header::ORIGIN, OTHER), Forbidden).await?;
+            let allowed = post().header(header::ORIGIN, &server.base);
+            let result: Value = checked(allowed, 200).await?.json().await?;
+            if path == QUERY {
+                assert_eq!(result["data"]["issues"], 0);
+            }
+        }
+        refusal(get(PRODUCTS), Unauthorized).await?;
+    }
+    server.shutdown().await
+}

@@ -125,6 +125,7 @@ fn config(dir: &TempDir) -> Test<ServerConfig> {
     let root = dir.path().canonicalize()?;
     Ok(ServerConfig {
         listen: "127.0.0.1:0".parse()?,
+        allowed_hosts: Vec::new(),
         data_dir: root.join("collector"),
         seallink_service_id: "traceloom".into(),
         seallink_network: "seallink-mainnet".into(),
@@ -728,6 +729,7 @@ async fn sdk_framing_under_load(s: &Server) -> Test {
             Overloaded,
         ),
     ] {
+        let request = request.header(header::HOST, "127.0.0.1:8080");
         let response = app.clone().oneshot(request.body(Body::empty())?).await?;
         let (parts, body) = response.into_parts();
         assert_eq!(parts.headers[header::CONNECTION], "close");

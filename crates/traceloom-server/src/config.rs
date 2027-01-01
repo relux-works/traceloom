@@ -22,6 +22,10 @@ pub enum StartupError {
     LoopbackOnly,
     #[error("A non-loopback listener requires a SealLink registry URL.")]
     RegistryRequired,
+    #[error("A non-loopback listener requires --allowed-hosts.")]
+    AllowedHostsRequired,
+    #[error("Expected a host or host:port in --allowed-hosts.")]
+    InvalidAllowedHost,
     #[error("Select only one SealLink identity source.")]
     ConflictingResolvers,
     #[error("Invalid loopback identity file.")]
@@ -39,6 +43,9 @@ pub enum StartupError {
 pub struct ServerConfig {
     #[arg(long, env = "TRACELOOM_LISTEN", default_value = "127.0.0.1:8080")]
     pub listen: SocketAddr,
+    /// Public hostnames or IPs, optionally restricted to a port. Defaults to loopback only.
+    #[arg(long, env = "TRACELOOM_ALLOWED_HOSTS", value_delimiter = ',')]
+    pub allowed_hosts: Vec<String>,
     #[arg(long, env = "TRACELOOM_DATA_DIR", default_value = "traceloom-data")]
     pub data_dir: PathBuf,
     #[arg(
@@ -108,6 +115,16 @@ impl ServerConfig {
             if registry.is_none_or(str::is_empty) {
                 return Err(StartupError::RegistryRequired);
             }
+            if self.allowed_hosts.is_empty() {
+                return Err(StartupError::AllowedHostsRequired);
+            }
+        }
+        if self
+            .allowed_hosts
+            .iter()
+            .any(|h| !crate::webui::valid_allowed_host(h))
+        {
+            return Err(StartupError::InvalidAllowedHost);
         }
         let network = match self.seallink_network.as_str() {
             "seallink-mainnet" => "main",
