@@ -1,5 +1,5 @@
 {
-  "board_seq": 241,
+  "board_seq": 243,
   "edges": [
     {
       "kind": "supports",
@@ -256,10 +256,10 @@
       "entity_id": "ent_c76mmqbmutduhlqtgqg5uraajy",
       "file": "specs/CONF-006.md",
       "key": "CONF-006",
-      "rev_id": "rev_z6ufq54mbsmluyctxzdn4kjo2i",
-      "rev_no": 3,
+      "rev_id": "rev_nz45upj5k2iyfnz7xqf5xlgjmi",
+      "rev_no": 4,
       "state": "accepted",
-      "support_state": "unsupported",
+      "support_state": "supported",
       "title": "CONF-006: WebUI Read-Only CSP, Overview Board, Origin/Host & DOM Hygiene Conformance Suite",
       "type": "conformance"
     },
