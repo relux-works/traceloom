@@ -47,7 +47,7 @@ func sensitiveKey(key string) bool {
 	}, key)
 	for _, word := range []string{
 		"password", "passwd", "passphrase", "secret", "token", "apikey",
-		"authorization", "cookie", "privatekey", "accesskey", "ingestkey",
+		"authorization", "cookie", "privatekey", "accesskey", "ingestkey", "obskey",
 		"credential", "sessionid", "bearer", "signature", "authkey",
 	} {
 		if strings.Contains(key, word) {
