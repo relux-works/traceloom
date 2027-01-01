@@ -1,5 +1,5 @@
 {
-  "board_seq": 73,
+  "board_seq": 110,
   "edges": [
     {
       "kind": "supports",
@@ -25,6 +25,11 @@
       "kind": "supports",
       "source": "AXIOM-001",
       "target": "SPEC-005"
+    },
+    {
+      "kind": "supports",
+      "source": "AXIOM-001",
+      "target": "SPEC-006"
     },
     {
       "kind": "supports",
@@ -126,6 +131,18 @@
       "type": "spec"
     },
     {
+      "depth": 1,
+      "entity_id": "ent_c2pk4polrjss73arovliq6steu",
+      "file": "specs/SPEC-006.md",
+      "key": "SPEC-006",
+      "rev_id": "rev_4576hxg7kkyalobh6qznagtkca",
+      "rev_no": 1,
+      "state": "accepted",
+      "support_state": "supported",
+      "title": "SPEC-006: Embedded Strictly Read-Only WebUI Security, CSP, Origin/Host Enforcement & Authenticated Read Surface",
+      "type": "spec"
+    },
+    {
       "depth": 2,
       "entity_id": "ent_fx4xjox2apl7bf2thjmc2nnn2m",
       "file": "specs/CONF-001.md",
@@ -191,14 +208,14 @@
   "schema": "spec-graph/v2",
   "stats": {
     "by_state": {
-      "accepted": 11
+      "accepted": 12
     },
     "by_type": {
       "axiom": 1,
       "conformance": 5,
-      "spec": 5
+      "spec": 6
     },
-    "support_edges": 10,
-    "total_nodes": 11
+    "support_edges": 11,
+    "total_nodes": 12
   }
 }
