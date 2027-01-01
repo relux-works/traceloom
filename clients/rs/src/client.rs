@@ -1,0 +1,445 @@
+use std::{
+    cell::Cell,
+    net::{Ipv4Addr, Ipv6Addr, SocketAddr},
+    sync::{
+        Arc, Condvar, Mutex,
+        atomic::{AtomicBool, AtomicU64, Ordering},
+        mpsc,
+    },
+    thread,
+    time::{Duration, Instant},
+};
+
+use reqwest::{Client, Response, header};
+use serde::Deserialize;
+use thiserror::Error;
+use tokio::sync::mpsc::Receiver;
+use url::Url;
+use zeroize::Zeroizing;
+
+use crate::{
+    ClientConfig, ClientStats, Envelope, SpanBatch,
+    retry::{RetryAction, classify_http_status, compute_backoff_ms, parse_retry_after_ms},
+    ring::BoundedRing,
+    wire::generate_event_id,
+};
+
+thread_local! {
+    static IN_EXPORT: Cell<bool> = const { Cell::new(false) };
+}
+
+pub(crate) fn is_in_export() -> bool {
+    IN_EXPORT.try_with(Cell::get).unwrap_or_default()
+}
+
+struct ExportGuard(bool);
+
+impl ExportGuard {
+    fn enter() -> Self {
+        Self(IN_EXPORT.with(|flag| flag.replace(true)))
+    }
+}
+
+impl Drop for ExportGuard {
+    fn drop(&mut self) {
+        IN_EXPORT.with(|flag| flag.set(self.0));
+    }
+}
+
+#[derive(Debug, Error)]
+pub enum ClientError {
+    #[error("collector endpoint requires HTTPS or explicitly enabled loopback HTTP")]
+    InvalidEndpoint,
+    #[error("queue capacity must be in 16..=16384")]
+    InvalidQueueCapacity,
+    #[error("service and optional release must be 1 to 64 bytes")]
+    InvalidServiceMetadata,
+    #[error("ingest key cannot be represented as a bearer header")]
+    InvalidIngestKey,
+    #[error("could not start the TraceLoom exporter")]
+    ExporterStartup,
+}
+
+enum Item {
+    Envelope(Envelope),
+    Spans(SpanBatch),
+}
+
+#[derive(Default)]
+struct Completion {
+    settled: u64,
+    stopped: bool,
+}
+
+struct Shared {
+    ring: BoundedRing<Option<Item>>,
+    closing: AtomicBool,
+    completion: Mutex<Completion>,
+    changed: Condvar,
+    sent: AtomicU64,
+    deduplicated: AtomicU64,
+    dropped_permanent_4xx: AtomicU64,
+    dropped_transport_failed: AtomicU64,
+    dropped_reentrant: AtomicU64,
+}
+
+pub struct TraceLoomClient {
+    shared: Arc<Shared>,
+    service: String,
+    release_sha: Option<String>,
+    id_prefix: u64,
+    next_id: AtomicU64,
+}
+
+impl TraceLoomClient {
+    pub fn new(config: ClientConfig) -> Result<Arc<Self>, ClientError> {
+        config.validate()?;
+        let (ring, receiver) = BoundedRing::new(config.queue_capacity);
+        let shared = Arc::new(Shared {
+            ring,
+            closing: AtomicBool::new(false),
+            completion: Mutex::default(),
+            changed: Condvar::new(),
+            sent: AtomicU64::new(0),
+            deduplicated: AtomicU64::new(0),
+            dropped_permanent_4xx: AtomicU64::new(0),
+            dropped_transport_failed: AtomicU64::new(0),
+            dropped_reentrant: AtomicU64::new(0),
+        });
+        let seed = u128::from_str_radix(&generate_event_id(), 16).unwrap_or_default();
+        let client = Arc::new(Self {
+            shared: Arc::clone(&shared),
+            service: config.service.clone(),
+            release_sha: config.release_sha.clone(),
+            id_prefix: (seed >> 64) as u64 ^ seed as u64,
+            // Capture needs only an atomic counter after the client is initialized.
+            next_id: AtomicU64::new(0),
+        });
+        let (ready, started) = mpsc::sync_channel(1);
+        let _worker = thread::Builder::new()
+            .name("traceloom-export".to_owned())
+            .spawn(move || {
+                let _guard = ExportGuard::enter();
+                let startup = (|| {
+                    let runtime = tokio::runtime::Builder::new_current_thread()
+                        .enable_all()
+                        .build()
+                        .map_err(|_| ClientError::ExporterStartup)?;
+                    let exporter = Exporter::new(config)?;
+                    Ok((runtime, exporter))
+                })();
+                match startup {
+                    Ok((runtime, exporter)) => {
+                        if ready.send(Ok(())).is_ok() {
+                            runtime.block_on(exporter.run(&shared, receiver));
+                        }
+                    }
+                    Err(error) => drop(ready.send(Err(error))),
+                }
+            })
+            .map_err(|_| ClientError::ExporterStartup)?;
+        started.recv().map_err(|_| ClientError::ExporterStartup)??;
+        Ok(client)
+    }
+
+    /// Returns the assigned ID even when the queue refuses the envelope.
+    pub fn capture_error(&self, error_type: impl AsRef<str>, message: impl AsRef<str>) -> String {
+        let envelope = self.error_envelope(error_type.as_ref(), message.as_ref());
+        let id = envelope.event_id.clone();
+        self.capture_envelope(envelope);
+        id
+    }
+
+    pub fn capture_envelope(&self, mut env: Envelope) -> bool {
+        if self.shared.closing.load(Ordering::Acquire) || !env.fits_queue() {
+            return false;
+        }
+        if env.event_id.is_empty() {
+            env.event_id = self.event_id();
+        }
+        self.shared.ring.try_push(Some(Item::Envelope(env)))
+    }
+
+    pub fn capture_spans(&self, batch: SpanBatch) -> bool {
+        if self.shared.closing.load(Ordering::Acquire) || !batch.fits_queue() {
+            return false;
+        }
+        self.shared.ring.try_push(Some(Item::Spans(batch)))
+    }
+
+    #[must_use]
+    pub fn stats(&self) -> ClientStats {
+        ClientStats {
+            enqueued: self.shared.ring.enqueued.load(Ordering::Acquire),
+            sent: self.shared.sent.load(Ordering::Relaxed),
+            deduplicated: self.shared.deduplicated.load(Ordering::Relaxed),
+            dropped_queue_full: self.shared.ring.dropped_queue_full.load(Ordering::Relaxed),
+            dropped_permanent_4xx: self.shared.dropped_permanent_4xx.load(Ordering::Relaxed),
+            dropped_transport_failed: self.shared.dropped_transport_failed.load(Ordering::Relaxed),
+            dropped_reentrant: self.shared.dropped_reentrant.load(Ordering::Relaxed),
+        }
+    }
+
+    /// Waits until all outstanding work has settled, including in-flight attempts.
+    #[must_use]
+    pub fn flush(&self, timeout: Duration) -> bool {
+        self.wait(timeout, |completion| {
+            completion.settled == self.shared.ring.enqueued.load(Ordering::Acquire)
+        })
+    }
+
+    /// Stops accepting work and waits for the exporter to finish draining.
+    #[must_use]
+    pub fn shutdown(&self, timeout: Duration) -> bool {
+        let start = Instant::now();
+        self.close();
+        self.wait(timeout.saturating_sub(start.elapsed()), |completion| {
+            completion.stopped
+        })
+    }
+
+    pub(crate) fn error_envelope(&self, error_type: &str, message: &str) -> Envelope {
+        let error_type = if error_type.is_empty() {
+            "Error"
+        } else {
+            bounded_text(error_type)
+        };
+        let mut envelope = Envelope::new(&self.service, error_type, bounded_text(message));
+        envelope.event_id = self.event_id();
+        envelope.release_sha.clone_from(&self.release_sha);
+        envelope
+    }
+
+    pub(crate) fn drop_reentrant(&self) {
+        self.shared
+            .dropped_reentrant
+            .fetch_add(1, Ordering::Relaxed);
+    }
+
+    fn event_id(&self) -> String {
+        let seq = self.next_id.fetch_add(1, Ordering::Relaxed);
+        format!("{:016x}{seq:016x}", self.id_prefix)
+    }
+
+    fn close(&self) {
+        if !self.shared.closing.swap(true, Ordering::AcqRel) {
+            self.shared.ring.wake(None);
+        }
+    }
+
+    fn wait(&self, timeout: Duration, done: impl Fn(&Completion) -> bool) -> bool {
+        let start = Instant::now();
+        let Ok(completion) = self.shared.completion.lock() else {
+            return false;
+        };
+        self.shared
+            .changed
+            .wait_timeout_while(
+                completion,
+                timeout.saturating_sub(start.elapsed()),
+                |completion| !done(completion),
+            )
+            .is_ok_and(|(completion, result)| !result.timed_out() || done(&completion))
+    }
+}
+
+impl Drop for TraceLoomClient {
+    fn drop(&mut self) {
+        self.close();
+    }
+}
+
+// Refuse oversized text as a whole so truncation cannot split a credential.
+pub(crate) fn bounded_text(text: &str) -> &str {
+    if text.len() <= 65_536 {
+        text
+    } else {
+        "[REDACTED_OVERSIZED]"
+    }
+}
+
+struct Exporter {
+    http: Client,
+    envelope_url: Url,
+    spans_url: Url,
+    auth: header::HeaderValue,
+    max_retries: u32,
+    base_backoff_ms: u64,
+    max_backoff_ms: u64,
+}
+
+impl Exporter {
+    fn new(config: ClientConfig) -> Result<Self, ClientError> {
+        let secret = config.ingest_key.expose_secret();
+        if secret.is_empty() {
+            return Err(ClientError::InvalidIngestKey);
+        }
+        let bearer = Zeroizing::new(format!("Bearer {}", secret.as_str()));
+        let mut auth = header::HeaderValue::from_bytes(bearer.as_bytes())
+            .map_err(|_| ClientError::InvalidIngestKey)?;
+        auth.set_sensitive(true);
+        let mut builder = Client::builder()
+            .no_proxy()
+            .redirect(reqwest::redirect::Policy::none())
+            .retry(reqwest::retry::never())
+            .timeout(Duration::from_millis(config.request_timeout_ms));
+        if config.endpoint.scheme() == "http" && config.endpoint.host_str() == Some("localhost") {
+            builder = builder.resolve_to_addrs(
+                "localhost",
+                &[
+                    SocketAddr::from((Ipv4Addr::LOCALHOST, 0)),
+                    SocketAddr::from((Ipv6Addr::LOCALHOST, 0)),
+                ],
+            );
+        }
+        Ok(Self {
+            http: builder.build().map_err(|_| ClientError::ExporterStartup)?,
+            envelope_url: config
+                .endpoint
+                .join("/v1/ingest/envelope")
+                .map_err(|_| ClientError::InvalidEndpoint)?,
+            spans_url: config
+                .endpoint
+                .join("/v1/ingest/spans")
+                .map_err(|_| ClientError::InvalidEndpoint)?,
+            auth,
+            max_retries: config.max_retries,
+            base_backoff_ms: config.base_backoff_ms,
+            max_backoff_ms: config.max_backoff_ms,
+        })
+    }
+
+    async fn run(self, shared: &Shared, mut receiver: Receiver<Option<Item>>) {
+        loop {
+            if shared.closing.load(Ordering::Acquire) {
+                receiver.close();
+            }
+            let Some(entry) = receiver.recv().await else {
+                break;
+            };
+            if let Some(item) = entry {
+                self.send(shared, item).await;
+                if let Ok(mut completion) = shared.completion.lock() {
+                    completion.settled = completion.settled.wrapping_add(1);
+                    shared.changed.notify_all();
+                }
+            }
+        }
+        if let Ok(mut completion) = shared.completion.lock() {
+            completion.stopped = true;
+            shared.changed.notify_all();
+        }
+    }
+
+    async fn send(&self, shared: &Shared, item: Item) {
+        let (url, body) = match item {
+            Item::Envelope(envelope) => (&self.envelope_url, envelope.into_json()),
+            Item::Spans(batch) => (&self.spans_url, batch.into_json()),
+        };
+        let Ok(body) = body else {
+            shared
+                .dropped_transport_failed
+                .fetch_add(1, Ordering::Relaxed);
+            return;
+        };
+        for attempt in 0..=self.max_retries {
+            let mut retry_after = None;
+            if let Ok(response) = self
+                .http
+                .post(url.clone())
+                .header(header::CONTENT_TYPE, "application/json")
+                .header(header::AUTHORIZATION, self.auth.clone())
+                .body(body.clone())
+                .send()
+                .await
+            {
+                let status = response.status().as_u16();
+                match classify_http_status(status) {
+                    RetryAction::Accept => {
+                        if status == 202 && is_deduplicated(response).await {
+                            shared.deduplicated.fetch_add(1, Ordering::Relaxed);
+                        }
+                        shared.sent.fetch_add(1, Ordering::Relaxed);
+                        return;
+                    }
+                    RetryAction::DropPermanent4xx => {
+                        shared.dropped_permanent_4xx.fetch_add(1, Ordering::Relaxed);
+                        return;
+                    }
+                    RetryAction::Retry => {
+                        let header = response
+                            .headers()
+                            .get(header::RETRY_AFTER)
+                            .and_then(|value| value.to_str().ok());
+                        retry_after = parse_retry_after_ms(header, self.max_backoff_ms);
+                    }
+                }
+            }
+            if attempt == self.max_retries {
+                break;
+            }
+            let mut jitter = [128];
+            if getrandom::fill(&mut jitter).is_err() {
+                jitter = [128];
+            }
+            let delay = compute_backoff_ms(
+                attempt,
+                self.base_backoff_ms,
+                self.max_backoff_ms,
+                retry_after,
+                jitter[0],
+            );
+            tokio::time::sleep(Duration::from_millis(delay)).await;
+        }
+        shared
+            .dropped_transport_failed
+            .fetch_add(1, Ordering::Relaxed);
+    }
+}
+
+async fn is_deduplicated(mut response: Response) -> bool {
+    #[derive(Deserialize)]
+    struct Receipt {
+        deduplicated: bool,
+    }
+
+    let mut body = Vec::new();
+    loop {
+        match response.chunk().await {
+            Ok(Some(chunk)) if chunk.len() <= 4096 - body.len() => body.extend_from_slice(&chunk),
+            Ok(None) => {
+                return serde_json::from_slice::<Receipt>(&body)
+                    .is_ok_and(|receipt| receipt.deduplicated);
+            }
+            _ => return false,
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::TraceLoomLayer;
+    use tracing_subscriber::prelude::*;
+
+    #[test]
+    fn tracing_layer_skips_exporter_errors() -> Result<(), Box<dyn std::error::Error>> {
+        let config = ClientConfig::new(
+            Url::parse("https://collector.example.test")?,
+            Zeroizing::new("test-key".to_owned()).into(),
+            "test",
+        );
+        let client = TraceLoomClient::new(config)?;
+        let subscriber =
+            tracing_subscriber::registry().with(TraceLoomLayer::new(Arc::clone(&client)));
+        tracing::subscriber::with_default(subscriber, || {
+            let _guard = ExportGuard::enter();
+            assert!(is_in_export());
+            tracing::error!("simulated error while exporting");
+        });
+        assert!(!is_in_export());
+        assert_eq!(client.stats().enqueued, 0);
+        assert!(client.shutdown(Duration::from_secs(1)));
+        Ok(())
+    }
+}

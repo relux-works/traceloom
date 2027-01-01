@@ -1,0 +1,396 @@
+//! Native JSON ingest payloads.
+
+use std::{
+    collections::BTreeMap,
+    io,
+    sync::atomic::{AtomicU64, Ordering},
+    time::{SystemTime, UNIX_EPOCH},
+};
+
+use obs_kit_rs::{
+    problem::ProblemDetails,
+    redact::{REDACTED_MARKER, is_sensitive_key, scrub_string},
+    trace::{SpanId, TraceId},
+};
+use serde::Serialize;
+
+pub const ENVELOPE_SCHEMA: &str = "traceloom-envelope/v1";
+pub const SPANS_SCHEMA: &str = "traceloom-spans/v1";
+pub(crate) const MESSAGE_LIMIT: usize = 2048;
+const ENVELOPE_LIMIT: usize = 256 * 1024;
+const SPANS_LIMIT: usize = 512 * 1024;
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Level {
+    Debug,
+    Info,
+    Warn,
+    Error,
+    Fatal,
+}
+
+#[derive(Clone, Debug, Serialize)]
+pub struct Frame {
+    pub module: String,
+    pub function: String,
+    pub path: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub line: Option<u32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub col: Option<u32>,
+    pub in_app: bool,
+}
+
+#[derive(Clone, Debug, Serialize)]
+pub struct Breadcrumb {
+    pub timestamp_ns: u64,
+    pub category: String,
+    pub message: String,
+    pub level: Level,
+}
+
+#[derive(Clone, Debug, Serialize)]
+#[serde(untagged)]
+pub enum DebugMeta {
+    Map(BTreeMap<String, String>),
+    List(Vec<String>),
+}
+
+#[derive(Clone, Debug, Serialize)]
+pub struct Envelope {
+    pub schema: String,
+    pub event_id: String,
+    pub timestamp_ns: u64,
+    pub service: String,
+    pub error_type: String,
+    pub message: String,
+    pub level: Level,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub release_sha: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub trace_id: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub span_id: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub problem: Option<ProblemDetails>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub frames: Vec<Frame>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub breadcrumbs: Vec<Breadcrumb>,
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    pub tags: BTreeMap<String, String>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub fingerprint_hint: Vec<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub debug_meta: Option<DebugMeta>,
+}
+
+impl Envelope {
+    /// An empty event ID is assigned once when this envelope is captured.
+    #[must_use]
+    pub fn new(
+        service: impl Into<String>,
+        error_type: impl Into<String>,
+        message: impl Into<String>,
+    ) -> Self {
+        Self {
+            schema: ENVELOPE_SCHEMA.to_owned(),
+            event_id: String::new(),
+            timestamp_ns: timestamp_ns(),
+            service: service.into(),
+            error_type: error_type.into(),
+            message: message.into(),
+            level: Level::Error,
+            release_sha: None,
+            trace_id: None,
+            span_id: None,
+            problem: None,
+            frames: Vec::new(),
+            breadcrumbs: Vec::new(),
+            tags: BTreeMap::new(),
+            fingerprint_hint: Vec::new(),
+            debug_meta: None,
+        }
+    }
+
+    pub(crate) fn fits_queue(&self) -> bool {
+        let meta = match &self.debug_meta {
+            Some(DebugMeta::Map(map)) if map.len() <= 32 => map_bytes(map),
+            Some(DebugMeta::List(list)) if list.len() <= 32 => strings_bytes(list),
+            Some(_) => return false,
+            None => 0,
+        };
+        self.schema == ENVELOPE_SCHEMA
+            && safe_event_id(&self.event_id)
+            && self
+                .trace_id
+                .as_deref()
+                .is_none_or(|id| TraceId::parse(id).is_ok())
+            && self
+                .span_id
+                .as_deref()
+                .is_none_or(|id| SpanId::parse(id).is_ok())
+            && self.frames.len() <= 64
+            && self.breadcrumbs.len() <= 32
+            && self.tags.len() <= 32
+            && self.fingerprint_hint.len() <= 4
+            && [
+                self.schema.capacity(),
+                self.event_id.capacity(),
+                self.service.capacity(),
+                self.error_type.capacity(),
+                self.message.capacity(),
+                self.release_sha.as_ref().map_or(0, String::capacity),
+                self.trace_id.as_ref().map_or(0, String::capacity),
+                self.span_id.as_ref().map_or(0, String::capacity),
+                self.frames.capacity().saturating_mul(size_of::<Frame>()),
+                self.breadcrumbs
+                    .capacity()
+                    .saturating_mul(size_of::<Breadcrumb>()),
+                strings_bytes(&self.fingerprint_hint),
+                map_bytes(&self.tags),
+                meta,
+            ]
+            .into_iter()
+            .chain(self.frames.iter().flat_map(|frame| {
+                [&frame.module, &frame.function, &frame.path].map(String::capacity)
+            }))
+            .chain(
+                self.breadcrumbs
+                    .iter()
+                    .flat_map(|crumb| [&crumb.category, &crumb.message].map(String::capacity)),
+            )
+            .fold(0, usize::saturating_add)
+                <= ENVELOPE_LIMIT
+    }
+
+    pub(crate) fn into_json(mut self) -> serde_json::Result<Vec<u8>> {
+        scrub(&mut self.service, 64, true);
+        scrub(&mut self.error_type, 128, true);
+        scrub(&mut self.message, MESSAGE_LIMIT, false);
+        if let Some(release) = &mut self.release_sha {
+            scrub(release, 64, true);
+        }
+        for frame in &mut self.frames {
+            scrub(&mut frame.module, 256, true);
+            scrub(&mut frame.function, 256, true);
+            scrub(&mut frame.path, 2048, true);
+        }
+        for crumb in &mut self.breadcrumbs {
+            scrub(&mut crumb.category, 256, true);
+            scrub(&mut crumb.message, MESSAGE_LIMIT, false);
+        }
+        scrub_map(&mut self.tags);
+        for hint in &mut self.fingerprint_hint {
+            scrub(hint, 64, true);
+        }
+        match &mut self.debug_meta {
+            Some(DebugMeta::Map(map)) => scrub_map(map),
+            Some(DebugMeta::List(list)) => {
+                for value in list {
+                    scrub(value, MESSAGE_LIMIT, true);
+                }
+            }
+            None => {}
+        }
+        encode(&self, ENVELOPE_LIMIT)
+    }
+}
+
+#[derive(Clone, Debug, Serialize)]
+pub struct SpanRecord {
+    pub trace_id: String,
+    pub span_id: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub parent_span_id: Option<String>,
+    pub name: String,
+    pub start_ns: u64,
+    pub end_ns: u64,
+    pub status: String,
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    pub attributes: BTreeMap<String, String>,
+}
+
+#[derive(Clone, Debug, Serialize)]
+pub struct SpanBatch {
+    pub schema: String,
+    pub service: String,
+    pub spans: Vec<SpanRecord>,
+}
+
+impl SpanBatch {
+    #[must_use]
+    pub fn new(service: impl Into<String>, spans: Vec<SpanRecord>) -> Self {
+        Self {
+            schema: SPANS_SCHEMA.to_owned(),
+            service: service.into(),
+            spans,
+        }
+    }
+
+    pub(crate) fn fits_queue(&self) -> bool {
+        self.schema == SPANS_SCHEMA
+            && (1..=128).contains(&self.spans.len())
+            && self.spans.iter().all(|span| {
+                span.attributes.len() <= 32
+                    && span.start_ns <= span.end_ns
+                    && TraceId::parse(&span.trace_id).is_ok()
+                    && SpanId::parse(&span.span_id).is_ok()
+                    && span
+                        .parent_span_id
+                        .as_deref()
+                        .is_none_or(|id| SpanId::parse(id).is_ok())
+            })
+            && [
+                self.schema.capacity(),
+                self.service.capacity(),
+                self.spans
+                    .capacity()
+                    .saturating_mul(size_of::<SpanRecord>()),
+            ]
+            .into_iter()
+            .chain(self.spans.iter().flat_map(|span| {
+                [
+                    span.trace_id.capacity(),
+                    span.span_id.capacity(),
+                    span.parent_span_id.as_ref().map_or(0, String::capacity),
+                    span.name.capacity(),
+                    span.status.capacity(),
+                    map_bytes(&span.attributes),
+                ]
+            }))
+            .fold(0, usize::saturating_add)
+                <= SPANS_LIMIT
+    }
+
+    pub(crate) fn into_json(mut self) -> serde_json::Result<Vec<u8>> {
+        scrub(&mut self.service, 64, true);
+        for span in &mut self.spans {
+            scrub(&mut span.name, 256, true);
+            scrub(&mut span.status, 64, true);
+            scrub_map(&mut span.attributes);
+        }
+        encode(&self, SPANS_LIMIT)
+    }
+}
+
+fn strings_bytes(values: &Vec<String>) -> usize {
+    values.iter().map(String::capacity).fold(
+        values.capacity().saturating_mul(size_of::<String>()),
+        usize::saturating_add,
+    )
+}
+
+fn map_bytes(map: &BTreeMap<String, String>) -> usize {
+    map.iter()
+        .flat_map(|(key, value)| [key.capacity(), value.capacity()])
+        .fold(0, usize::saturating_add)
+}
+
+fn safe_event_id(id: &str) -> bool {
+    id.len() <= 64
+        && id
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b"._-".contains(&b))
+}
+
+fn timestamp_ns() -> u64 {
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_nanos();
+    nanos.min(u128::from(u64::MAX)) as u64
+}
+
+#[must_use]
+pub fn generate_event_id() -> String {
+    static FALLBACK: AtomicU64 = AtomicU64::new(0);
+    let mut bytes = [0; 16];
+    if getrandom::fill(&mut bytes).is_ok() {
+        return format!("{:032x}", u128::from_be_bytes(bytes));
+    }
+    let sequence = FALLBACK.fetch_add(1, Ordering::Relaxed);
+    format!(
+        "{:016x}{sequence:016x}",
+        timestamp_ns() ^ u64::from(std::process::id())
+    )
+}
+
+fn scrub(value: &mut String, limit: usize, single_line: bool) {
+    if value.len() > 65_536 {
+        *value = scrub_string(value, limit, single_line);
+        return;
+    }
+    let mut clean = String::new();
+    let mut rest = value.as_str();
+    for (idx, _) in value.match_indices("tlk_") {
+        let prefix = value.len() - rest.len();
+        if idx < prefix {
+            continue;
+        }
+        let tail = &value[idx..];
+        let Some(token) = tail.as_bytes().get(..64) else {
+            break;
+        };
+        let id = &token[4..20];
+        let secret = &token[21..];
+        if token[20] == b'.'
+            && id
+                .iter()
+                .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(b))
+            && secret
+                .iter()
+                .all(|b| b.is_ascii_alphanumeric() || b"_-".contains(b))
+        {
+            clean.push_str(&value[prefix..idx]);
+            clean.push_str(REDACTED_MARKER);
+            rest = &tail[64..];
+        }
+    }
+    let input = if clean.is_empty() {
+        value.as_str()
+    } else {
+        clean.push_str(rest);
+        &clean
+    };
+    *value = scrub_string(input, limit, single_line);
+}
+
+fn scrub_map(map: &mut BTreeMap<String, String>) {
+    for (mut key, mut value) in std::mem::take(map) {
+        if is_sensitive_key(&key, &[]) {
+            value = REDACTED_MARKER.to_owned();
+        } else {
+            scrub(&mut value, MESSAGE_LIMIT, true);
+        }
+        scrub(&mut key, 256, true);
+        map.insert(key, value);
+    }
+}
+
+fn encode(payload: &impl Serialize, limit: usize) -> serde_json::Result<Vec<u8>> {
+    struct Body {
+        bytes: Vec<u8>,
+        limit: usize,
+    }
+    impl io::Write for Body {
+        fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+            if bytes.len() > self.limit - self.bytes.len() {
+                return Err(io::Error::other("TraceLoom payload exceeds its byte limit"));
+            }
+            self.bytes.extend_from_slice(bytes);
+            Ok(bytes.len())
+        }
+
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+    let mut body = Body {
+        bytes: Vec::new(),
+        limit,
+    };
+    serde_json::to_writer(&mut body, payload)?;
+    Ok(body.bytes)
+}
