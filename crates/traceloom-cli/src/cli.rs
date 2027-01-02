@@ -3,6 +3,7 @@ use std::path::PathBuf;
 use clap::{Args, ColorChoice, Parser, Subcommand, ValueEnum};
 use serde_json::json;
 use traceloom_core::{
+    CoreError,
     keys::MAX_DRAIN_SECS,
     query::{FtsLiteralQuery, parse_mutation_dsl, parse_read_dsl},
     scope::{validate_env, validate_product_id},
@@ -279,6 +280,10 @@ pub(crate) enum Action {
     Call(Request),
 }
 
+const READ_QUERY_HELP: &str = "Invalid read query. Allowed operations: issues(), \
+    detail(issue_id=\"...\"), events(issue_id=\"...\"), trace(trace_id=\"...\"), \
+    regressions(), stats().";
+
 impl Command {
     pub(crate) fn prepare(self, options: &Options) -> Result<Action, CliError> {
         let product_path = |suffix: &str| {
@@ -290,7 +295,10 @@ impl Command {
         };
         let request = match self {
             Self::Q { dsl } => {
-                parse_read_dsl(&dsl)?;
+                parse_read_dsl(&dsl).map_err(|err| match err {
+                    CoreError::InvalidQuery => CliError::usage("INVALID_QUERY", READ_QUERY_HELP),
+                    other => other.into(),
+                })?;
                 Request::post(product_path("query")?, json!({ "dsl": dsl }))
             }
             Self::M { dsl } => {

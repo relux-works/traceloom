@@ -60,6 +60,106 @@ async fn rejects_cross_registry_and_fts_operators_before_transport() -> TestResu
 }
 
 #[tokio::test]
+async fn read_query_errors_list_allowed_ops_without_echoing_input() -> TestResult {
+    let secret = concat!("tlk_", "canary_secret_value");
+    let invalid_cases = [
+        "schema()".to_owned(),
+        "detail()".to_owned(),
+        "events()".to_owned(),
+        "trace()".to_owned(),
+        format!("issues() where token=\"{secret}\""),
+        MUTATION.to_owned(),
+    ];
+    for input in &invalid_cases {
+        let listener = TcpListener::bind("127.0.0.1:0").await?;
+        let base = format!("http://{}", listener.local_addr()?);
+        let error = run_with_args(args(
+            &base,
+            &["--product", "demo", "--token", TOKEN, "q", input],
+        ))
+        .await
+        .err()
+        .ok_or_else(|| io::Error::other("expected read query refusal"))?;
+        assert_eq!(error.exit_code(), 2);
+        assert_eq!(error.code(), "INVALID_QUERY");
+        assert_eq!(error.status(), None);
+        let rendered = error.to_string();
+        assert!(!rendered.contains("schema"));
+        assert!(!rendered.contains(secret));
+        assert!(!rendered.contains("resolve"));
+        let envelope: Value = serde_json::from_str(&rendered)?;
+        let obj = envelope
+            .as_object()
+            .ok_or_else(|| io::Error::other("expected JSON error object"))?;
+        assert_eq!(obj.len(), 2);
+        assert_eq!(obj["code"], "INVALID_QUERY");
+        let message = obj["message"]
+            .as_str()
+            .ok_or_else(|| io::Error::other("expected message string"))?;
+        for hint in [
+            "issues()",
+            "detail(issue_id=\"...\")",
+            "events(issue_id=\"...\")",
+            "trace(trace_id=\"...\")",
+            "regressions()",
+            "stats()",
+        ] {
+            assert!(message.contains(hint), "missing hint {hint} in {message}");
+        }
+        assert!(
+            timeout(Duration::from_millis(20), listener.accept())
+                .await
+                .is_err()
+        );
+    }
+
+    // Leave m and grep INVALID_QUERY messages unchanged.
+    for (command, input) in [("m", "issues()"), ("grep", "timeout OR retry")] {
+        let listener = TcpListener::bind("127.0.0.1:0").await?;
+        let base = format!("http://{}", listener.local_addr()?);
+        let error = run_with_args(args(
+            &base,
+            &["--product", "demo", "--token", TOKEN, command, input],
+        ))
+        .await
+        .err()
+        .ok_or_else(|| io::Error::other("expected refusal"))?;
+        assert_eq!(error.exit_code(), 2);
+        assert_eq!(error.code(), "INVALID_QUERY");
+        let envelope: Value = serde_json::from_str(&error.to_string())?;
+        assert_eq!(
+            envelope,
+            json!({"code": "INVALID_QUERY", "message": "Invalid query."})
+        );
+    }
+
+    // Positive: all 6 documented read operations pass validation and reach transport.
+    for dsl in [
+        "issues()",
+        "detail(issue_id=\"iss_01\")",
+        "events(issue_id=\"iss_01\")",
+        "trace(trace_id=\"4bf92f3577b34da6a3ce929d0e0e4736\")",
+        "regressions()",
+        "stats()",
+    ] {
+        let (result, captured) = exchange(
+            &["--product", "demo", "--token", TOKEN, "q", dsl],
+            "200 OK",
+            "application/json",
+            json!({"data": []}),
+        )
+        .await?;
+        result?;
+        assert_eq!(
+            captured.request_line,
+            "POST /v1/products/demo/query HTTP/1.1"
+        );
+        assert_eq!(captured.body, Some(json!({"dsl": dsl})));
+    }
+    Ok(())
+}
+
+#[tokio::test]
 async fn refuses_plaintext_non_loopback_even_with_insecure_flag() -> TestResult {
     for extra in [&[][..], &["--allow-insecure-http"][..]] {
         for base in ["http://example.invalid", "http://127.0.0.2", "http://[::2]"] {
